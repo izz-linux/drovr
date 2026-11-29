@@ -2239,10 +2239,11 @@ Plan the work, spawn workers with spawn_worker (or coordinate the agents already
                         sources.jira_transition(key, answer, p["fields"].as_str().unwrap_or(""))?
                     }
                 };
-                let done = match p["action"].as_str() {
-                    Some("comment") => format!("Posted:\n{answer}"),
-                    _ => format!("Moved to {answer}"),
+                let (echo, done) = match p["action"].as_str() {
+                    Some("comment") => ("comment", format!("Posted:\n{answer}")),
+                    _ => ("status", format!("Moved to {answer}")),
                 };
+                self.store.add_jira_echo(key, echo)?;
                 self.store.resolve_item(id, "answered", &done)?;
             }
             // A page you approved: saved as a Confluence draft. If saving

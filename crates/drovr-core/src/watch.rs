@@ -672,15 +672,16 @@ mod tests {
         assert_eq!(s.prs["https://github.com/o/r/pull/7"].failing, ["check"]);
         let events = ledger::timeline(&engine.cfg, "SRE-3229");
         let kinds: Vec<&str> = events.iter().map(|e| e["kind"].as_str().unwrap()).collect();
-        // Nobody's on the ticket, so watch.rules asks you about each.
-        assert_eq!(kinds, ["jira_status", "asked", "pr_status", "asked"]);
+        // Nobody's on the ticket: its move is only recorded, and watch.rules
+        // asks you about the PR.
+        assert_eq!(kinds, ["jira_status", "pr_status", "asked"]);
         assert_eq!(events[0]["to"], "In Progress");
-        assert_eq!(events[2]["changes"]["ci"], json!(["pending", "failure"]));
-        assert_eq!(events[2]["source"], "watcher");
+        assert_eq!(events[1]["changes"]["ci"], json!(["pending", "failure"]));
+        assert_eq!(events[1]["source"], "watcher");
 
         // Nothing new, nothing recorded.
         poll_at(&engine, true, &file);
-        assert_eq!(ledger::timeline(&engine.cfg, "SRE-3229").len(), 4);
+        assert_eq!(ledger::timeline(&engine.cfg, "SRE-3229").len(), 3);
 
         // Two PRs it hasn't seen before: a draft with reviews already on it
         // (CodeRabbit's, say), and one merged before drovr looked.
@@ -708,7 +709,7 @@ mod tests {
         );
         poll_at(&engine, true, &file);
         let events = ledger::timeline(&engine.cfg, "SRE-3229");
-        let new: Vec<String> = events[4..]
+        let new: Vec<String> = events[3..]
             .iter()
             .map(|e| {
                 format!(
@@ -724,13 +725,13 @@ mod tests {
         // The draft's reviews are news; the old merge is only noted.
         assert_eq!(new, ["pr_linked #8", "asked", "pr_linked #9"]);
         assert!(
-            events[5]["title"].as_str().unwrap_or("").contains("PR #8"),
+            events[4]["title"].as_str().unwrap_or("").contains("PR #8"),
             "{}",
-            events[5]
+            events[4]
         );
         // And only once.
         poll_at(&engine, true, &file);
-        assert_eq!(ledger::timeline(&engine.cfg, "SRE-3229").len(), 7);
+        assert_eq!(ledger::timeline(&engine.cfg, "SRE-3229").len(), 6);
 
         // A busy project pushes the draft out of the search's 100 results,
         // and then it's merged: drovr still looks at it and sees the merge.

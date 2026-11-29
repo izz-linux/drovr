@@ -295,6 +295,21 @@ drovr leaves OpenCode's providers to your own config. The config drovr writes fo
 2. If **Run with → OpenCode** says `opencode not found`, set `opencode.command` to its full path (for example `/Users/you/.opencode/bin/opencode`).
 3. Allow the gateway's MCP tools by Claude Code's names: a server `my_gateway`'s tool `search` is `mcp__my_gateway__search` in `permissions.auto_allow`.
 
+#### Letting OpenCode write outside its folder
+
+In `auto` or `acceptEdits` mode, OpenCode agents edit their working directory and the plans folder without asking. Anywhere else asks in the Inbox. To allow a folder, add path rules to `permissions.auto_allow`, one per tool:
+
+```toml
+[permissions]
+auto_allow = [
+  "Read", "Glob", "Grep", "LS", "TodoWrite", "WebSearch", "mcp__drovr__*",
+  "Write(/var/folders/*/T/opencode/**)",
+  "Edit(/var/folders/*/T/opencode/**)",
+]
+```
+
+`~` is your home, `*` matches within one path segment and `**` any number of them. A patch is allowed only when every file it touches matches.
+
 #### `command not found` for `gh`, `opencode` or `claude`
 
 An app opened from the Dock starts with macOS's bare PATH (`/usr/bin:/bin:/usr/sbin:/sbin`), so drovr asks your shell for yours at startup: first your interactive login shell (`$SHELL -l -i`, which reads `~/.zshrc`; up to 20 seconds, plus up to 3 more to stop it), then a non-interactive login shell (`$SHELL -l`, which reads `~/.zprofile`; up to 10 seconds, plus up to 3). The PATH that worked is saved to `login-path` in drovr's state folder, and drovr uses that saved one if neither shell answers (a slow first shell after a reboot, say). It always appends `/opt/homebrew/bin`, `/opt/homebrew/sbin`, `/usr/local/bin`, `~/.local/bin`, `~/.opencode/bin` and `~/.cargo/bin` when they exist and aren't already there. Both probes run with no stdin and no terminal (and `SSH_ASKPASS_REQUIRE=never`, `GIT_TERMINAL_PROMPT=0`, `DISABLE_AUTO_UPDATE=true`), so a prompt fails at once instead of blocking. With a saved PATH drovr starts at once on it and settles in the background; on the very first launch (nothing saved) its background work waits, at most about 41 seconds in the worst case, before it first runs `gh`, `claude` or `opencode`.

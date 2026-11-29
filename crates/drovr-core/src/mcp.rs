@@ -303,6 +303,60 @@ fn wait_for(engine: &Engine, id: i64, secs: u64) -> Result<Item> {
     }
 }
 
+/// Whether an `auto_allow` entry allows a call: `Tool` (a trailing `*`
+/// matches a prefix), or `Tool(glob)` for edits to files the glob matches.
+/// In a glob, `~` is your home, `*` matches within a path segment and `**`
+/// any number of segments; relative paths, the glob's and the file's, are
+/// from the agent's folder. Every file the call touches must match.
+fn allows(pattern: &str, tool: &str, input: &Value, cwd: &str) -> bool {
+    let Some((name, glob)) = pattern.strip_suffix(')').and_then(|p| p.split_once('(')) else {
+        return matches(pattern, tool);
+    };
+    if !matches(name, tool) {
+        return false;
+    }
+    use crate::harness::opencode::{files_touched, normalize};
+    let here = std::path::Path::new(cwd);
+    let segments = |p: &str| -> Vec<String> {
+        normalize(&crate::review::resolve(here, p))
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect()
+    };
+    let glob = segments(glob.trim());
+    let files = files_touched(input);
+    !files.is_empty() && files.iter().all(|f| glob_match(&glob, &segments(f)))
+}
+
+fn glob_match(glob: &[String], path: &[String]) -> bool {
+    match glob.split_first() {
+        None => path.is_empty(),
+        Some((g, rest)) if g == "**" => (0..=path.len()).any(|i| glob_match(rest, &path[i..])),
+        Some((g, rest)) => path
+            .split_first()
+            .is_some_and(|(s, more)| segment_match(g, s) && glob_match(rest, more)),
+    }
+}
+
+/// One path segment against a glob segment, where `*` matches any run.
+fn segment_match(glob: &str, s: &str) -> bool {
+    let parts: Vec<&str> = glob.split('*').collect();
+    let [first, .., last] = parts.as_slice() else {
+        return glob == s;
+    };
+    if s.len() < first.len() + last.len() || !s.starts_with(first) || !s.ends_with(last) {
+        return false;
+    }
+    let mut rest = &s[first.len()..s.len() - last.len()];
+    for mid in &parts[1..parts.len() - 1] {
+        match rest.find(mid) {
+            Some(i) => rest = &rest[i + mid.len()..],
+            None => return false,
+        }
+    }
+    true
+}
+
 fn matches(pattern: &str, tool: &str) -> bool {
     match pattern.strip_suffix('*') {
         Some(prefix) => tool.starts_with(prefix),
@@ -840,13 +894,14 @@ impl Server {
         let tool = a["tool_name"].as_str().unwrap_or("");
         let input = a["input"].clone();
         let allow = json!({ "behavior": "allow", "updatedInput": input });
+        let cwd = self.engine.agent(me).map(|a| a.cwd).unwrap_or_default();
         if self
             .engine
             .cfg
             .permissions
             .auto_allow
             .iter()
-            .any(|p| matches(p, tool))
+            .any(|p| allows(p, tool, &input, &cwd))
         {
             return Ok(allow);
         }
@@ -921,11 +976,11 @@ fn text_of(v: Value) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{read_only_tool, web_tool, Server};
+    use super::{allows, read_only_tool, web_tool, Server};
     use crate::config::Config;
     use crate::engine::Engine;
     use crate::store::{Agent, Store};
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     #[test]
     fn publish_report_asks_for_light_and_dark() {
@@ -1139,6 +1194,114 @@ mod tests {
         )
         .unwrap();
         assert!(engine.store.release_waits().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn allows_tools_by_name_or_path() {
+        let home = crate::config::expand_tilde("~");
+        let in_plans = format!("{home}/.claude/plans/sre-1/notes.md");
+        let patch = |f: &str| json!({ "patchText": format!("*** Begin Patch\n*** Add File: {f}\n*** End Patch") });
+        let cases: &[(&str, &str, Value, bool)] = &[
+            // By name, as before.
+            ("Read", "Read", json!({ "file_path": "/etc/hosts" }), true),
+            ("mcp__drovr__*", "mcp__drovr__whoami", json!({}), true),
+            ("Read", "Write", json!({ "file_path": "/etc/hosts" }), false),
+            // By path: `*` is one segment, `**` any depth.
+            (
+                "Write(/var/folders/*/T/opencode/**)",
+                "Write",
+                json!({ "file_path": "/var/folders/x1/T/opencode/a/b.txt" }),
+                true,
+            ),
+            (
+                "Write(/var/folders/*/T/opencode/**)",
+                "Write",
+                json!({ "file_path": "/var/folders/x1/y/T/opencode/b.txt" }),
+                false,
+            ),
+            (
+                "Write(/var/folders/*/T/opencode/**)",
+                "Edit",
+                json!({ "file_path": "/var/folders/x1/T/opencode/b.txt" }),
+                false,
+            ),
+            (
+                "Write(/tmp/*.log)",
+                "Write",
+                json!({ "file_path": "/tmp/run.log" }),
+                true,
+            ),
+            (
+                "Write(/tmp/*.log)",
+                "Write",
+                json!({ "file_path": "/tmp/run.txt" }),
+                false,
+            ),
+            // `~` is your home; relative paths are from the agent's folder.
+            (
+                "Edit(~/.claude/plans/**)",
+                "Edit",
+                json!({ "file_path": in_plans }),
+                true,
+            ),
+            (
+                "Edit(/work/api/**)",
+                "Edit",
+                json!({ "file_path": "src/main.rs" }),
+                true,
+            ),
+            // `..` doesn't climb out.
+            (
+                "Edit(/work/api/**)",
+                "Edit",
+                json!({ "file_path": "/work/api/../web/x" }),
+                false,
+            ),
+            // A patch: every file it touches must match.
+            ("Edit(/work/api/**)", "Edit", patch("src/new.rs"), true),
+            ("Edit(/work/api/**)", "Edit", patch("/etc/passwd"), false),
+            // No path to check: not allowed by a path rule.
+            ("Edit(/work/api/**)", "Edit", json!({}), false),
+        ];
+        for (pattern, tool, input, want) in cases {
+            assert_eq!(
+                allows(pattern, tool, input, "/work/api"),
+                *want,
+                "{pattern} for {tool} {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn approves_a_write_a_path_rule_allows() {
+        let dir = std::env::temp_dir().join(format!("drovr-mcp-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = Config::default();
+        cfg.permissions.wait_seconds = 0;
+        cfg.permissions.auto_allow = vec!["Write(/scratch/**)".into()];
+        let store = Store::open(&dir.join("t.db")).unwrap();
+        store
+            .add_agent(&Agent {
+                name: "api".into(),
+                role: "solo".into(),
+                cwd: "/work/api".into(),
+                ..Agent::default()
+            })
+            .unwrap();
+        let api = Server::new(Engine::with(store, cfg, "drovr".into()), "api".into());
+        let ask = |f: &str| {
+            api.call(
+                "approve",
+                &json!({ "tool_name": "Write", "input": { "file_path": f } }),
+            )
+            .unwrap()["behavior"]
+                .clone()
+        };
+        assert_eq!(ask("/scratch/a.txt"), "allow");
+        // Anywhere else still asks you (and times out here).
+        assert_eq!(ask("/etc/a.txt"), "deny");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
