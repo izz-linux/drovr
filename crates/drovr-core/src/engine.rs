@@ -2208,6 +2208,9 @@ Plan the work, spawn workers with spawn_worker (or coordinate the agents already
                     self.prompt(agent, text)?;
                 }
             }
+            // A newer release than an agent waits for: wait on it, keep
+            // waiting, or stop.
+            "release_wait" => crate::releases::answer(self, &item, answer)?,
             // A PR to review: "Dispatch reviewer" starts one, anything else
             // dismisses it. If the reviewer can't start, the item stays.
             "review" => {

@@ -159,6 +159,7 @@ fn poll_at(engine: &Engine, force: bool, file: &std::path::Path) -> State {
         state.github.hold = hold;
         if go {
             poll_github(engine, &mut state);
+            crate::releases::poll(engine);
         }
     }
     if let Err(e) = save(&state, file) {
@@ -776,7 +777,8 @@ mod tests {
         );
         write("search.json", "[]");
         write("view.json", "{}");
-        write("gh", &format!("#!/bin/sh\ncase \"$1\" in search) cat {d}/search.json;; pr) cat {d}/view.json;; api) cat {d}/rate.json;; esac\n"));
+        write("releases.json", "[]");
+        write("gh", &format!("#!/bin/sh\ncase \"$1 $2\" in search*) cat {d}/search.json;; pr*) cat {d}/view.json;; api*) cat {d}/rate.json;; \"release list\") cat {d}/releases.json;; \"release view\") echo '{{}}';; esac\n"));
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dir.join("gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut cfg = Config::default();
@@ -797,6 +799,31 @@ mod tests {
     }
 
     const PR7: &str = "https://github.com/o/r/pull/7";
+
+    #[test]
+    fn the_github_poll_checks_releases_agents_wait_for() {
+        let (engine, dir, file, write) = fake_watch("releases");
+        engine
+            .store
+            .add_agent(&crate::store::Agent {
+                name: "wif-api".into(),
+                group_name: "wif".into(),
+                role: "worker".into(),
+                run_state: "working".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        crate::releases::set(&engine, "wif-api", "o/lib", "v2.1.0", "wif-api").unwrap();
+        poll_at(&engine, true, &file);
+        assert!(engine.store.queued("wif-api").unwrap().is_empty());
+        write(
+            "releases.json",
+            r#"[{"tagName":"v2.1.0","isDraft":false,"isPrerelease":false}]"#,
+        );
+        poll_at(&engine, true, &file);
+        assert_eq!(engine.store.queued("wif-api").unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn search_pr7(state: &str, updated: &str) -> String {
         format!(

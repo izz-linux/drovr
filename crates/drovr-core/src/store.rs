@@ -152,6 +152,14 @@ CREATE TABLE IF NOT EXISTS jira_echoes (
     kind TEXT NOT NULL,
     ts REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS release_waits (
+    agent TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    version TEXT NOT NULL,
+    asked TEXT NOT NULL DEFAULT '',
+    ts REAL NOT NULL,
+    PRIMARY KEY (agent, repo)
+);
 "#;
 
 pub fn now() -> f64 {
@@ -226,6 +234,19 @@ pub struct Message {
     pub recipient: String,
     pub group_name: String,
     pub body: String,
+}
+
+/// A release an agent waits for (`wait_for_release`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReleaseWait {
+    pub agent: String,
+    /// `owner/repo`.
+    pub repo: String,
+    /// Its tag, as the agent or you gave it.
+    pub version: String,
+    /// The newer release you were last asked about, so you're asked once.
+    pub asked: String,
+    pub ts: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -712,6 +733,53 @@ impl Store {
             params![ticket.to_uppercase(), kind, max as i64],
         )?;
         Ok(n as u64)
+    }
+
+    // -- releases agents wait for -----------------------------------------------
+
+    /// Every wait, by agent and repo.
+    pub fn release_waits(&self) -> Result<Vec<ReleaseWait>> {
+        let mut stmt = self.db.prepare(
+            "SELECT agent, repo, version, asked, ts FROM release_waits ORDER BY agent, repo",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(ReleaseWait {
+                agent: r.get(0)?,
+                repo: r.get(1)?,
+                version: r.get(2)?,
+                asked: r.get(3)?,
+                ts: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Wait for `version` of `repo`, in place of the agent's wait on it.
+    pub fn set_release_wait(&self, agent: &str, repo: &str, version: &str) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO release_waits (agent, repo, version, asked, ts) VALUES (?1, ?2, ?3, '', ?4) \
+             ON CONFLICT (agent, repo) DO UPDATE SET version = ?3, asked = '', ts = ?4",
+            params![agent, repo, version, now()],
+        )?;
+        Ok(())
+    }
+
+    /// Note the newer release you were asked about.
+    pub fn set_release_asked(&self, agent: &str, repo: &str, tag: &str) -> Result<()> {
+        self.db.execute(
+            "UPDATE release_waits SET asked = ?3 WHERE agent = ?1 AND repo = ?2",
+            params![agent, repo, tag],
+        )?;
+        Ok(())
+    }
+
+    /// Stop waiting; whether there was a wait.
+    pub fn clear_release_wait(&self, agent: &str, repo: &str) -> Result<bool> {
+        let n = self.db.execute(
+            "DELETE FROM release_waits WHERE agent = ?1 AND repo = ?2",
+            params![agent, repo],
+        )?;
+        Ok(n > 0)
     }
 
     /// Whether `what`, which is only done once per database, was done.

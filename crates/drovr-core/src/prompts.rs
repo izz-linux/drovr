@@ -13,6 +13,7 @@ You are one agent in drovr, a control plane where a human supervises several cod
 - `ask_human` when a decision belongs to the human. Give 2-4 concrete options and a recommendation. Don't ask about things you can decide yourself.
 - `record_decision` when you make a decision that shapes the work yourself (an approach, a library, a trade-off, a scope cut): the question, the options you weighed, what you chose and why. The human's answers are recorded already; record your own so a later review can see what was decided, and when.
 - `draft_jira_update` to propose a Jira comment or status move for your ticket. The human edits and posts it from drovr; don't post to Jira yourself.
+- `wait_for_release` when your work can't go on until a release is out (the blueprint depends on it, say), then end your turn: drovr wakes you when it's published. Don't ask the human to tell you when it ships.
 - `propose_command` for commands the human should approve or run: deploys, migrations, anything destructive or outside your working directory. The result includes the command's output once approved.
 - `publish_report` when you have something the human should read that's richer than a short message (investigation findings, a plan with options, a comparison, a review summary). Write it as a self-contained HTML page with inline CSS: clear headings, tables where they help, no external assets, and light and dark colors through `prefers-color-scheme` so it follows the human's macOS appearance. Mention the report in `ask_human` or `report_done` instead of repeating it. Always use `publish_report` for this, not other publishing or sharing tools: the human reviews reports in their plans folder through drovr.
 - `set_status` with a one-line summary whenever your focus changes.
@@ -141,13 +142,19 @@ Start from the previous stage's handoff if your task names one. When your stage 
             s += &format!("- `{}` ({}): {}\n", p.name, p.role, first_line(&p.task));
         }
     }
-    // `record_decision` exists only with the ticket workflow on.
+    // `record_decision` and the like exist only with the ticket workflow on.
     let workflow = workflow.is_some();
     let coordination: String = COORDINATION
         .lines()
         .filter(|l| {
             workflow
-                || !(l.starts_with("- `record_decision`") || l.starts_with("- `draft_jira_update`"))
+                || ![
+                    "- `record_decision`",
+                    "- `draft_jira_update`",
+                    "- `wait_for_release`",
+                ]
+                .iter()
+                .any(|t| l.starts_with(t))
         })
         .map(|l| format!("{l}\n"))
         .collect();
@@ -313,13 +320,17 @@ mod tests {
         let off = system_prompt(&a, None, &[], 3, "", "the human", None);
         let order = vec!["triage".to_string(), "build".to_string()];
         let on = system_prompt(&a, None, &[], 3, "", "the human", Some(&order));
-        assert!(!off.contains("record_decision") && !off.contains("draft_jira_update"));
+        let workflow_only = |l: &str| {
+            ["record_decision", "draft_jira_update", "wait_for_release"]
+                .iter()
+                .any(|t| l.contains(t))
+        };
+        assert!(!off.lines().any(workflow_only));
         assert!(on.contains("- `record_decision` when you make a decision"));
+        assert!(on.contains("- `wait_for_release` when"));
         // Nothing else changes.
         assert_eq!(
-            on.lines()
-                .filter(|l| !l.contains("record_decision") && !l.contains("draft_jira_update"))
-                .collect::<Vec<_>>(),
+            on.lines().filter(|l| !workflow_only(l)).collect::<Vec<_>>(),
             off.lines().collect::<Vec<_>>()
         );
     }

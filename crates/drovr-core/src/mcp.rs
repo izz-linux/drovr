@@ -21,6 +21,7 @@ const WORKFLOW_TOOLS: &[&str] = &[
     "handoff",
     "checkpoint",
     "submit_proposals",
+    "wait_for_release",
 ];
 /// Of those, the ones only for groups that work a ticket in stages.
 const STAGE_TOOLS: &[&str] = &["handoff", "checkpoint"];
@@ -138,6 +139,13 @@ fn base_tools() -> Value {
               "left": { "type": "string" },
               "state": { "type": "string", "description": "The branch, PR and tests." },
               "decisions": { "type": "string", "description": "Decisions made since the blueprint." } }), &["done", "left"]) },
+        { "name": "wait_for_release", "description": "When your work can't go on until a release is out (the blueprint depends on it, say), wait for it here instead of asking the human to tell you: drovr wakes you when it's published, with its notes, and asks the human if a newer release comes out first. One wait per repo: calling again replaces it. Then end your turn. Orchestrators can set or correct a worker's wait with `agent`.",
+          "inputSchema": s(json!({
+              "repo": { "type": "string", "description": "owner/repo" },
+              "version": { "type": "string", "description": "The release's tag, e.g. v1.10.0" },
+              "agent": { "type": "string", "description": "Orchestrators only: the worker in your group whose wait this is. Defaults to you." },
+              "clear": { "type": "boolean", "description": "Stop waiting on this repo instead." }
+          }), &["repo"]) },
         { "name": "stop_agent", "description": "Orchestrators only: stop a worker in your group.",
           "inputSchema": s(json!({ "name": { "type": "string" } }), &["name"]) },
         { "name": "publish_report", "description": "Publish an HTML page for the human to review: findings, plans, designs, comparisons, summaries, anything richer than a short message. It is saved to their plans folder (in your group's subfolder) and shows up in drovr's Reports view. Pass either `html` (a complete, self-contained document with inline CSS, with light and dark colors through `prefers-color-scheme`) or `path` to an .html file you wrote, which is copied there. Publishing a title that's already in the folder, whoever published it, replaces that report and deletes any older copies, so revise a plan or runbook under the same title rather than a new one. Set `keep_versions` only when the human explicitly asks you to keep the earlier version.",
@@ -660,6 +668,29 @@ impl Server {
             "handoff" => self.engine.handoff(&me, a),
             "checkpoint" => self.engine.checkpoint(&me, a),
             "submit_proposals" => self.engine.submit_proposals(&me, a),
+            "wait_for_release" => {
+                let agent = match s("agent").as_str() {
+                    "" => me.name.clone(),
+                    name if name == me.name => me.name.clone(),
+                    name => {
+                        let target = self.engine.agent(name)?;
+                        if me.role != "orchestrator" || target.group_name != me.group_name {
+                            bail!("you can only set waits for yourself, or as a lead for workers in your group");
+                        }
+                        target.name
+                    }
+                };
+                if a["clear"].as_bool().unwrap_or(false) {
+                    crate::releases::clear(&self.engine, &agent, &s("repo"), &me.name)?;
+                    return Ok(json!(format!("{agent} no longer waits on {}", s("repo"))));
+                }
+                crate::releases::set(&self.engine, &agent, &s("repo"), &s("version"), &me.name)?;
+                Ok(json!(format!(
+                    "{agent} waits for {} {}; drovr wakes it when that's published. End your turn now.",
+                    s("repo").trim(),
+                    s("version").trim()
+                )))
+            }
             "stop_agent" => {
                 let target = self.engine.agent(&s("name"))?;
                 if me.role != "orchestrator" || target.group_name != me.group_name {
@@ -1095,6 +1126,74 @@ mod tests {
         assert_eq!(bash["command"], "git push");
         assert_eq!(bash["cwd"], "/work/api");
         assert!(payload("Read").get("command").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agents_and_their_lead_set_release_waits() {
+        let dir = std::env::temp_dir().join(format!("drovr-mcp-wait-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = Config::default();
+        cfg.workflow.enabled = true;
+        cfg.reports.dir = dir.join("plans").display().to_string();
+        let store = Store::open(&dir.join("t.db")).unwrap();
+        for (name, group, role) in [
+            ("wif-lead", "wif", "orchestrator"),
+            ("wif-api", "wif", "worker"),
+            ("web", "", "solo"),
+        ] {
+            store
+                .add_agent(&Agent {
+                    name: name.into(),
+                    group_name: group.into(),
+                    role: role.into(),
+                    ..Agent::default()
+                })
+                .unwrap();
+        }
+        drop(store);
+        let open = || {
+            Engine::with(
+                Store::open(&dir.join("t.db")).unwrap(),
+                cfg.clone(),
+                "drovr".into(),
+            )
+        };
+        let engine = open();
+        let wait = |me: &str, a: serde_json::Value| {
+            Server::new(open(), me.into()).call("wait_for_release", &a)
+        };
+        wait("wif-api", json!({ "repo": "o/lib", "version": "v1.10.0" })).unwrap();
+        // The lead corrects it.
+        wait(
+            "wif-lead",
+            json!({ "repo": "o/lib", "version": "v1.13.0", "agent": "wif-api" }),
+        )
+        .unwrap();
+        let waits = engine.store.release_waits().unwrap();
+        assert_eq!(
+            (waits[0].agent.as_str(), waits[0].version.as_str()),
+            ("wif-api", "v1.13.0")
+        );
+        // Nobody else can.
+        assert!(wait(
+            "web",
+            json!({ "repo": "o/lib", "version": "v2", "agent": "wif-api" })
+        )
+        .is_err());
+        assert!(wait(
+            "wif-api",
+            json!({ "repo": "o/lib", "version": "v2", "agent": "wif-lead" })
+        )
+        .is_err());
+        // And it's cleared the same way.
+        wait(
+            "wif-lead",
+            json!({ "repo": "o/lib", "agent": "wif-api", "clear": true }),
+        )
+        .unwrap();
+        assert!(engine.store.release_waits().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

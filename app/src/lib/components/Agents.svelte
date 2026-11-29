@@ -297,6 +297,9 @@
               <span class="pill s-{a.state}">{a.state}</span>
             </div>
             <div class="muted status">{a.status || a.task.split("\n")[0]}</div>
+            {#each a.waits ?? [] as w (w.repo)}
+              <div class="muted status" title={`Woken when ${w.repo} ${w.version} is published. Correct it with: drovr wait ${a.name} ${w.repo} <tag>`}>⏳ waits for {w.repo} {w.version}</div>
+            {/each}
           </button>
         {/each}
       {:else}
