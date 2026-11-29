@@ -405,11 +405,13 @@ For each change, `watch.rules` says whether to **wake** the agent that owns the 
 | `approved_green` | Approved, checks green, no conflicts | ask | A "ready to merge" item for you |
 | `merged` | The PR merged | ask | An item for you, plus Jira drafts (below). Sent on, the agent is asked to wrap up: what's left, and what you should know |
 | `pr_closed` | Closed without merging | ask | An item for you |
-| `jira_changed` | The ticket's status, assignee or comments changed, or it left the sprint | ask | An item for you |
+| `jira_changed` | The ticket's status, assignee or comments changed, or it left the sprint. Not for changes drovr posted itself, or for a ticket no agent is on | ask | An item for you |
 
 - **Once per head:** a rule fires once per PR head commit (`new_review` once per review), so a failure that stays failed doesn't wake the agent again until it pushes.
 - **Busy agents:** if the agent is working, the wake waits as a queued message (with **Send now**).
-- **Asked instead:** a stopped agent, or a ticket nobody's on, is asked about instead of woken.
+- **Asked instead:** a stopped agent, or a PR nobody's on, is asked about instead of woken.
+- **Only recorded:** a Jira change on a ticket no agent is on (one that's finished, say, or rolled to the next sprint) goes in its record and nowhere else.
+- **drovr's own Jira changes:** a comment or move drovr posted (a draft you approved, or the move on dispatch) isn't reported back as news. Each post covers one change, so someone else's comment in the same poll still comes through.
 - **Watcher items:** in the Inbox they say what changed, with the details, and what **Send to <agent>** would ask the agent to do. Sending passes all of it on.
 
 #### Jira drafts
