@@ -119,8 +119,18 @@ pub fn on_pr(engine: &Engine, before: &Pr, pr: &mut Pr) {
     }
 }
 
-/// Act on what changed on a ticket in Jira since the last poll.
+/// Act on what changed on a ticket in Jira since the last poll, leaving
+/// out what drovr posted itself. A ticket no agent works on isn't news for
+/// anyone: the change is in its record, and that's all.
 pub fn on_ticket(engine: &Engine, t: &Ticket, changes: &[(&'static str, Value)]) {
+    let changes: Vec<_> = changes
+        .iter()
+        .filter(|(kind, d)| !drovrs_own(engine, &t.key, kind, d))
+        .collect();
+    let owner = owner_of(engine, &t.key);
+    if owner.is_none() {
+        return;
+    }
     let lines: Vec<String> = changes
         .iter()
         .filter_map(|(kind, d)| match *kind {
@@ -155,7 +165,6 @@ pub fn on_ticket(engine: &Engine, t: &Ticket, changes: &[(&'static str, Value)])
         lines.join("\n"),
         t.url
     );
-    let owner = owner_of(engine, &t.key);
     let title = format!("{} changed in Jira", t.key);
     act(
         engine,
@@ -181,6 +190,20 @@ fn headline(trigger: &str) -> &'static str {
         "pr_closed" => "closed without merging",
         _ => "changed",
     }
+}
+
+/// Whether a change is one drovr made: a comment it posted or a move it
+/// made since the last poll. Each post accounts for one change.
+fn drovrs_own(engine: &Engine, ticket: &str, kind: &str, d: &Value) -> bool {
+    let (echo, new) = match kind {
+        "jira_comment" => ("comment", d["new"].as_u64().unwrap_or(1)),
+        "jira_status" => ("status", 1),
+        _ => return false,
+    };
+    engine
+        .store
+        .take_jira_echoes(ticket, echo, new)
+        .is_ok_and(|n| n >= new)
 }
 
 /// Wake the owner, or ask you, as `watch.rules` says for `trigger`. `what`
@@ -460,11 +483,14 @@ fn move_on_dispatch_seen(
         return;
     }
     match crate::sources::Sources::new(&engine.cfg).jira_transition(&key, to, "") {
-        Ok(_) => engine.record_ticket(
-            &key,
-            "jira_moved",
-            json!({ "transition": to, "on": "dispatch", "by": "drovr" }),
-        ),
+        Ok(_) => {
+            let _ = engine.store.add_jira_echo(&key, "status");
+            engine.record_ticket(
+                &key,
+                "jira_moved",
+                json!({ "transition": to, "on": "dispatch", "by": "drovr" }),
+            )
+        }
         Err(e) => {
             let body = format!("Moving {key} when you dispatched it failed:\n{e:#}");
             let _ = draft_jira(engine, "watcher", &key, "transition", &body, to, "");
@@ -852,6 +878,14 @@ mod tests {
         move_on_dispatch_seen(&engine, "SRE-3229", &seen("new"));
         move_on_dispatch_seen(&engine, "SRE-3229", &Default::default());
         assert_eq!(kinds(&engine), ["jira_moved", "jira_moved"]);
+        // Both moves are drovr's, so the watcher won't report them back.
+        assert_eq!(
+            engine
+                .store
+                .take_jira_echoes("SRE-3229", "status", 5)
+                .unwrap(),
+            2
+        );
         // Jira refuses: a draft with the error, to post or dismiss.
         engine.cfg.jira.transition_cmd = "echo no such transition >&2; false".into();
         move_on_dispatch_seen(&engine, "SRE-3229", &seen("new"));
@@ -949,6 +983,128 @@ mod tests {
         let mut g = pr("success", "APPROVED", "MERGEABLE", "OPEN");
         on_pr(&engine, &now, &mut g);
         assert!(engine.store.items(Some("pending"), 50).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn ticket(status: &str) -> Ticket {
+        Ticket {
+            key: "SRE-3229".into(),
+            summary: "kinds".into(),
+            status: status.into(),
+            ..Ticket::default()
+        }
+    }
+
+    fn watch_items(engine: &Engine) -> Vec<crate::store::Item> {
+        engine
+            .store
+            .items(Some("pending"), 50)
+            .unwrap()
+            .into_iter()
+            .filter(|i| i.kind == "watch")
+            .collect()
+    }
+
+    fn add_worker(engine: &Engine) {
+        engine
+            .store
+            .add_agent(&Agent {
+                name: "wif-api".into(),
+                group_name: "wif".into(),
+                role: "worker".into(),
+                run_state: "working".into(),
+                ..Agent::default()
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn a_ticket_with_no_agent_is_only_recorded() {
+        let (dir, engine) = setup("no-owner");
+        let t = Ticket {
+            key: "SRE-9999".into(),
+            ..ticket("Done")
+        };
+        let moved = ("jira_status", json!({ "from": "In Review", "to": "Done" }));
+        on_ticket(&engine, &t, &[moved]);
+        on_ticket(&engine, &t, &[("sprint_left", json!({ "status": "Done" }))]);
+        assert!(watch_items(&engine).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn skips_jira_changes_drovr_posted_itself() {
+        let (dir, engine) = setup("echo");
+        add_worker(&engine);
+        engine.store.add_jira_echo("SRE-3229", "comment").unwrap();
+        engine.store.add_jira_echo("SRE-3229", "status").unwrap();
+        let mine = [
+            (
+                "jira_comment",
+                json!({ "new": 1, "latest": "Izz: Merged o/r#7" }),
+            ),
+            ("jira_status", json!({ "from": "In Review", "to": "Done" })),
+        ];
+        on_ticket(&engine, &ticket("Done"), &mine);
+        assert!(watch_items(&engine).is_empty());
+        // Each echo covers one change only: the next is someone else's.
+        let theirs = [(
+            "jira_comment",
+            json!({ "new": 1, "latest": "Parker: why?" }),
+        )];
+        on_ticket(&engine, &ticket("Done"), &theirs);
+        let items = watch_items(&engine);
+        assert_eq!(items.len(), 1);
+        assert!(items[0].body.contains("Parker: why?"), "{}", items[0].body);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keeps_a_comment_posted_alongside_drovrs() {
+        let (dir, engine) = setup("echo-mixed");
+        add_worker(&engine);
+        engine.store.add_jira_echo("SRE-3229", "comment").unwrap();
+        let both = [(
+            "jira_comment",
+            json!({ "new": 2, "latest": "Parker: why?" }),
+        )];
+        on_ticket(&engine, &ticket("In Review"), &both);
+        assert_eq!(watch_items(&engine).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn approving_a_jira_draft_marks_it_as_drovrs() {
+        let (dir, engine) = setup("echo-post");
+        let id = draft_jira(&engine, "watcher", "SRE-3229", "comment", "Done", "", "").unwrap();
+        engine.answer(id, "Done").unwrap();
+        assert!(
+            engine
+                .store
+                .take_jira_echoes("SRE-3229", "comment", 5)
+                .unwrap()
+                == 1,
+            "the comment is drovr's"
+        );
+        let id = draft_jira(
+            &engine,
+            "watcher",
+            "SRE-3229",
+            "transition",
+            "",
+            "Complete",
+            "",
+        )
+        .unwrap();
+        engine.answer(id, "Complete").unwrap();
+        assert!(
+            engine
+                .store
+                .take_jira_echoes("SRE-3229", "status", 5)
+                .unwrap()
+                == 1,
+            "the move is drovr's"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

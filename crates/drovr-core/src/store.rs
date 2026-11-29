@@ -146,6 +146,12 @@ CREATE TABLE IF NOT EXISTS done_once (
     what TEXT PRIMARY KEY,
     ts REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS jira_echoes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ticket TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    ts REAL NOT NULL
+);
 "#;
 
 pub fn now() -> f64 {
@@ -680,6 +686,32 @@ impl Store {
             .prepare("SELECT * FROM spend WHERE ts >= ?1 ORDER BY ts, key")?;
         let rows = stmt.query_map([ts], spend_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    // -- Jira changes drovr made ----------------------------------------------
+
+    /// Note that drovr posted a `comment` or a `status` move on `ticket`, so
+    /// the watcher doesn't report it back as news.
+    pub fn add_jira_echo(&self, ticket: &str, kind: &str) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO jira_echoes (ticket, kind, ts) VALUES (?1, ?2, ?3)",
+            params![ticket.to_uppercase(), kind, now()],
+        )?;
+        Ok(())
+    }
+
+    /// Use up to `max` of drovr's posts of `kind` on `ticket` from the last
+    /// day, and say how many there were. Older ones are dropped: a change
+    /// that old has been seen already, or never will be.
+    pub fn take_jira_echoes(&self, ticket: &str, kind: &str, max: u64) -> Result<u64> {
+        self.db
+            .execute("DELETE FROM jira_echoes WHERE ts < ?1", [now() - 86_400.0])?;
+        let n = self.db.execute(
+            "DELETE FROM jira_echoes WHERE id IN (SELECT id FROM jira_echoes \
+             WHERE ticket = ?1 AND kind = ?2 ORDER BY ts LIMIT ?3)",
+            params![ticket.to_uppercase(), kind, max as i64],
+        )?;
+        Ok(n as u64)
     }
 
     /// Whether `what`, which is only done once per database, was done.
