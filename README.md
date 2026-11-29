@@ -40,7 +40,9 @@ drovr is at version 0.17.1. <!-- x-release-please-version -->
 
 - **On a Mac:**
   - The app runs day to day with real agents and groups.
-  - Jira, Confluence and Slack lookups work through real MCP servers.
+  - **Claude Code agents:** headless runs and live herdr panes, with the coordination tools, the permission prompt and reports.
+  - **OpenCode agents** with a real `opencode` (2.x): runs, the permission plugin loading and asking drovr, attaching, and agents in live herdr panes.
+  - Jira, Confluence and Slack lookups work through real MCP servers, and saving a Confluence draft with twg works against a real site.
 - **Signing:** a signed and notarized build works, both built locally (`pnpm tauri:build:signed`) and from the release workflow on a `v*` tag.
 - **CI:** PR CI runs the tests, the type-check and clippy (any warning fails it).
 - **On Linux:**
@@ -49,17 +51,14 @@ drovr is at version 0.17.1. <!-- x-release-please-version -->
   - **A logging stand-in for herdr:** it confirms the exact `herdr` commands, and the parsing was checked against real `herdr agent get` output.
   - **The app in WebKit** (WebKitGTK with `tauri-driver` on a virtual display): the content security policy, the asset protocol's scope, the Inbox keys, the shortcut list and the long-diff view.
   - **The Codex CLI** (0.164.0, not logged in): drovr's `-c` overrides, its MCP server starting under Codex, and resuming a Codex session.
-  - **OpenCode** (2.3.0, not run): its `run` and TUI flags, `--format json` events, config keys, plugin API, tool names and session database were read from the 2.3.0 source, and the tests use those shapes. The permission plugin drovr writes was loaded under Node and Bun with a stand-in for OpenCode's plugin context: it asks `drovr hook permission` before each tool call, and refuses the call when drovr can't answer. drovr's side of the permission prompt (`permissions.auto_allow`, the permission mode and the Inbox) was run end to end. drovr needs OpenCode 2.
+  - **OpenCode's permission plugin** under Node and Bun, with a stand-in for OpenCode's plugin context: it asks `drovr hook permission` before each tool call, and refuses the call when drovr can't answer. drovr needs OpenCode 2.
   - **The ticket workflow in WebKit**, with stand-ins for `claude`, `twg` and `gh`: the record and timeline, the watcher and Pipeline, rules and Jira drafts, stages and handoffs, the retro, and Confluence pages (the diff, the sandboxed preview, a page that changed before you approved it).
 - **twg's real output:** `jira workitem query` and `get` (with and without `-o json`) and `confluence content get --detail full`.
 - **twg's write commands against a real site:** posting a Jira comment and moving a ticket.
 
 **Not yet checked:**
 
-- Live herdr panes.
 - Codex agents with a logged-in Codex, doing real work.
-- OpenCode agents with a real `opencode` process: a run, its plugin loading, attaching, and an OpenCode agent in a live herdr pane.
-- Saving a Confluence draft with twg against a real site.
 
 ## Quick start
 
