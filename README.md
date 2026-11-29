@@ -732,7 +732,7 @@ drovr reads `~/.config/drovr/config.toml`. Every key is optional, and [`config.e
 | `retro.model` | `""` | The retro agent's model; empty for the default |
 | `retro.skills_dir` | `"~/.claude/skills"` | Where approved skill proposals are written |
 | `retro.hide_decided` | `true` | Hide a ticket from the retro picker once you've decided every proposal of its retros, until there's new work on it |
-| `permissions.auto_allow` | read-only tools, `WebSearch` and `mcp__drovr__*` | Tools headless agents use without asking; a trailing `*` matches a prefix. `WebFetch` asks in the Inbox: with `Read` allowed too, an agent misled by text in a ticket, page or Slack message could otherwise send your files to any URL. Add it back if you accept that. |
+| `permissions.auto_allow` | read-only tools, `WebSearch` and `mcp__drovr__*` | Tools headless agents use without asking; a trailing `*` matches a prefix. `Tool(glob)` allows a tool only for files the glob matches, e.g. `Write(~/.claude/plans/**)`: `~` is your home, `*` matches within one path segment, `**` any number of them, relative paths are from the agent's folder, and every file a call touches (each one in a patch) must match. `WebFetch` asks in the Inbox: with `Read` allowed too, an agent misled by text in a ticket, page or Slack message could otherwise send your files to any URL. Add it back if you accept that. |
 | `permissions.wait_seconds` | `900` | How long a permission request waits for you before it's denied |
 | `orchestrator.auto_spawn` | `true` | Start workers without asking first |
 | `orchestrator.max_workers` | `6` | Maximum number of workers per group |

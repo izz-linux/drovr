@@ -868,6 +868,17 @@ fn settled(cfg: &Config, cwd: &str, name: &str, input: &Value) -> Option<Value> 
 /// working directory.
 fn edits_inside(cwd: &str, roots: &[PathBuf], input: &Value) -> bool {
     let here = Path::new(cwd);
+    let files = files_touched(input);
+    !files.is_empty()
+        && files.iter().all(|f| {
+            let p = normalize(&crate::review::resolve(here, f));
+            roots.iter().any(|r| p.starts_with(normalize(r)))
+        })
+}
+
+/// The files an edit touches, as written: its `file_path`, or each file in
+/// an `apply_patch`.
+pub(crate) fn files_touched(input: &Value) -> Vec<String> {
     let mut files: Vec<String> = input["file_path"]
         .as_str()
         .map(String::from)
@@ -886,15 +897,11 @@ fn edits_inside(cwd: &str, roots: &[PathBuf], input: &Value) -> bool {
             }
         }
     }
-    !files.is_empty()
-        && files.iter().all(|f| {
-            let p = normalize(&crate::review::resolve(here, f));
-            roots.iter().any(|r| p.starts_with(normalize(r)))
-        })
+    files
 }
 
 /// A path without `.` and `..`, so `cwd/../x` isn't counted as inside.
-fn normalize(p: &Path) -> PathBuf {
+pub(crate) fn normalize(p: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in p.components() {
         match c {

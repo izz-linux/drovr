@@ -504,7 +504,9 @@ impl Default for OpenCode {
 #[serde(default)]
 pub struct Permissions {
     /// Tools headless agents may use without asking. A trailing `*` matches a
-    /// prefix. Anything else becomes a permission request in the Inbox.
+    /// prefix, and `Tool(glob)` allows a tool only for the files the glob
+    /// matches (`Write(~/.claude/plans/**)`). Anything else becomes a
+    /// permission request in the Inbox.
     /// `WebFetch` isn't here by default: with `Read` it would let an agent
     /// misled by a ticket or Slack message send your files anywhere.
     pub auto_allow: Vec<String>,
