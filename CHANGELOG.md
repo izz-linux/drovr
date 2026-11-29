@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.18.0](https://github.com/izz-linux/drovr/compare/v0.17.1...v0.18.0) (2026-11-29)
+
+
+### Features
+
+* allow Write/Edit by path in permissions.auto_allow ([#106](https://github.com/izz-linux/drovr/issues/106)) ([ff9d5ce](https://github.com/izz-linux/drovr/commit/ff9d5cef01e1eedddc63dc2b92b4892661a03a3e))
+* wake agents when a release they wait for is published ([#107](https://github.com/izz-linux/drovr/issues/107)) ([86017ff](https://github.com/izz-linux/drovr/commit/86017ff134e3e29618db13715c9e97bf11dac3e5))
+
+
+### Bug Fixes
+
+* don't wake on drovr's own Jira changes or tickets with no agent ([#105](https://github.com/izz-linux/drovr/issues/105)) ([41968f2](https://github.com/izz-linux/drovr/commit/41968f2f12f1705a64be3f3115ff63681c63fe1e))
+
 ## [0.17.1](https://github.com/izz-linux/drovr/compare/v0.17.0...v0.17.1) (2026-11-24)
 
 
