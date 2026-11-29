@@ -30,6 +30,10 @@ usage:
   drovr review poll                          look now for PRs to review (see [review] in the config)
   drovr review list                          the PRs waiting on you (new) or being reviewed
   drovr review dismiss <pr-url>              hide a PR; its reviewer is removed
+  drovr wait                                 the releases agents wait for
+  drovr wait <agent> <owner/repo> <tag>      wait for that release instead (it replaces
+                                             the agent's wait on the repo)
+  drovr wait <agent> <owner/repo> --clear    stop waiting on the repo
   drovr prompt <agent> <text...>             send an agent a prompt
   drovr stop <agent> | resume <agent> [text] stop or resume an agent
   drovr rm <agent>                           stop and forget an agent
@@ -112,6 +116,22 @@ fn review_args(args: &[String]) -> Result<ReviewCmd> {
             Ok(ReviewCmd::Dismiss(args[2].clone()))
         }
         Some(url) if args.len() == 2 && url.starts_with("http") => Ok(ReviewCmd::Url(url.into())),
+        _ => bail!("{USAGE}"),
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum WaitCmd {
+    List,
+    Set(String, String, String),
+    Clear(String, String),
+}
+
+fn wait_args(args: &[String]) -> Result<WaitCmd> {
+    match &args[1..] {
+        [] => Ok(WaitCmd::List),
+        [agent, repo, flag] if flag == "--clear" => Ok(WaitCmd::Clear(agent.clone(), repo.clone())),
+        [agent, repo, tag] => Ok(WaitCmd::Set(agent.clone(), repo.clone(), tag.clone())),
         _ => bail!("{USAGE}"),
     }
 }
@@ -236,6 +256,25 @@ fn run() -> Result<()> {
             })?;
             println!("started {} in {}", a.name, a.cwd);
         }
+        "wait" => match wait_args(&args)? {
+            WaitCmd::List => {
+                let waits = engine.store.release_waits()?;
+                if waits.is_empty() {
+                    println!("No agent is waiting on a release.");
+                }
+                for w in waits {
+                    println!("{}  {} {}", w.agent, w.repo, w.version);
+                }
+            }
+            WaitCmd::Set(agent, repo, tag) => {
+                drovr_core::releases::set(&engine, &agent, &repo, &tag, "you")?;
+                println!("{agent} waits for {repo} {tag}");
+            }
+            WaitCmd::Clear(agent, repo) => {
+                drovr_core::releases::clear(&engine, &agent, &repo, "you")?;
+                println!("{agent} no longer waits on {repo}");
+            }
+        },
         "review" => match review_args(&args)? {
             ReviewCmd::Url(url) => {
                 let a = engine.review_url(&url)?;
@@ -551,6 +590,26 @@ mod tests {
             &["review", url, "x"],
         ] {
             assert!(review_args(&strings(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn wait_args_forms() {
+        assert_eq!(wait_args(&strings(&["wait"])).unwrap(), WaitCmd::List);
+        assert_eq!(
+            wait_args(&strings(&["wait", "api", "o/r", "v1.13.0"])).unwrap(),
+            WaitCmd::Set("api".into(), "o/r".into(), "v1.13.0".into())
+        );
+        assert_eq!(
+            wait_args(&strings(&["wait", "api", "o/r", "--clear"])).unwrap(),
+            WaitCmd::Clear("api".into(), "o/r".into())
+        );
+        for bad in [
+            &["wait", "api"][..],
+            &["wait", "api", "o/r"],
+            &["wait", "api", "o/r", "v1", "x"],
+        ] {
+            assert!(wait_args(&strings(bad)).is_err(), "{bad:?}");
         }
     }
 

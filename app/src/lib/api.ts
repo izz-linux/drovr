@@ -11,7 +11,10 @@ export type Agent = {
   model: string;
   /** Your messages it hasn't read yet. */
   queued: Message[];
+  /** The releases it waits for (wait_for_release, drovr wait). */
+  waits: ReleaseWait[];
 };
+export type ReleaseWait = { agent: string; repo: string; version: string; asked: string; ts: number };
 /** Runs and what they cost; `cost` leaves out the `unpriced` ones. */
 export type InsightsTotal = { cost: number; runs: number; unpriced: number };
 export type InsightsPart = InsightsTotal & { name: string };

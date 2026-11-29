@@ -54,6 +54,8 @@ struct AgentView {
     pending: i64,
     /// Your messages it hasn't read yet.
     queued: Vec<Message>,
+    /// The releases it waits for.
+    waits: Vec<drovr_core::store::ReleaseWait>,
 }
 
 #[derive(Serialize)]
@@ -75,6 +77,7 @@ struct Snapshot {
 #[tauri::command]
 async fn snapshot() -> Res<Snapshot> {
     blocking(|e| {
+        let waits = e.store.release_waits().unwrap_or_default();
         let agents = e
             .store
             .agents(None)?
@@ -83,6 +86,11 @@ async fn snapshot() -> Res<Snapshot> {
                 state: e.display_state(&a),
                 pending: e.store.pending_count(&a.name).unwrap_or(0),
                 queued: e.store.queued(&a.name).unwrap_or_default(),
+                waits: waits
+                    .iter()
+                    .filter(|w| w.agent == a.name)
+                    .cloned()
+                    .collect(),
                 agent: a,
             })
             .collect();

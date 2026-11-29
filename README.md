@@ -220,6 +220,7 @@ Items are listed oldest first, whatever their kind, so new ones join the end of 
 | **Spawn** | Approve or decline a new worker (only when `auto_spawn = false`), and pick its model: the box shows the lead's pick, or the default it gets if you leave it empty. Approving checks `orchestrator.max_workers` again, in case others started meanwhile. |
 | **Finished** | An agent's `report_done` summary, with a link to its code review |
 | **Watcher** | With `workflow.enabled`: something changed on a ticket or its PR, and `watch.rules` says to ask you. **Send to &lt;agent&gt;** passes it on with the details, or dismiss it |
+| **Release** | With `workflow.enabled`: an agent waits for a release (`wait_for_release`) that isn't out, but a newer one is. **Wait on &lt;tag&gt;** moves the wait to it, **Keep waiting** asks again only for a still newer one, **Clear** drops the wait, or type the tag to wait on instead. See [Releases agents wait for](#releases-agents-wait-for) |
 | **Jira draft** | With `workflow.enabled`: a comment or move drovr drafted (when a PR merges) or an agent drafted (`draft_jira_update`). Edit it, then **Post to Jira**, or **Discard**. Nothing is posted until you do |
 | **Handoff** | In a group that works in stages: a stage finished. Read the handoff, then **Approve** (with the next stage's model in the box) or **Send back** with notes |
 | **Confluence** | An agent wrote a page (`publish_confluence`): the diff against the live draft and the full page. **Save as draft in Confluence** or **Send back** with notes. It never publishes; see [Pages agents write](#pages-agents-write) |
@@ -411,6 +412,15 @@ For each change, `watch.rules` says whether to **wake** the agent that owns the 
 - **Busy agents:** if the agent is working, the wake waits as a queued message (with **Send now**).
 - **Asked instead:** a stopped agent, or a ticket nobody's on, is asked about instead of woken.
 - **Watcher items:** in the Inbox they say what changed, with the details, and what **Send to <agent>** would ask the agent to do. Sending passes all of it on.
+
+#### Releases agents wait for
+
+An agent whose work can't go on until a release is out (its blueprint depends on `o/lib` v1.10.0, say) calls `wait_for_release` and ends its turn. On each GitHub poll, the watcher lists the releases of every repo an agent waits on (`gh release list`, one call per repo, under the same API quota pause as PRs):
+
+- **It's out:** the agent is woken with the release's notes and asked to check that what it depends on is in it. A stopped agent's comes to you as a Watcher item instead. Either way, the wait is done.
+- **A newer one is out first** (v1.13.0, while v1.10.0 never shipped): nothing is woken. You get a **Release** item to move the wait to v1.13.0, keep waiting, clear it, or type the tag to wait on. You're asked once per newer release.
+- **Matching:** a leading `v` doesn't matter (`1.10.0` is `v1.10.0`), and a prefix does (`app-v1.10.0` waits only on `app-` releases). Drafts aren't out, and prereleases and tags that aren't plain versions never count as newer.
+- **Correcting a wait:** one wait per agent per repo, so setting it again replaces it. The agent's lead can call `wait_for_release` with `agent`; you can use `drovr wait <agent> <owner/repo> <tag>` (or `--clear`). The agent list shows each wait under the agent's status.
 
 #### Jira drafts
 
@@ -674,6 +684,7 @@ Agents read text other people write (tickets, pages, Slack messages), and that t
 | `report_done` | Mark the task finished, with a summary |
 | `record_decision` | Record a decision the agent made itself (question, options, choice, why) in the ticket's record. Only with `workflow.enabled` |
 | `draft_jira_update` | Draft a Jira comment or status move for you to edit and post. Only with `workflow.enabled` |
+| `wait_for_release` | Wait for a release of `owner/repo` and be woken when it's published (see [Releases agents wait for](#releases-agents-wait-for)); `clear` stops waiting. Orchestrators can set a worker's wait with `agent`. Only with `workflow.enabled` |
 | `approve` | The permission prompt used by headless runs (OpenCode's plugin reaches the same check through `drovr hook permission`) |
 
 ## Configuration
@@ -850,6 +861,7 @@ drovr new --harness codex fix-ci ~/code/api "Make CI green"   # a Codex agent (e
 drovr cleanup --dry-run                   # what archiving old plans and pruning the Inbox would do
 drovr review https://github.com/o/r/pull/7   # start a read-only reviewer for a PR
 drovr review poll                         # look now for PRs to review
+drovr wait api o/lib v1.13.0              # correct the release an agent waits for
 drovr config                              # where drovr reads its config and keeps its data
 drovr remote                              # the phone page's sign-in link and QR code
 ```

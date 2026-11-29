@@ -219,7 +219,7 @@ function section(id, build) {
 
 const kinds = {
   decision: "Decision", command: "Command", permission: "Permission", spawn: "Spawn", done: "Finished",
-  watch: "Watcher", jira: "Jira draft", handoff: "Handoff", confluence: "Confluence",
+  watch: "Watcher", jira: "Jira draft", handoff: "Handoff", confluence: "Confluence", release_wait: "Release",
 };
 /** Cards stay as built while their item waits, so what you type survives a refresh. */
 const inboxCards = new Map();

@@ -343,7 +343,8 @@ Turning it on doesn't change groups you already have: only groups created while 
    ```
 2. **Pipeline** (⌘9): each ticket's Jira status, its agents, its PRs (CI ✓ ✗ ●, review state, conflicts, drafts), what's waiting for you and what it's cost. A PR belongs to a ticket when its title has the key. **Refresh now** reads Jira and GitHub straight away; errors show at the top. When your GitHub API quota is low, the header says when GitHub is next checked; **Refresh now** still reads it unless a quota is empty.
 3. **Decide what happens on a change** with `[watch.rules]`: per trigger (`ci_failed`, `ci_passed`, `changes_requested`, `new_review`, `ready_for_review`, `conflict`, `approved_green`, `merged`, `pr_closed`, `jira_changed`), `"wake"` the agent with the details, `"ask"` you in the Inbox, or `"ignore"`. Start with `"ask"` everywhere and loosen one at a time.
-4. **Jira updates:** with `jira.comment_cmd` set, a merge drafts a comment for you to edit and post (and a move, with `watch.merged_transition`). With `watch.dispatch_transition`, dispatching a ticket moves it straight away, say to In Progress. For twg, a transition is its id: `twg jira workitem transition --id SRE-123 -o json` lists them without moving anything.
+4. **Waiting on a release:** an agent whose work depends on one calls `wait_for_release` and is woken when it's published. If a newer release comes out first, a **Release** item in the Inbox asks whether to wait on that one instead. To correct a wait yourself, tell the lead, or run `drovr wait <agent> <owner/repo> <tag>`.
+5. **Jira updates:** with `jira.comment_cmd` set, a merge drafts a comment for you to edit and post (and a move, with `watch.merged_transition`). With `watch.dispatch_transition`, dispatching a ticket moves it straight away, say to In Progress. For twg, a transition is its id: `twg jira workitem transition --id SRE-123 -o json` lists them without moving anything.
 
 ### Run a ticket through stages
 
@@ -401,6 +402,9 @@ Agent and group names are lowercase letters, digits, `-` and `_`, starting with 
 | `drovr review poll` | Look now for PRs to review (see `[review]`) and list the new ones in PRs; prints `offered <owner>/<repo>#<n>: <title> (<source>)` for each, or `nothing new`; with a GitHub API quota empty it says `GitHub API quota used up: not polled`; with nothing to watch it says `review polling is off: set review.slack_channels or review.github_teams` |
 | `drovr review list` | List the PRs waiting on you, one per line: `new` or `reviewing`, `owner/repo#n`, the title, `(source)` and the reviewer's name; `No PRs waiting on you.` when there are none |
 | `drovr review dismiss <pr-url>` | Hide a PR from PRs; its reviewer, worktree and branch are removed; prints `dismissed <url>` |
+| `drovr wait` | List the releases agents wait for, one per line: the agent, `owner/repo` and the tag; `No agent is waiting on a release.` when there are none |
+| `drovr wait <agent> <owner/repo> <tag>` | Wait for that release instead (it replaces the agent's wait on the repo); prints `<agent> waits for <repo> <tag>` |
+| `drovr wait <agent> <owner/repo> --clear` | Stop the agent waiting on the repo; prints `<agent> no longer waits on <repo>` |
 | `drovr prompt <agent> <text…>` | Send an agent a prompt (queued if it's busy) |
 | `drovr stop <agent>` | Stop an agent's current run |
 | `drovr resume <agent> [text…]` | Resume a stopped, failed or interrupted agent |
