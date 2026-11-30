@@ -51,6 +51,7 @@ usage:
                                              without the app (see [remote] in the config)
   drovr mcp --agent <name>                   (internal) MCP server for an agent
   drovr hook finished <agent>                (internal) called when a headless run exits
+  drovr hook guard <agent> <pid> <log>       (internal) stops a builder's run not billing its own key
   drovr hook permission <agent>              (internal) an OpenCode agent's permission prompt";
 
 fn rest(args: &[String], from: usize) -> String {
@@ -197,6 +198,13 @@ fn run() -> Result<()> {
         }
         "hook" => match args.get(1).map(String::as_str) {
             Some("finished") => engine.finished(arg(&args, 2, "agent")?)?,
+            // Started by a builder's run wrapper, in the run's process group.
+            Some("guard") => drovr_core::self_improve::run_guard(
+                &engine,
+                arg(&args, 2, "agent")?,
+                std::path::Path::new(arg(&args, 4, "log")?),
+                arg(&args, 3, "pid")?.parse()?,
+            ),
             // Asked by an OpenCode agent's plugin before each tool call.
             Some("permission") => {
                 let name = arg(&args, 2, "agent")?.to_string();

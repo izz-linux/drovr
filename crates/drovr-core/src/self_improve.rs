@@ -523,30 +523,21 @@ fn init_in(log: &str) -> Option<Value> {
         .find(|v| v["type"] == "system" && v["subtype"] == "init")
 }
 
-/// Watches a builder's run `pid` from another thread: see [`watch`].
-pub fn guard(
-    engine: &Engine,
-    agent: &str,
-    log: &Path,
-    pid: i64,
-) -> Result<std::thread::JoinHandle<()>> {
-    let engine = engine.reopen()?;
-    let (agent, log) = (agent.to_string(), log.to_path_buf());
-    Ok(std::thread::spawn(move || {
-        watch(
-            &engine,
-            &agent,
-            &log,
-            pid,
-            std::time::Duration::from_secs(30),
-        )
-    }))
+/// How long the guard waits for a run's `system`/`init` event.
+pub const GUARD_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// `drovr hook guard`, which a builder's run wrapper starts in the run's
+/// process group. It ignores SIGTERM, so stopping the run doesn't cut it
+/// off before it has recorded why; it exits on its own once it's decided.
+pub fn run_guard(engine: &Engine, agent: &str, log: &Path, pid: i64) {
+    unsafe { libc::signal(libc::SIGTERM, libc::SIG_IGN) };
+    guard(engine, agent, log, pid, GUARD_WAIT);
 }
 
 /// Waits up to `wait` for the run's `system`/`init` event. If it doesn't
 /// bill the personal key, or never comes while the run is still going, the
 /// run is stopped and its build fails.
-fn watch(engine: &Engine, agent: &str, log: &Path, pid: i64, wait: std::time::Duration) {
+pub fn guard(engine: &Engine, agent: &str, log: &Path, pid: i64, wait: std::time::Duration) {
     let deadline = std::time::Instant::now() + wait;
     let init = loop {
         if let Some(init) = init_in(&std::fs::read_to_string(log).unwrap_or_default()) {
@@ -634,6 +625,13 @@ pub fn on_report_done(engine: &Engine, agent: &Agent) {
 pub fn on_stopped(engine: &Engine, agent: &Agent) {
     if agent.stage == STAGE {
         ended(engine, agent, "failed", "stopped");
+    }
+}
+
+/// You removed a builder before it opened a PR.
+pub fn on_removed(engine: &Engine, agent: &Agent) {
+    if agent.stage == STAGE {
+        ended(engine, agent, "failed", "removed");
     }
 }
 
@@ -2508,6 +2506,7 @@ mod tests {
         Done,
         Pr,
         Stopped,
+        Removed,
     }
 
     #[test]
@@ -2527,6 +2526,8 @@ mod tests {
                 "failed",
                 "stopped",
             ),
+            ("e-removed", &[Ev::Removed], "failed", "removed"),
+            ("e-prremoved", &[Ev::Pr, Ev::Removed], "pr_opened", url),
         ];
         for (case, events, state, result) in cases {
             let b = Build::new(case);
@@ -2540,6 +2541,9 @@ mod tests {
                     Ev::Done => on_report_done(&b.engine, &b.agent),
                     Ev::Pr => report_pr(&b.engine, &b.agent, url).unwrap(),
                     Ev::Stopped => on_stopped(&b.engine, &b.agent),
+                    Ev::Removed => {
+                        b.engine.remove(&b.agent.name).unwrap();
+                    }
                 }
             }
             assert_eq!(b.last(), (state.to_string(), result.to_string()), "{case}");
@@ -2623,6 +2627,12 @@ mod tests {
             .unwrap()
     }
 
+    /// Kills what's left of a [`fake_run`]: its `sh` and the `sleep` under it.
+    fn end_run(child: &mut std::process::Child) {
+        unsafe { libc::killpg(child.id() as i32, libc::SIGKILL) };
+        let _ = child.wait();
+    }
+
     fn exits(child: &mut std::process::Child) -> bool {
         for _ in 0..20 {
             if child.try_wait().unwrap().is_some() {
@@ -2663,6 +2673,14 @@ mod tests {
                 "(no init line)",
             ),
             ("g-later", init_line("oauth"), false, false, "building", ""),
+            (
+                "g-none",
+                format!("{}\n{{\"type\":\"assistant\"}}", init_line("none")),
+                true,
+                true,
+                "failed",
+                "(none)",
+            ),
         ];
         for (case, log, current, stopped, state, result) in cases {
             let b = Build::new(case);
@@ -2672,7 +2690,7 @@ mod tests {
             b.engine.store.set_pid(&b.agent.name, stored).unwrap();
             let path = b.scratch.0.join("1.jsonl");
             std::fs::write(&path, format!("{log}\n")).unwrap();
-            watch(
+            guard(
                 &b.engine,
                 &b.agent.name,
                 &path,
@@ -2690,33 +2708,7 @@ mod tests {
                 let a = b.engine.agent(&b.agent.name).unwrap();
                 assert_eq!(a.run_state, "stopped", "{case}");
             }
-            let _ = child.kill();
-            let _ = child.wait();
+            end_run(&mut child);
         }
-    }
-
-    #[test]
-    fn the_guard_runs_on_its_own_thread() {
-        let b = Build::new("g-thread");
-        let mut child = fake_run(&b.agent.name);
-        let pid = child.id() as i64;
-        b.engine.store.set_pid(&b.agent.name, pid).unwrap();
-        let path = b.scratch.0.join("1.jsonl");
-        let log = format!("{}\n{{\"type\":\"assistant\"}}\n", init_line("none"));
-        std::fs::write(&path, log).unwrap();
-        guard(&b.engine, &b.agent.name, &path, pid)
-            .unwrap()
-            .join()
-            .unwrap();
-        assert_eq!(
-            b.last(),
-            (
-                "failed".into(),
-                "not billing to the personal key (none)".into()
-            )
-        );
-        assert!(exits(&mut child));
-        let _ = child.kill();
-        let _ = child.wait();
     }
 }

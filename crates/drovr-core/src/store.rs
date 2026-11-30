@@ -430,16 +430,6 @@ impl Store {
         Store::open(&crate::config::home().join("drovr.db"))
     }
 
-    /// Another connection to the same database.
-    pub fn reopen(&self) -> Result<Store> {
-        let path = self
-            .db
-            .path()
-            .filter(|p| !p.is_empty())
-            .ok_or_else(|| anyhow::anyhow!("the store has no file to reopen"))?;
-        Store::open(Path::new(path))
-    }
-
     pub fn open(path: &Path) -> Result<Store> {
         let db = Connection::open(path)?;
         db.busy_timeout(Duration::from_secs(30))?;

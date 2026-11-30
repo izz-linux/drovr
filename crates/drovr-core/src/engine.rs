@@ -633,16 +633,6 @@ impl Engine {
         Engine { keychain, ..self }
     }
 
-    /// The same engine on its own connection, for another thread.
-    pub fn reopen(&self) -> Result<Engine> {
-        Ok(Engine {
-            store: self.store.reopen()?,
-            cfg: self.cfg.clone(),
-            cli: self.cli.clone(),
-            keychain: self.keychain.clone(),
-        })
-    }
-
     pub fn agent(&self, name: &str) -> Result<Agent> {
         self.store
             .agent(name)?
@@ -1445,16 +1435,7 @@ impl Engine {
             }),
         );
 
-        let f = |ext: &str| quote(&dir.join(format!("{run}.{ext}")).display().to_string());
-        let script = format!(
-            "\"$0\" \"$@\" < {} > {} 2> {}; echo $? > {}; exec {} hook finished {}",
-            f("prompt"),
-            f("jsonl"),
-            f("err"),
-            f("exit"),
-            quote(&self.cli.display().to_string()),
-            quote(&agent.name)
-        );
+        let script = self.run_script(agent, &dir, run);
         let mut cmd = Command::new("sh");
         if clear_env {
             cmd.env_clear();
@@ -1472,21 +1453,34 @@ impl Engine {
             .process_group(0)
             .spawn()
             .with_context(|| format!("starting {command}"))?;
-        let pid = child.id() as i64;
-        self.store.set_pid(&agent.name, pid)?;
+        self.store.set_pid(&agent.name, child.id() as i64)?;
         // Reap the wrapper so it doesn't linger as a zombie while we're alive.
         std::thread::spawn(move || {
             let _ = child.wait();
         });
-        // A builder that can't be watched for its billing doesn't run.
-        if agent.stage == crate::self_improve::STAGE {
-            let log = dir.join(format!("{run}.jsonl"));
-            if let Err(e) = crate::self_improve::guard(self, &agent.name, &log, pid) {
-                let _ = self.stop(&agent.name);
-                return Err(e);
-            }
-        }
         Ok(())
+    }
+
+    /// The `sh -c` script a headless run goes through: the CLI with its
+    /// prompt and logs, then `drovr hook finished`. A builder's also starts
+    /// `drovr hook guard` in the run's process group, so its billing is
+    /// checked however long the process that started it lives.
+    fn run_script(&self, agent: &Agent, dir: &Path, run: i64) -> String {
+        let f = |ext: &str| quote(&dir.join(format!("{run}.{ext}")).display().to_string());
+        let cli = quote(&self.cli.display().to_string());
+        let name = quote(&agent.name);
+        let guard = if agent.stage == crate::self_improve::STAGE {
+            format!("{cli} hook guard {name} $$ {} & ", f("jsonl"))
+        } else {
+            String::new()
+        };
+        format!(
+            "{guard}\"$0\" \"$@\" < {} > {} 2> {}; echo $? > {}; exec {cli} hook finished {name}",
+            f("prompt"),
+            f("jsonl"),
+            f("err"),
+            f("exit"),
+        )
     }
 
     /// A headless run's environment, and whether it starts from an empty one
@@ -1897,6 +1891,10 @@ impl Engine {
         let agent = self.store.agent(name)?;
         self.record(name, "agent_removed", json!({}));
         let _ = self.stop(name);
+        // A builder's build ends while its `self_improve.json` is still there.
+        if let Some(a) = &agent {
+            crate::self_improve::on_removed(self, a);
+        }
         // Its reviewer works in its folder, which may be about to go.
         self.stop_reviewer(name);
         self.store.remove_agent(name)?;
@@ -3558,6 +3556,39 @@ mod tests {
         let p = prompt_of(&engine, "worksetup-builder");
         assert!(!p.contains("## Memory") && !p.contains("## Datadog"), "{p}");
         assert!(!p.contains("/work/memory"), "{p}");
+    }
+
+    #[test]
+    fn a_builders_run_starts_its_own_guard() {
+        let engine = Engine::with(
+            Store::open(
+                &std::env::temp_dir().join(format!("drovr-guard-script-{}.db", std::process::id())),
+            )
+            .unwrap(),
+            Config::default(),
+            "/opt/drovr".into(),
+        );
+        let dir = Path::new("/d/runs");
+        let agent = |stage: &str| Agent {
+            name: "self-x".into(),
+            stage: stage.into(),
+            ..Agent::default()
+        };
+        let builder = engine.run_script(&agent(crate::self_improve::STAGE), dir, 3);
+        assert!(
+            builder.starts_with("/opt/drovr hook guard self-x $$ /d/runs/3.jsonl & "),
+            "{builder}"
+        );
+        assert!(
+            builder.ends_with("exec /opt/drovr hook finished self-x"),
+            "{builder}"
+        );
+        let other = engine.run_script(&agent(""), dir, 3);
+        assert!(!other.contains("hook guard"), "{other}");
+        assert!(
+            other.starts_with("\"$0\" \"$@\" < /d/runs/3.prompt"),
+            "{other}"
+        );
     }
 
     #[test]
