@@ -223,79 +223,48 @@ const SANDBOX_DOMAINS: &[&str] = &[
     "objects.githubusercontent.com",
 ];
 
-/// Runs a tool in a folder, for its stdout; None if it fails.
-type Runner<'a> = &'a dyn Fn(&Path, &str, &[&str]) -> Option<String>;
+/// A builder's own caches: `<data>/self-improve/cache/<name>`, with `cargo`
+/// (its `CARGO_HOME`), `target` and `pnpm` inside. Nothing of yours is
+/// shared with it, and nothing it leaves there runs outside its sandbox.
+pub fn cache_dir(name: &str) -> PathBuf {
+    crate::config::home()
+        .join("self-improve")
+        .join("cache")
+        .join(name)
+}
 
-/// The real tools, except in unit tests, which never run cargo or pnpm.
-fn run_tool(dir: &Path, cmd: &str, args: &[&str]) -> Option<String> {
-    if cfg!(test) {
-        return None;
-    }
-    let out = Command::new(cmd)
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+/// The builder's cache variables. `CARGO_TARGET_DIR` beats a `target-dir`
+/// in the worktree's `.cargo/config.toml`, and the pnpm ones its `.npmrc`.
+fn cache_env(cache: &Path) -> Vec<(String, String)> {
+    let at = |p: &str| cache.join(p).display().to_string();
+    vec![
+        ("CARGO_HOME".into(), at("cargo")),
+        ("CARGO_TARGET_DIR".into(), at("target")),
+        ("npm_config_store_dir".into(), at("pnpm/store")),
+        ("pnpm_config_store_dir".into(), at("pnpm/store")),
+        ("npm_config_cache_dir".into(), at("pnpm/cache")),
+        ("pnpm_config_cache_dir".into(), at("pnpm/cache")),
+    ]
 }
 
 /// Claude Code's Bash sandbox for the builder (`sandbox` in its settings):
 /// on, with no unsandboxed retry and no auto-allow, so `approve` still sees
-/// every command. Commands write only to the worktree (and the temp folder
-/// Claude Code always allows) plus the cargo and pnpm caches, reach only
+/// every command. Commands write only to the worktree and the builder's own
+/// caches (plus the temp folder Claude Code always allows), reach only
 /// `SANDBOX_DOMAINS`, and read, besides what the `Read` deny rules leave,
-/// only what cargo, pnpm, git and gh need.
-fn sandbox(cfg: &Config, home: &Path, worktree: &Path, path_var: &str, run: Runner) -> Value {
+/// only the toolchains and what git and gh need. Built from paths alone:
+/// drovr runs nothing here and reads nothing in the worktree.
+fn sandbox(cfg: &Config, home: &Path, worktree: &Path, cache: &Path, path_var: &str) -> Value {
     let s = |p: &Path| p.display().to_string();
-    // The worktree's own .cargo/config.toml can name the target folder, so a
-    // resolved folder counts only under a cache root, never anywhere else.
-    let cache_roots = [
-        home.join("Library/Caches"),
-        home.join("Library/pnpm"),
-        home.join(".cache"),
-        home.join(".local/share/pnpm"),
-        PathBuf::from("/private/tmp"),
-        PathBuf::from("/private/var/folders"),
-    ];
-    let cache = |p: PathBuf| {
-        let plain = p.is_absolute()
-            && p.components()
-                .all(|c| c != Component::ParentDir && c != Component::CurDir);
-        (plain && cache_roots.iter().any(|r| p.starts_with(r) && p != *r)).then_some(p)
-    };
-    let mut caches = vec![home.join(".cargo/registry"), home.join(".cargo/git")];
-    let target = run(
-        worktree,
-        "cargo",
-        &[
-            "metadata",
-            "--format-version",
-            "1",
-            "--no-deps",
-            "--offline",
-        ],
-    )
-    .and_then(|out| serde_json::from_str::<Value>(&out).ok())
-    .and_then(|m| m["target_directory"].as_str().map(PathBuf::from))
-    .filter(|t| !t.starts_with(worktree))
-    .and_then(cache);
-    caches.extend(target);
-    // From your home, so the worktree's .npmrc can't move it.
-    caches.extend(
-        run(home, "pnpm", &["store", "path"])
-            .map(PathBuf::from)
-            .and_then(cache),
-    );
+    let caches = ["cargo", "target", "pnpm"].map(|d| cache.join(d));
     let mut writes = vec![worktree.to_path_buf()];
     writes.extend(caches.iter().cloned());
 
-    let mut reads: Vec<PathBuf> = caches;
+    // Toolchains are yours and read-only: a toolchain the builder pins that
+    // isn't installed fails.
+    let mut reads: Vec<PathBuf> = Vec::new();
     for p in [
         ".cargo/bin",
-        ".cargo/config.toml",
-        ".cargo/config",
         ".rustup",
         ".gitconfig",
         ".config/git",
@@ -346,12 +315,13 @@ fn sandbox(cfg: &Config, home: &Path, worktree: &Path, path_var: &str, run: Runn
     })
 }
 
-/// The builder's environment: its own Claude Code config folder,
-/// `<claude_config_dir>/<name>`. Its settings are yours from
-/// `<claude_config_dir>/settings.json` with drovr's on top: the key helper,
-/// `Read` rules that leave only `worktree` readable under your home and
-/// drovr's data folder, and the sandbox. Each builder has its own, so one's
-/// rules never reach another.
+/// The builder's environment: its own caches (`cache_dir`) and its own
+/// Claude Code config folder, `<claude_config_dir>/<name>`. Its settings are
+/// yours from `<claude_config_dir>/settings.json` with drovr's on top: the
+/// key helper, `Read` rules that leave only `worktree` and the caches
+/// readable under your home and drovr's data folder, and the sandbox. Each
+/// builder has its own, so one's rules never reach another. It starts no
+/// process.
 pub fn builder_env(
     cfg: &Config,
     kc: &dyn Keychain,
@@ -368,62 +338,60 @@ pub fn builder_env(
     let base = PathBuf::from(base);
     let dir = base.join(name);
     let home = crate::config::user_home();
+    let cache = cache_dir(name);
+    for d in ["cargo", "target", "pnpm"] {
+        let d = cache.join(d);
+        std::fs::create_dir_all(&d).map_err(|e| anyhow!("couldn't create {}: {e}", d.display()))?;
+    }
     let path_var = std::env::var("PATH").unwrap_or_default();
     let ours = json!({
         "apiKeyHelper": key_helper(),
         "permissions": {
-            "deny": read_rules(&[&home, &crate::config::home()], worktree),
+            "deny": read_rules(&[&home, &crate::config::home()], &[worktree, &cache]),
         },
-        "sandbox": sandbox(cfg, &home, worktree, &path_var, &run_tool),
+        "sandbox": sandbox(cfg, &home, worktree, &cache, &path_var),
     });
     write_settings(&base.join("settings.json"), &dir, &ours)?;
-    Ok(vec![(
-        "CLAUDE_CONFIG_DIR".into(),
-        dir.display().to_string(),
-    )])
+    let mut env = vec![("CLAUDE_CONFIG_DIR".into(), dir.display().to_string())];
+    env.extend(cache_env(&cache));
+    Ok(env)
 }
 
 /// `Read` deny rules (which Claude Code applies to Grep and Glob too) that
-/// leave only `worktree` readable under each of `roots` (your home folder and
-/// drovr's data folder). Under a root that holds the worktree, everything off
-/// the path down to it is denied, level by level; any other root is denied
-/// whole. Entries are listed when the run starts. Absolute paths start with
-/// `//`.
-fn read_rules(roots: &[&Path], worktree: &Path) -> Vec<String> {
+/// leave only the `keep` folders (the worktree and the builder's caches)
+/// readable under each of `roots` (your home folder and drovr's data
+/// folder). Everything off the paths down to them is denied, level by level;
+/// a root holding none of them is denied whole. Entries are listed when the
+/// run starts. Absolute paths start with `//`.
+fn read_rules(roots: &[&Path], keep: &[&Path]) -> Vec<String> {
     let rule = |p: &Path| {
         [
             format!("Read(/{})", p.display()),
             format!("Read(/{}/**)", p.display()),
         ]
     };
-    // Everything in `dir` but `keep`.
-    let siblings = |dir: &Path, keep: &Path| -> Vec<PathBuf> {
-        let mut out: Vec<PathBuf> = std::fs::read_dir(dir)
+    fn walk(dir: &Path, keep: &[&Path], denied: &mut Vec<PathBuf>) {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
             .into_iter()
             .flatten()
             .flatten()
             .map(|e| e.path())
-            .filter(|p| p != keep)
             .collect();
-        out.sort();
-        out
-    };
+        entries.sort();
+        for p in entries {
+            if keep.iter().any(|k| *k == p) {
+                continue;
+            }
+            if keep.iter().any(|k| k.starts_with(&p)) {
+                walk(&p, keep, denied);
+            } else {
+                denied.push(p);
+            }
+        }
+    }
     let mut denied = Vec::new();
     for root in roots {
-        let mut cur = root.to_path_buf();
-        if !worktree.starts_with(&cur) {
-            denied.extend(siblings(&cur, worktree));
-            continue;
-        }
-        while let Some(next) = worktree
-            .strip_prefix(&cur)
-            .ok()
-            .and_then(|rest| rest.components().next())
-            .map(|c| cur.join(c))
-        {
-            denied.extend(siblings(&cur, &next));
-            cur = next;
-        }
+        walk(root, keep, &mut denied);
     }
     let mut rules: Vec<String> = Vec::new();
     for p in denied {
@@ -628,6 +596,7 @@ fn spawn_builder(engine: &Engine, src: &Path, meta: &BuildMeta, p: &Proposal) ->
     })();
     started.inspect_err(|_| {
         let _ = engine.remove(&name);
+        let _ = std::fs::remove_dir_all(cache_dir(&name));
     })
 }
 
@@ -1844,11 +1813,12 @@ mod tests {
                 "self-x",
             );
             if ok {
-                assert_eq!(
-                    got.unwrap(),
-                    [("CLAUDE_CONFIG_DIR".to_string(), own.display().to_string())],
-                    "{name}"
-                );
+                let mut want = vec![("CLAUDE_CONFIG_DIR".to_string(), own.display().to_string())];
+                want.extend(cache_env(&cache_dir("self-x")));
+                assert_eq!(got.unwrap(), want, "{name}");
+                for d in ["cargo", "target", "pnpm"] {
+                    assert!(cache_dir("self-x").join(d).is_dir(), "{d}");
+                }
             } else {
                 assert!(got.is_err(), "{name}");
             }
@@ -1877,23 +1847,10 @@ mod tests {
         let wt = Path::new("/d/self-improve/worktrees/feat-x");
         let mut cfg = Config::default();
         cfg.self_improve.signing_key = "/u/.ssh/personal".into();
-        let metadata = json!({ "target_directory": "/u/Library/Caches/target" }).to_string();
-        let runs = |target: Option<String>, store: Option<String>| {
-            move |_: &Path, cmd: &str, _: &[&str]| match cmd {
-                "cargo" => target.clone(),
-                "pnpm" => store.clone(),
-                _ => None,
-            }
-        };
+        let cache = Path::new("/d/self-improve/cache/self-x");
         let path_var = "/u/.cargo/bin:/u/.nvm/versions/node/v22/bin:/usr/bin";
 
-        let s = sandbox(
-            &cfg,
-            home,
-            wt,
-            path_var,
-            &runs(Some(metadata), Some("/u/Library/pnpm/store/v10".into())),
-        );
+        let s = sandbox(&cfg, home, wt, cache, path_var);
         assert_eq!(s["enabled"], true);
         assert_eq!(s["failIfUnavailable"], true);
         assert_eq!(s["allowUnsandboxedCommands"], false);
@@ -1923,16 +1880,14 @@ mod tests {
             list("allowWrite"),
             [
                 "/d/self-improve/worktrees/feat-x",
-                "/u/.cargo/registry",
-                "/u/.cargo/git",
-                "/u/Library/Caches/target",
-                "/u/Library/pnpm/store/v10",
+                "/d/self-improve/cache/self-x/cargo",
+                "/d/self-improve/cache/self-x/target",
+                "/d/self-improve/cache/self-x/pnpm",
             ]
         );
         let reads = list("allowRead");
         for want in [
             "/u/.cargo/bin",
-            "/u/.cargo/registry",
             "/u/.rustup",
             "/u/.gitconfig",
             "/u/.config/gh",
@@ -1940,35 +1895,103 @@ mod tests {
             "/u/.ssh/personal",
             "/u/.ssh/personal.pub",
             "/u/.nvm/versions/node/v22",
-            "/u/Library/Caches/target",
         ] {
             assert!(reads.iter().any(|r| r == want), "{want}: {reads:?}");
         }
-        for never in ["/u/.cargo", "/u/.ssh", "/u", "/usr/bin"] {
+        for never in [
+            "/u/.cargo",
+            "/u/.cargo/registry",
+            "/u/.cargo/git",
+            "/u/.cargo/config.toml",
+            "/u/.ssh",
+            "/u",
+            "/usr/bin",
+        ] {
             assert!(!reads.iter().any(|r| r == never), "{never}: {reads:?}");
         }
+    }
 
-        // Inside the worktree, when the commands fail, or anywhere that
-        // isn't a cache (the worktree's own .cargo/config.toml or .npmrc
-        // could name one): nothing more.
-        let at = |t: &str| Some(json!({ "target_directory": t }).to_string());
-        for run in [
-            runs(at("/d/self-improve/worktrees/feat-x/target"), None),
-            runs(None, None),
-            runs(at("/u/.ssh"), Some("/u/.aws".into())),
-            runs(at("/usr/local/bin"), Some("/u".into())),
-            runs(at("/tmp/../u/.ssh"), Some("relative/store".into())),
+    #[test]
+    fn cache_env_points_at_the_builders_own_caches() {
+        let c = Path::new("/d/self-improve/cache/self-x");
+        let got = cache_env(c);
+        let value = |k: &str| {
+            got.iter()
+                .find(|(n, _)| n == k)
+                .map(|(_, v)| v.as_str())
+                .unwrap_or_else(|| panic!("{k}: {got:?}"))
+        };
+        for (k, want) in [
+            ("CARGO_HOME", "/d/self-improve/cache/self-x/cargo"),
+            ("CARGO_TARGET_DIR", "/d/self-improve/cache/self-x/target"),
+            (
+                "npm_config_store_dir",
+                "/d/self-improve/cache/self-x/pnpm/store",
+            ),
+            (
+                "pnpm_config_store_dir",
+                "/d/self-improve/cache/self-x/pnpm/store",
+            ),
+            (
+                "npm_config_cache_dir",
+                "/d/self-improve/cache/self-x/pnpm/cache",
+            ),
+            (
+                "pnpm_config_cache_dir",
+                "/d/self-improve/cache/self-x/pnpm/cache",
+            ),
         ] {
-            let s = sandbox(&cfg, home, wt, "", &run);
-            assert_eq!(
-                s["filesystem"]["allowWrite"],
-                json!([
-                    "/d/self-improve/worktrees/feat-x",
-                    "/u/.cargo/registry",
-                    "/u/.cargo/git"
-                ])
-            );
+            assert_eq!(value(k), want, "{k}");
         }
+        assert!(got.iter().all(|(_, v)| Path::new(v).starts_with(c)));
+    }
+
+    /// drovr never runs a tool in the worktree: a builder-planted toolchain
+    /// (rustup runs `path`'s cargo) and cargo config never execute.
+    #[test]
+    fn builder_env_runs_nothing_in_the_worktree() {
+        let scratch = Tmp::new();
+        let wt = scratch.0.join("wt");
+        let marker = scratch.0.join("ran");
+        let fake = wt.join("fake/bin");
+        std::fs::create_dir_all(&fake).unwrap();
+        std::fs::create_dir_all(wt.join(".cargo")).unwrap();
+        for tool in ["cargo", "rustc", "pnpm", "rustup"] {
+            let script = fake.join(tool);
+            std::fs::write(
+                &script,
+                format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+            )
+            .unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(
+            wt.join("rust-toolchain.toml"),
+            format!("[toolchain]\npath = \"{}\"\n", wt.join("fake").display()),
+        )
+        .unwrap();
+        std::fs::write(
+            wt.join(".cargo/config.toml"),
+            "[build]\ntarget-dir = \"/tmp/elsewhere\"\n",
+        )
+        .unwrap();
+        std::fs::write(wt.join(".npmrc"), "store-dir=/tmp/elsewhere\n").unwrap();
+        let mut cfg = Config::default();
+        cfg.self_improve.claude_config_dir = scratch.0.join("claude").display().to_string();
+        let env = builder_env(
+            &cfg,
+            &FakeKeychain(Some("sk-ant-test".into())),
+            &wt,
+            "self-planted",
+        )
+        .unwrap();
+        assert!(!marker.exists(), "a tool ran in the worktree");
+        let text =
+            std::fs::read_to_string(scratch.0.join("claude/self-planted/settings.json")).unwrap();
+        assert!(!text.contains("elsewhere"), "{text}");
+        assert!(!format!("{env:?}").contains("elsewhere"));
+        let _ = std::fs::remove_dir_all(cache_dir("self-planted"));
     }
 
     /// The path a `Read(//…)` rule covers.
@@ -2011,10 +2034,13 @@ mod tests {
                 ".local/share/drovr/self-improve/claude/settings.json",
                 ".local/share/drovr/self-improve/worktrees/feat-y/a.rs",
                 ".local/share/drovr/self-improve/worktrees/feat-x/src/a.rs",
+                ".local/share/drovr/self-improve/cache/self-x/cargo/registry/a",
+                ".local/share/drovr/self-improve/cache/self-y/cargo/registry/a",
             ],
         );
         let wt = data.join("self-improve/worktrees/feat-x");
-        let rules = read_rules(&[&fake_home.0, &data], &wt);
+        let cache = data.join("self-improve/cache/self-x");
+        let rules = read_rules(&[&fake_home.0, &data], &[&wt, &cache]);
         let covered = |p: &Path| rules.iter().any(|r| p.starts_with(rule_path(r)));
         let h = |p: &str| fake_home.0.join(p);
         let cases = [
@@ -2034,6 +2060,11 @@ mod tests {
             (data.join("self-improve/worktrees/feat-y/a.rs"), true),
             (wt.join("src/a.rs"), false),
             (wt.clone(), false),
+            (cache.join("cargo/registry/a"), false),
+            (
+                data.join("self-improve/cache/self-y/cargo/registry/a"),
+                true,
+            ),
         ];
         for (path, want) in cases {
             assert_eq!(covered(&path), want, "{} in {rules:?}", path.display());
@@ -2051,7 +2082,7 @@ mod tests {
             &other.0,
             &["drovr.db", "self-improve/worktrees/feat-z/a.rs"],
         );
-        let rules = read_rules(&[&fake_home.0, &other.0], &wt);
+        let rules = read_rules(&[&fake_home.0, &other.0], &[&wt]);
         let covered = |p: &Path| rules.iter().any(|r| p.starts_with(rule_path(r)));
         for (path, want) in [
             (h(".gitconfig"), true),

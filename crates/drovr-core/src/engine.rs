@@ -3576,6 +3576,10 @@ mod tests {
             .unwrap();
         assert!(clear);
         let config_dir = dir.join("claude/b").display().to_string();
+        let cache = crate::self_improve::cache_dir("b");
+        let at = |p: &str| cache.join(p).display().to_string();
+        let (cache_cargo, cache_target, cache_store) =
+            (at("cargo"), at("target"), at("pnpm/store"));
         let cases = [
             ("PATH", Some("/usr/bin")),
             ("HOME", Some("/Users/me")),
@@ -3583,6 +3587,9 @@ mod tests {
             // Claude Code gets the key from its helper; no process sees it.
             ("ANTHROPIC_API_KEY", None),
             ("CLAUDE_CONFIG_DIR", Some(config_dir.as_str())),
+            ("CARGO_HOME", Some(cache_cargo.as_str())),
+            ("CARGO_TARGET_DIR", Some(cache_target.as_str())),
+            ("pnpm_config_store_dir", Some(cache_store.as_str())),
             ("DROVR_AGENT", Some("b")),
             ("GITHUB_TOKEN", None),
             ("AWS_SECRET_ACCESS_KEY", None),
