@@ -209,8 +209,7 @@ const CARGO_SUBS: &[&str] = &["build", "test", "check", "clippy", "fmt", "run"];
 const PNPM_SCRIPTS: &[&str] = &["check", "build", "test", "cli"];
 const PNPM_INSTALL_FLAGS: &[&str] = &["--frozen-lockfile", "--prefer-offline", "--offline"];
 const PLAIN_CMDS: &[&str] = &[
-    "ls", "cat", "head", "tail", "wc", "grep", "rg", "find", "diff", "mkdir", "touch", "mv", "cp",
-    "rm", "true",
+    "ls", "cat", "head", "tail", "wc", "grep", "diff", "mkdir", "touch", "mv", "cp", "rm", "true",
 ];
 const GIT_SUBS: &[&str] = &[
     "status",
@@ -223,9 +222,6 @@ const GIT_SUBS: &[&str] = &[
     "rev-parse",
     "fetch",
     "push",
-];
-const FIND_DANGEROUS: &[&str] = &[
-    "-exec", "-execdir", "-delete", "-ok", "-okdir", "-fprint", "-fprintf", "-fls",
 ];
 
 fn charset_ok(cmd: &str) -> bool {
@@ -562,8 +558,6 @@ fn segment_ok(tokens: &[Tok], cwd: &mut PathBuf, root: &Path) -> bool {
             }
             _ => false,
         },
-        "find" => !args.iter().any(|a| FIND_DANGEROUS.contains(&a.as_str())),
-        "rg" => !args.iter().any(|a| a.starts_with("--pre")),
         "rm" | "mv" | "cp" | "touch" => args
             .iter()
             .filter(|a| !a.starts_with('-'))
@@ -815,6 +809,9 @@ mod tests {
             (bash("git push origin"), false),
             (bash("find . -exec rm {} +"), false),
             (bash("find . -delete"), false),
+            (bash("rg --hostname-bin whoami foo"), false),
+            (bash("rg foo"), false),
+            (bash("find . -name x"), false),
             (bash("cargo test && && ls"), false),
             (bash("cargo test &"), false),
             (bash("git commit -m \"unbalanced"), false),
