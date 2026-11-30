@@ -87,9 +87,29 @@ fn git(dir: &Path) -> Command {
     c
 }
 
+/// What git is run with once a builder has started: its worktree's config
+/// isn't trusted, so no fsmonitor command and no hooks run.
+const UNTRUSTED_GIT: &[&str] = &["-c", "core.fsmonitor=", "-c", "core.hooksPath=/dev/null"];
+
+/// `git -C <dir>`, for anything after a builder has started.
+fn untrusted_git(dir: &Path) -> Command {
+    let mut c = git(dir);
+    c.args(UNTRUSTED_GIT);
+    c
+}
+
 /// Runs git in `dir`, failing with what it said.
 fn git_in(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = git(dir)
+    output(git(dir), args)
+}
+
+/// [`git_in`], with [`untrusted_git`].
+fn untrusted_git_in(dir: &Path, args: &[&str]) -> Result<String> {
+    output(untrusted_git(dir), args)
+}
+
+fn output(mut git: Command, args: &[&str]) -> Result<String> {
+    let out = git
         .args(args)
         .output()
         .map_err(|e| anyhow!("couldn't run git: {e}"))?;
@@ -481,6 +501,208 @@ pub fn set_state(engine: &Engine, meta: &BuildMeta, status: &str, result: &str) 
     Ok(())
 }
 
+/// What `apiKeySource` may say in a builder's `system`/`init` event: an API
+/// key or its helper, never the claude.ai login (`oauth`) or nothing.
+const BILLING_SOURCES: &[&str] = &["user", "project", "org", "temporary", "apiKeyHelper"];
+
+/// Ok when a run's `system`/`init` event says Claude Code bills an API key.
+pub fn check_billing(init: &Value) -> Result<()> {
+    let source = match init.get("apiKeySource") {
+        Some(Value::String(s)) if BILLING_SOURCES.contains(&s.as_str()) => return Ok(()),
+        Some(Value::String(s)) if !s.is_empty() => s.clone(),
+        Some(Value::String(_)) | None => "missing".into(),
+        Some(v) => v.to_string(),
+    };
+    bail!("not billing to the personal key ({source})")
+}
+
+/// The `system`/`init` event in a run's log, once it's there.
+fn init_in(log: &str) -> Option<Value> {
+    log.lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|v| v["type"] == "system" && v["subtype"] == "init")
+}
+
+/// Watches a builder's run `pid` from another thread: see [`watch`].
+pub fn guard(
+    engine: &Engine,
+    agent: &str,
+    log: &Path,
+    pid: i64,
+) -> Result<std::thread::JoinHandle<()>> {
+    let engine = engine.reopen()?;
+    let (agent, log) = (agent.to_string(), log.to_path_buf());
+    Ok(std::thread::spawn(move || {
+        watch(
+            &engine,
+            &agent,
+            &log,
+            pid,
+            std::time::Duration::from_secs(30),
+        )
+    }))
+}
+
+/// Waits up to `wait` for the run's `system`/`init` event. If it doesn't
+/// bill the personal key, or never comes while the run is still going, the
+/// run is stopped and its build fails.
+fn watch(engine: &Engine, agent: &str, log: &Path, pid: i64, wait: std::time::Duration) {
+    let deadline = std::time::Instant::now() + wait;
+    let init = loop {
+        if let Some(init) = init_in(&std::fs::read_to_string(log).unwrap_or_default()) {
+            break Some(init);
+        }
+        if std::time::Instant::now() >= deadline {
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    let why = match init.map(|i| check_billing(&i)) {
+        Some(Ok(())) => return,
+        Some(Err(e)) => e.to_string(),
+        None => "not billing to the personal key (no init line)".into(),
+    };
+    let Ok(a) = engine.agent(agent) else {
+        return;
+    };
+    // The run already ended, or a later one is going.
+    if a.pid != pid {
+        return;
+    }
+    let _ = engine.stop(agent);
+    engine.record(agent, "stopped", json!({ "by": "drovr", "reason": why }));
+    ended(engine, &a, "failed", &why);
+}
+
+/// A builder's `self_improve.json`.
+pub fn read_build(engine: &Engine, name: &str) -> Result<BuildMeta> {
+    let text = std::fs::read_to_string(engine.agent_dir(name).join(META_FILE))
+        .map_err(|e| anyhow!("{name} has no build: {e}"))?;
+    Ok(serde_json::from_str(&text)?)
+}
+
+/// Moves a build that is still `building` to how it ended, and removes its
+/// caches. Its worktree stays, for you to look at.
+fn end_build(engine: &Engine, agent: &Agent, status: &str, result: &str) -> Result<()> {
+    let meta = read_build(engine, &agent.name)?;
+    let dir = Path::new(&meta.retro_dir);
+    if crate::retro::status_of(dir, &meta.proposal) != "building" {
+        return Ok(());
+    }
+    set_state(engine, &meta, status, result)?;
+    let _ = std::fs::remove_dir_all(cache_dir(&agent.name));
+    Ok(())
+}
+
+/// [`end_build`] from a hook, which has no one to tell: a failure goes on
+/// the agent's record.
+fn ended(engine: &Engine, agent: &Agent, status: &str, result: &str) {
+    if let Err(e) = end_build(engine, agent, status, result) {
+        engine.record(
+            &agent.name,
+            "build_error",
+            json!({ "status": status, "error": e.to_string() }),
+        );
+    }
+}
+
+/// A builder's run ended: an error (a budget running out included) fails
+/// the build. A turn that ends waiting on `ask_human` leaves it building.
+pub fn on_run_end(engine: &Engine, agent: &Agent, end: &Value) {
+    if agent.stage != STAGE || end["is_error"] != true {
+        return;
+    }
+    let why = end["error"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("the run ended with an error");
+    ended(engine, agent, "failed", &crate::engine::truncate(why, 500));
+}
+
+/// A builder said it's done: without a PR, the build failed.
+pub fn on_report_done(engine: &Engine, agent: &Agent) {
+    if agent.stage != STAGE {
+        return;
+    }
+    if read_build(engine, &agent.name).is_ok_and(|m| m.pr.is_empty()) {
+        ended(engine, agent, "failed", "finished without a PR");
+    }
+}
+
+/// You stopped a builder before it opened a PR.
+pub fn on_stopped(engine: &Engine, agent: &Agent) {
+    if agent.stage == STAGE {
+        ended(engine, agent, "failed", "stopped");
+    }
+}
+
+/// `owner/repo`, lowercased, of a GitHub remote URL.
+fn github_repo(remote: &str) -> Option<String> {
+    let remote = remote.trim();
+    let rest = [
+        "git@github.com:",
+        "https://github.com/",
+        "ssh://git@github.com/",
+    ]
+    .iter()
+    .find_map(|p| remote.strip_prefix(p))?
+    .trim_end_matches('/');
+    let rest = rest.strip_suffix(".git").unwrap_or(rest);
+    match rest.split_once('/') {
+        Some((o, r)) if !o.is_empty() && !r.is_empty() && !r.contains('/') => {
+            Some(format!("{o}/{r}").to_lowercase())
+        }
+        _ => None,
+    }
+}
+
+/// `owner/repo`, lowercased, of `https://github.com/<owner>/<repo>/pull/<n>`.
+fn pr_repo(url: &str) -> Option<String> {
+    let parts: Vec<&str> = url
+        .strip_prefix("https://github.com/")?
+        .split('/')
+        .collect();
+    match parts.as_slice() {
+        [o, r, "pull", n]
+            if !o.is_empty()
+                && !r.is_empty()
+                && !n.is_empty()
+                && n.chars().all(|c| c.is_ascii_digit()) =>
+        {
+            Some(format!("{o}/{r}").to_lowercase())
+        }
+        _ => None,
+    }
+}
+
+/// A builder reports the PR it opened: it must be on drovr's `origin`.
+pub fn report_pr(engine: &Engine, agent: &Agent, url: &str) -> Result<()> {
+    if agent.stage != STAGE {
+        bail!("only a self-improvement builder reports a PR");
+    }
+    let mut meta = read_build(engine, &agent.name)?;
+    let status = crate::retro::status_of(Path::new(&meta.retro_dir), &meta.proposal);
+    if status != "building" {
+        bail!("proposal {} is {status}, not building", meta.proposal);
+    }
+    let src = PathBuf::from(expand_tilde(engine.cfg.self_improve.source_dir.trim()));
+    let origin = untrusted_git_in(&src, &["remote", "get-url", "origin"])?;
+    let repo =
+        github_repo(&origin).ok_or_else(|| anyhow!("drovr's origin ({origin}) isn't on GitHub"))?;
+    let url = url.trim();
+    if pr_repo(url).as_deref() != Some(repo.as_str()) {
+        bail!("{url} isn't a pull request on github.com/{repo}");
+    }
+    meta.pr = url.to_string();
+    std::fs::write(
+        engine.agent_dir(&agent.name).join(META_FILE),
+        serde_json::to_string_pretty(&meta)?,
+    )?;
+    end_build(engine, agent, "pr_opened", url)?;
+    Ok(())
+}
+
 /// Starts a builder for an approved `drovr_change`: a worktree of drovr's
 /// source on a new branch, with signing set up there, and the agent in it.
 /// If any step fails, nothing is left behind and the proposal keeps its
@@ -522,8 +744,8 @@ pub fn start_builder(
         pr: String::new(),
     };
     spawn_builder(engine, &src, &meta, p).inspect_err(|_| {
-        let _ = git_in(&src, &["worktree", "remove", "--force", &wt]);
-        let _ = git_in(&src, &["branch", "-D", &branch]);
+        let _ = untrusted_git_in(&src, &["worktree", "remove", "--force", &wt]);
+        let _ = untrusted_git_in(&src, &["branch", "-D", &branch]);
     })
 }
 
@@ -605,7 +827,7 @@ fn task_text(p: &Proposal, branch: &str) -> String {
     let title = code["title"].as_str().unwrap_or("").trim();
     let spec = code["spec"].as_str().unwrap_or("").trim();
     format!(
-        "# {}\n\n{spec}\n\n## How to build it\n\nYou're on branch `{branch}`, in a worktree of drovr's source.\n\n- Follow this repo's CLAUDE.md.\n- Write tests first. Run `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cd app && pnpm check` until they pass.\n- Commit with the title as a one-line message, no trailers: `{title}`. Push the branch with `git push -u origin {branch}`. Open a PR with `gh pr create` titled the same. Call `report_pr` with its URL, then `report_done`.\n",
+        "# {}\n\n{spec}\n\n## How to build it\n\nYou're on branch `{branch}`, in a worktree of drovr's source.\n\n- Follow this repo's CLAUDE.md.\n- Write tests first. Run `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cd app && pnpm check` until they pass.\n- Commit with the title as a one-line message, no trailers: `{title}`. Push the branch with `git push origin {branch}`. Open a PR with `gh pr create` titled the same. Call `report_pr` with its URL, then `report_done`.\n",
         p.title.trim()
     )
 }
@@ -1228,6 +1450,109 @@ pub(crate) mod testing {
         cfg.self_improve.signing_key = ssh_key(&scratch.0)?;
         cfg.self_improve.claude_config_dir = scratch.0.join("claude").display().to_string();
         Some(cfg)
+    }
+
+    /// The `system`/`init` line Claude Code's stream-json starts with,
+    /// with `source` as its `apiKeySource`.
+    pub fn init_line(source: &str) -> String {
+        let mut v: Value = serde_json::from_str(INIT_LINE).unwrap();
+        v["apiKeySource"] = json!(source);
+        v.to_string()
+    }
+
+    /// The shape of `claude -p --output-format stream-json --verbose`'s first
+    /// line, as the Agent SDK's `SDKSystemMessage` types it.
+    pub const INIT_LINE: &str = r#"{"type":"system","subtype":"init","cwd":"/w","session_id":"5f0c6f4e-1b1a-4c55-9a3e-6f1d2c0b9e11","tools":["Task","Bash","Glob","Grep","Read","Edit","Write","mcp__drovr__ask_human","mcp__drovr__set_status","mcp__drovr__report_pr","mcp__drovr__report_done"],"mcp_servers":[{"name":"drovr","status":"connected"}],"model":"claude-sonnet-4-5-20250929","permissionMode":"default","slash_commands":["compact","context","cost","init","review"],"apiKeySource":"apiKeyHelper","claude_code_version":"2.0.14","output_style":"default","agents":["general-purpose"],"uuid":"0b7d2e8a-3c1f-4f6e-8a9d-2e4b6c8d0f13"}"#;
+
+    /// A builder of proposal `p1` that is `building`, in a retro on SRE-1,
+    /// with drovr's source at a repo whose origin is `acme/drovr` on GitHub.
+    pub struct Build {
+        pub engine: Engine,
+        pub agent: crate::store::Agent,
+        pub meta: BuildMeta,
+        pub retro: PathBuf,
+        pub scratch: Tmp,
+        _src: Tmp,
+    }
+
+    impl Build {
+        pub fn new(case: &str) -> Build {
+            let scratch = Tmp::new();
+            let src = Tmp::repo();
+            run_git(
+                &src.0,
+                &["remote", "add", "origin", "git@github.com:acme/drovr.git"],
+            );
+            let mut cfg = Config::default();
+            cfg.defaults.auto_wake = false;
+            cfg.workflow.enabled = true;
+            cfg.reports.dir = scratch.0.join("plans").display().to_string();
+            cfg.self_improve.source_dir = src.s();
+            let retro = retro_with(&cfg, &[code_proposal("p1", "feat: x")]);
+            crate::retro::append_decision(&retro, "p1", "building", "").unwrap();
+            let engine = Engine::with(
+                crate::store::Store::open(&scratch.0.join("t.db")).unwrap(),
+                cfg,
+                "drovr".into(),
+            );
+            let worktree = scratch.0.join("wt");
+            std::fs::create_dir_all(&worktree).unwrap();
+            let agent = crate::store::Agent {
+                name: format!("self-{case}"),
+                role: "solo".into(),
+                stage: STAGE.into(),
+                cwd: worktree.display().to_string(),
+                ..Default::default()
+            };
+            engine.store.add_agent(&agent).unwrap();
+            engine
+                .store
+                .add_agent(&crate::store::Agent {
+                    name: format!("api-{case}"),
+                    role: "solo".into(),
+                    cwd: worktree.display().to_string(),
+                    ..Default::default()
+                })
+                .unwrap();
+            let meta = BuildMeta {
+                retro_dir: retro.display().to_string(),
+                proposal: "p1".into(),
+                worktree: worktree.display().to_string(),
+                branch: "feat/x".into(),
+                pr: String::new(),
+            };
+            std::fs::write(
+                engine.agent_dir(&agent.name).join(META_FILE),
+                serde_json::to_string(&meta).unwrap(),
+            )
+            .unwrap();
+            std::fs::create_dir_all(cache_dir(&agent.name).join("target")).unwrap();
+            Build {
+                engine,
+                agent,
+                meta,
+                retro,
+                scratch,
+                _src: src,
+            }
+        }
+
+        /// The proposal's status and result, from its last decision.
+        pub fn last(&self) -> (String, String) {
+            let text = std::fs::read_to_string(self.retro.join("decisions.jsonl")).unwrap();
+            let v: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+            (
+                v["status"].as_str().unwrap().into(),
+                v["result"].as_str().unwrap().into(),
+            )
+        }
+    }
+
+    impl Drop for Build {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(cache_dir(&self.agent.name));
+            let _ = std::fs::remove_dir_all(self.engine.agent_dir(&self.agent.name));
+        }
     }
 }
 
@@ -2139,5 +2464,259 @@ mod tests {
         }
         std::fs::write(&base, "not json").unwrap();
         assert!(write_settings(&base, &out, &ours).is_err());
+    }
+
+    #[test]
+    fn check_billing_cases() {
+        let fixture: Value = serde_json::from_str(INIT_LINE).unwrap();
+        assert!(check_billing(&fixture).is_ok());
+        let mut missing = fixture.clone();
+        missing.as_object_mut().unwrap().remove("apiKeySource");
+        let cases = [
+            (json!({ "apiKeySource": "apiKeyHelper" }), true),
+            (json!({ "apiKeySource": "user" }), true),
+            (json!({ "apiKeySource": "project" }), true),
+            (json!({ "apiKeySource": "org" }), true),
+            (json!({ "apiKeySource": "temporary" }), true),
+            (json!({ "apiKeySource": "oauth" }), false),
+            (json!({ "apiKeySource": "none" }), false),
+            (json!({ "apiKeySource": "" }), false),
+            (json!({ "apiKeySource": 1 }), false),
+            (missing, false),
+        ];
+        for (init, ok) in cases {
+            let got = check_billing(&init);
+            assert_eq!(got.is_ok(), ok, "{init}");
+            if let Err(e) = got {
+                assert!(
+                    e.to_string()
+                        .starts_with("not billing to the personal key ("),
+                    "{e}"
+                );
+            }
+        }
+        let oauth: Value = serde_json::from_str(&init_line("oauth")).unwrap();
+        assert_eq!(
+            check_billing(&oauth).unwrap_err().to_string(),
+            "not billing to the personal key (oauth)"
+        );
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Ev {
+        RunEnd(bool),
+        Done,
+        Pr,
+        Stopped,
+    }
+
+    #[test]
+    fn a_build_ends() {
+        let url = "https://github.com/acme/drovr/pull/7";
+        let cases: &[(&str, &[Ev], &str, &str)] = &[
+            ("e-err", &[Ev::RunEnd(true)], "failed", "the budget ran out"),
+            ("e-ok", &[Ev::RunEnd(false)], "building", ""),
+            ("e-nopr", &[Ev::Done], "failed", "finished without a PR"),
+            ("e-pr", &[Ev::Pr, Ev::Done], "pr_opened", url),
+            ("e-stop", &[Ev::Stopped], "failed", "stopped"),
+            ("e-prstop", &[Ev::Pr, Ev::Stopped], "pr_opened", url),
+            ("e-pr-err", &[Ev::Pr, Ev::RunEnd(true)], "pr_opened", url),
+            (
+                "e-twice",
+                &[Ev::Stopped, Ev::RunEnd(true)],
+                "failed",
+                "stopped",
+            ),
+        ];
+        for (case, events, state, result) in cases {
+            let b = Build::new(case);
+            for ev in *events {
+                match ev {
+                    Ev::RunEnd(e) => on_run_end(
+                        &b.engine,
+                        &b.agent,
+                        &json!({ "is_error": e, "error": "the budget ran out" }),
+                    ),
+                    Ev::Done => on_report_done(&b.engine, &b.agent),
+                    Ev::Pr => report_pr(&b.engine, &b.agent, url).unwrap(),
+                    Ev::Stopped => on_stopped(&b.engine, &b.agent),
+                }
+            }
+            assert_eq!(b.last(), (state.to_string(), result.to_string()), "{case}");
+            let ended = *state != "building";
+            assert_eq!(!cache_dir(&b.agent.name).exists(), ended, "{case}: cache");
+            assert!(Path::new(&b.meta.worktree).exists(), "{case}: worktree");
+        }
+    }
+
+    #[test]
+    fn report_pr_checks_the_repo() {
+        let b = Build::new("rpr");
+        for bad in [
+            "https://github.com/other/drovr/pull/3",
+            "https://github.com/acme/drovr-fork/pull/3",
+            "https://github.com/acme/drovr/issues/3",
+            "https://github.com/acme/drovr/pull/3/files",
+            "https://github.com/acme/drovr/pull/x",
+            "https://github.com/acme/drovr/pull/",
+            "http://github.com/acme/drovr/pull/3",
+            "https://gitlab.com/acme/drovr/pull/3",
+        ] {
+            assert!(report_pr(&b.engine, &b.agent, bad).is_err(), "{bad}");
+            assert_eq!(b.last().0, "building", "{bad}");
+        }
+        let url = "https://github.com/acme/drovr/pull/42";
+        report_pr(&b.engine, &b.agent, url).unwrap();
+        assert_eq!(b.last(), ("pr_opened".into(), url.into()));
+        assert_eq!(read_build(&b.engine, &b.agent.name).unwrap().pr, url);
+        let api = b.engine.agent("api-rpr").unwrap();
+        assert!(report_pr(&b.engine, &api, url).is_err());
+    }
+
+    #[test]
+    fn github_repo_of_a_remote() {
+        let cases = [
+            ("git@github.com:acme/drovr.git", Some("acme/drovr")),
+            ("git@github.com:Acme/Drovr", Some("acme/drovr")),
+            ("https://github.com/acme/drovr.git", Some("acme/drovr")),
+            ("https://github.com/acme/drovr", Some("acme/drovr")),
+            ("ssh://git@github.com/acme/drovr.git", Some("acme/drovr")),
+            ("https://gitlab.com/acme/drovr.git", None),
+            ("/tmp/origin", None),
+            ("git@github.com:acme", None),
+        ];
+        for (url, want) in cases {
+            assert_eq!(github_repo(url).as_deref(), want, "{url}");
+        }
+    }
+
+    #[test]
+    fn git_after_start_trusts_nothing_in_the_worktree() {
+        let args: Vec<String> = untrusted_git(Path::new("/w"))
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let want = ["-c", "core.fsmonitor=", "-c", "core.hooksPath=/dev/null"];
+        assert!(args.windows(4).any(|w| w == want), "{args:?}");
+    }
+
+    #[test]
+    fn the_task_pushes_without_upstream() {
+        let p = code_proposal("p1", "feat: x");
+        let text = task_text(&p, "feat/x");
+        assert!(text.contains("`git push origin feat/x`"), "{text}");
+        assert!(!text.contains(" -u "), "{text}");
+        assert!(inside_worktree(
+            "Bash",
+            &json!({ "command": "git push origin feat/x" }),
+            Path::new("/w")
+        ));
+    }
+
+    /// A process that looks like `<name>`'s run to `run_alive`, in its own group.
+    fn fake_run(name: &str) -> std::process::Child {
+        use std::os::unix::process::CommandExt;
+        Command::new("sh")
+            .args(["-c", "sleep 30; :", "hook", "finished", name])
+            .process_group(0)
+            .spawn()
+            .unwrap()
+    }
+
+    fn exits(child: &mut std::process::Child) -> bool {
+        for _ in 0..20 {
+            if child.try_wait().unwrap().is_some() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        false
+    }
+
+    #[test]
+    fn the_guard_stops_a_run_not_on_the_key() {
+        let not_billing = "not billing to the personal key";
+        // (case, log, the run is still this pid's, stopped, state, result)
+        let cases = [
+            (
+                "g-oauth",
+                init_line("oauth"),
+                true,
+                true,
+                "failed",
+                "(oauth)",
+            ),
+            (
+                "g-ok",
+                init_line("apiKeyHelper"),
+                true,
+                false,
+                "building",
+                "",
+            ),
+            (
+                "g-silent",
+                String::new(),
+                true,
+                true,
+                "failed",
+                "(no init line)",
+            ),
+            ("g-later", init_line("oauth"), false, false, "building", ""),
+        ];
+        for (case, log, current, stopped, state, result) in cases {
+            let b = Build::new(case);
+            let mut child = fake_run(&b.agent.name);
+            let pid = child.id() as i64;
+            let stored = if current { pid } else { pid + 100_000 };
+            b.engine.store.set_pid(&b.agent.name, stored).unwrap();
+            let path = b.scratch.0.join("1.jsonl");
+            std::fs::write(&path, format!("{log}\n")).unwrap();
+            watch(
+                &b.engine,
+                &b.agent.name,
+                &path,
+                pid,
+                std::time::Duration::from_millis(300),
+            );
+            let want = if result.is_empty() {
+                String::new()
+            } else {
+                format!("{not_billing} {result}")
+            };
+            assert_eq!(b.last(), (state.to_string(), want), "{case}");
+            assert_eq!(exits(&mut child), stopped, "{case}: process");
+            if stopped {
+                let a = b.engine.agent(&b.agent.name).unwrap();
+                assert_eq!(a.run_state, "stopped", "{case}");
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    #[test]
+    fn the_guard_runs_on_its_own_thread() {
+        let b = Build::new("g-thread");
+        let mut child = fake_run(&b.agent.name);
+        let pid = child.id() as i64;
+        b.engine.store.set_pid(&b.agent.name, pid).unwrap();
+        let path = b.scratch.0.join("1.jsonl");
+        let log = format!("{}\n{{\"type\":\"assistant\"}}\n", init_line("none"));
+        std::fs::write(&path, log).unwrap();
+        guard(&b.engine, &b.agent.name, &path, pid)
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(
+            b.last(),
+            (
+                "failed".into(),
+                "not billing to the personal key (none)".into()
+            )
+        );
+        assert!(exits(&mut child));
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

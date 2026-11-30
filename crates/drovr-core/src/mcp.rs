@@ -552,8 +552,10 @@ impl Server {
         let s = |k: &str| a[k].as_str().unwrap_or("").to_string();
         let wait = |default: u64| a["wait_seconds"].as_u64().unwrap_or(default);
         match tool {
-            "report_pr" if builder => bail!("report_pr is not yet available"),
-            "report_pr" => bail!("only a self-improvement builder reports a PR"),
+            "report_pr" => {
+                crate::self_improve::report_pr(&self.engine, &me, &s("url"))?;
+                Ok(json!("recorded; now call report_done"))
+            }
             "whoami" => Ok(json!({
                 "name": me.name, "role": me.role, "group": me.group_name, "cwd": me.cwd, "ticket": me.ticket, "task": me.task
             })),
@@ -808,6 +810,7 @@ impl Server {
                     &json!({}),
                 )?;
                 self.engine.record_item(id);
+                crate::self_improve::on_report_done(&self.engine, &me);
                 if me.role == "worker" {
                     if let Some(lead) = st
                         .agents(Some(&me.group_name))?
@@ -1436,7 +1439,7 @@ mod tests {
         let err = builder
             .call("report_pr", &json!({ "url": "x" }))
             .unwrap_err();
-        assert!(err.to_string().contains("not yet"), "{err}");
+        assert!(!err.to_string().contains("isn't one of"), "{err}");
         for tool in ["send_message", "spawn_worker", "propose_command", "whoami"] {
             let err = builder.call(tool, &json!({})).unwrap_err();
             assert!(err.to_string().contains("isn't one of"), "{tool}: {err}");
@@ -1450,6 +1453,40 @@ mod tests {
         );
         assert!(api.call("report_pr", &json!({ "url": "x" })).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn report_pr_checks_the_repo() {
+        use crate::self_improve::testing::Build;
+        let server = |b: &Build, me: &str| {
+            let e = Engine::with(
+                Store::open(&b.scratch.0.join("t.db")).unwrap(),
+                b.engine.cfg.clone(),
+                "drovr".into(),
+            );
+            Server::new(e, me.into())
+        };
+        let b = Build::new("mcp-pr");
+        let builder = server(&b, &b.agent.name);
+        let other = "https://github.com/other/drovr/pull/3";
+        assert!(builder.call("report_pr", &json!({ "url": other })).is_err());
+        assert_eq!(b.last().0, "building");
+        let url = "https://github.com/acme/drovr/pull/5";
+        assert!(server(&b, "api-mcp-pr")
+            .call("report_pr", &json!({ "url": url }))
+            .is_err());
+        builder.call("report_pr", &json!({ "url": url })).unwrap();
+        builder
+            .call("report_done", &json!({ "summary": "opened it" }))
+            .unwrap();
+        assert_eq!(b.last(), ("pr_opened".into(), url.into()));
+
+        // `report_done` without a PR fails the build.
+        let b = Build::new("mcp-nopr");
+        server(&b, &b.agent.name)
+            .call("report_done", &json!({ "summary": "gave up" }))
+            .unwrap();
+        assert_eq!(b.last(), ("failed".into(), "finished without a PR".into()));
     }
 
     #[test]

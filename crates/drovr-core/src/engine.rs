@@ -633,6 +633,16 @@ impl Engine {
         Engine { keychain, ..self }
     }
 
+    /// The same engine on its own connection, for another thread.
+    pub fn reopen(&self) -> Result<Engine> {
+        Ok(Engine {
+            store: self.store.reopen()?,
+            cfg: self.cfg.clone(),
+            cli: self.cli.clone(),
+            keychain: self.keychain.clone(),
+        })
+    }
+
     pub fn agent(&self, name: &str) -> Result<Agent> {
         self.store
             .agent(name)?
@@ -1462,11 +1472,20 @@ impl Engine {
             .process_group(0)
             .spawn()
             .with_context(|| format!("starting {command}"))?;
-        self.store.set_pid(&agent.name, child.id() as i64)?;
+        let pid = child.id() as i64;
+        self.store.set_pid(&agent.name, pid)?;
         // Reap the wrapper so it doesn't linger as a zombie while we're alive.
         std::thread::spawn(move || {
             let _ = child.wait();
         });
+        // A builder that can't be watched for its billing doesn't run.
+        if agent.stage == crate::self_improve::STAGE {
+            let log = dir.join(format!("{run}.jsonl"));
+            if let Err(e) = crate::self_improve::guard(self, &agent.name, &log, pid) {
+                let _ = self.stop(&agent.name);
+                return Err(e);
+            }
+        }
         Ok(())
     }
 
@@ -1602,6 +1621,18 @@ impl Engine {
         });
         self.log_spend(&agent, agent.runs, priced, &event);
         self.record(name, "run_end", event);
+        // A stopped run is yours or the billing guard's to explain, and an
+        // interrupted one may be resumed.
+        let failed = next == "error" || (next == "interrupted" && !self.cfg.defaults.auto_resume);
+        let mut builder_end = end.clone();
+        builder_end["is_error"] = json!(failed);
+        if failed && end["error"].as_str().unwrap_or("").is_empty() {
+            builder_end["error"] = json!(match exit {
+                Some(code) => format!("the run exited with {code}"),
+                None => "the run was interrupted".into(),
+            });
+        }
+        crate::self_improve::on_run_end(self, &agent, &builder_end);
         // A stage agent may be asked for a checkpoint, or continued fresh.
         if (next == "idle" || next == "done")
             && self.after_stage_run(&agent, &end, log.as_deref().unwrap_or(""))?
@@ -1778,6 +1809,7 @@ impl Engine {
     pub fn stop_by_you(&self, name: &str) -> Result<()> {
         self.stop(name)?;
         self.record(name, "stopped", json!({ "by": "you" }));
+        crate::self_improve::on_stopped(self, &self.agent(name)?);
         self.stop_reviewer(name);
         Ok(())
     }
@@ -3526,6 +3558,55 @@ mod tests {
         let p = prompt_of(&engine, "worksetup-builder");
         assert!(!p.contains("## Memory") && !p.contains("## Datadog"), "{p}");
         assert!(!p.contains("/work/memory"), "{p}");
+    }
+
+    #[test]
+    fn how_a_builders_runs_end_its_build() {
+        use crate::self_improve::testing::Build;
+        let b = Build::new("eng-stop");
+        b.engine.stop_by_you(&b.agent.name).unwrap();
+        assert_eq!(b.last(), ("failed".into(), "stopped".into()));
+
+        // (case, log, exit, run_state before, state, result)
+        let budget = r#"{"type":"result","subtype":"error_max_budget_usd","is_error":true}"#;
+        let fine = r#"{"type":"result","subtype":"success","is_error":false,"result":"asked"}"#;
+        let cases = [
+            (
+                "eng-budget",
+                budget,
+                Some("1"),
+                "working",
+                "failed",
+                "error_max_budget_usd",
+            ),
+            (
+                "eng-crash",
+                "",
+                Some("2"),
+                "working",
+                "failed",
+                "the run exited with 2",
+            ),
+            ("eng-fine", fine, Some("0"), "working", "building", ""),
+            // `send_now` stops a run to start the next one.
+            ("eng-killed", "", None, "stopped", "building", ""),
+        ];
+        for (case, log, exit, run_state, state, result) in cases {
+            let b = Build::new(case);
+            let name = &b.agent.name;
+            b.engine
+                .store
+                .set_agent(name, "run_state", run_state)
+                .unwrap();
+            let runs = b.engine.agent_dir(name).join("runs");
+            std::fs::write(runs.join("0.jsonl"), format!("{log}\n")).unwrap();
+            let _ = std::fs::remove_file(runs.join("0.exit"));
+            if let Some(code) = exit {
+                std::fs::write(runs.join("0.exit"), code).unwrap();
+            }
+            b.engine.finished(name).unwrap();
+            assert_eq!(b.last(), (state.into(), result.into()), "{case}");
+        }
     }
 
     #[test]

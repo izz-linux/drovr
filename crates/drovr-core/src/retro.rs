@@ -729,6 +729,16 @@ pub(crate) fn read_meta(dir: &Path) -> Result<Retro> {
     Ok(r)
 }
 
+/// A proposal's status: pending, approved, dismissed, building, pr_opened
+/// or failed.
+pub(crate) fn status_of(dir: &Path, id: &str) -> String {
+    proposals(dir)
+        .into_iter()
+        .find(|p| p.id == id)
+        .map(|p| p.status)
+        .unwrap_or_default()
+}
+
 /// A retro's proposals, with what you decided about each.
 fn proposals(dir: &Path) -> Vec<Proposal> {
     let mut list: Vec<Proposal> = std::fs::read_to_string(dir.join("proposals.json"))
