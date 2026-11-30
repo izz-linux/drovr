@@ -485,6 +485,83 @@ pub(crate) fn clip(v: &Value, max: usize) -> Value {
     }
 }
 
+/// The most the standing instructions and the skills they link may take.
+pub const STANDING_CAP: usize = 60_000;
+const STANDING_FILE_CAP: usize = 20_000;
+
+/// One file in the standing instructions: an instruction file, or a skill it links.
+struct StandingItem {
+    name: String,
+    path: String,
+    /// The file name a skill is linked from; None for an instruction file.
+    from: Option<String>,
+    /// False for a link that can't name a skill.
+    valid: bool,
+}
+
+impl StandingItem {
+    fn read(&self) -> std::io::Result<String> {
+        if !self.valid {
+            return Err(std::io::ErrorKind::NotFound.into());
+        }
+        std::fs::read_to_string(&self.path)
+    }
+}
+
+fn standing_items(cfg: &Config) -> Vec<StandingItem> {
+    let linked = crate::skills::linked(cfg);
+    let dir = crate::skills::skills_dir(cfg);
+    let mut items = vec![];
+    for file in &cfg.defaults.instructions {
+        let path = crate::config::expand_tilde(file);
+        let raw_name = std::path::Path::new(&path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.clone());
+        // A skill's file is SKILL.md; its folder is the name that means something.
+        let name = if raw_name == "SKILL.md" {
+            std::path::Path::new(&path)
+                .parent()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| raw_name.clone())
+        } else {
+            raw_name.clone()
+        };
+        items.push(StandingItem {
+            name,
+            path,
+            from: None,
+            valid: true,
+        });
+        for (_, skill) in linked.iter().filter(|(from, _)| from == file) {
+            let valid = crate::skills::valid_name(skill);
+            items.push(StandingItem {
+                name: skill.clone(),
+                path: dir.join(skill).join("SKILL.md").display().to_string(),
+                from: Some(raw_name.clone()),
+                valid,
+            });
+        }
+    }
+    items
+}
+
+/// The characters the instruction files and linked skills would take, each
+/// capped as in the prompt.
+pub fn standing_size(cfg: &Config) -> usize {
+    standing_items(cfg)
+        .iter()
+        .filter_map(|i| i.read().ok())
+        .map(|raw| {
+            prompts::instruction_text(&raw)
+                .chars()
+                .count()
+                .min(STANDING_FILE_CAP)
+        })
+        .sum()
+}
+
 pub(crate) fn truncate(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         s.to_string()
@@ -689,16 +766,24 @@ impl Engine {
                 &self.cfg.your_name(),
             );
         }
-        text += &self.standing_instructions();
+        if agent.stage != "self_improve" {
+            text += &self.standing_instructions();
+            let index = crate::skills::index(&self.cfg, 4_000);
+            if !index.is_empty() {
+                text += "\n";
+                text += &index;
+            }
+        }
         let path = self.agent_dir(&agent.name).join("system.md");
         std::fs::write(&path, text)?;
         Ok(path)
     }
 
-    /// `defaults.instructions` as a prompt section, read fresh on every run.
+    /// `defaults.instructions` as a prompt section, read fresh on every run,
+    /// each file followed by the skills it links.
     fn standing_instructions(&self) -> String {
-        let files = &self.cfg.defaults.instructions;
-        if files.is_empty() {
+        let items = standing_items(&self.cfg);
+        if items.is_empty() {
             return String::new();
         }
         let you = self.cfg.your_name();
@@ -709,37 +794,31 @@ impl Engine {
             &you,
         );
         let mut used = 0;
-        for file in files {
-            let path = crate::config::expand_tilde(file);
-            let name = std::path::Path::new(&path)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.clone());
-            // A skill's file is SKILL.md; its folder is the name that means something.
-            let name = if name == "SKILL.md" {
-                std::path::Path::new(&path)
-                    .parent()
-                    .and_then(|p| p.file_name())
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or(name)
-            } else {
-                name
-            };
-            match std::fs::read_to_string(&path) {
+        for item in items {
+            let name = &item.name;
+            match item.read() {
                 Ok(raw) => {
-                    let body = truncate(&prompts::instruction_text(&raw), 20_000);
+                    let body = truncate(&prompts::instruction_text(&raw), STANDING_FILE_CAP);
                     used += body.chars().count();
-                    if used > 60_000 {
+                    if used > STANDING_CAP {
                         out += "\n- drovr left out the rest: standing instructions are capped at 60,000 characters.\n";
                         break;
                     }
                     out += &format!("\n### {name}\n\n{body}\n");
                 }
-                Err(e) => {
-                    out += &format!(
-                        "\n### {name}\n\n- drovr couldn't read {path} ({e}). Tell {you}.\n"
-                    );
-                }
+                Err(e) => match &item.from {
+                    Some(from) => {
+                        out += &format!(
+                            "\n### {name}\n\n- drovr couldn't find skill {name} (linked from {from}). Tell {you}.\n"
+                        );
+                    }
+                    None => {
+                        out += &format!(
+                            "\n### {name}\n\n- drovr couldn't read {} ({e}). Tell {you}.\n",
+                            item.path
+                        );
+                    }
+                },
             }
         }
         out
@@ -3213,6 +3292,145 @@ mod tests {
         let agent = engine.agent(name).unwrap();
         let path = engine.system_prompt_file(&agent).unwrap();
         std::fs::read_to_string(path).unwrap()
+    }
+
+    /// A standing file that links `links`, with skills under `skills/`.
+    fn skills_engine(case: &str, standing: &str, skills: &[(&str, &str)]) -> (PathBuf, Engine) {
+        let dir = std::env::temp_dir().join(format!("drovr-skl-{}-{case}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (name, body) in skills {
+            std::fs::create_dir_all(dir.join("skills").join(name)).unwrap();
+            std::fs::write(dir.join("skills").join(name).join("SKILL.md"), body).unwrap();
+        }
+        let file = dir.join("skills/drovr-sre-standing-rules/SKILL.md");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, standing).unwrap();
+        let mut cfg = Config::default();
+        cfg.defaults.auto_wake = false;
+        cfg.defaults.instructions = vec![file.display().to_string()];
+        cfg.retro.skills_dir = dir.join("skills").display().to_string();
+        let engine = Engine::with(
+            Store::open(&dir.join("t.db")).unwrap(),
+            cfg,
+            PathBuf::from("drovr"),
+        );
+        for (name, stage) in [
+            (format!("{case}-solo"), ""),
+            (format!("{case}-builder"), "self_improve"),
+        ] {
+            engine
+                .store
+                .add_agent(&Agent {
+                    name,
+                    role: "solo".into(),
+                    stage: stage.into(),
+                    ..Agent::default()
+                })
+                .unwrap();
+        }
+        (dir, engine)
+    }
+
+    #[test]
+    fn linked_skills_follow_their_file() {
+        let (_d, engine) = skills_engine(
+            "follow",
+            "Use pnpm.\n\n## Always load\n\n- terraform-plans\n",
+            &[(
+                "terraform-plans",
+                "---\nname: tp\n---\n\nAlways plan first.\n",
+            )],
+        );
+        let p = prompt_of(&engine, "follow-solo");
+        let a = p.find("### drovr-sre-standing-rules").expect(&p);
+        let b = p.find("### terraform-plans").expect(&p);
+        assert!(a < b, "{p}");
+        assert!(p[b..].contains("Always plan first."), "{p}");
+    }
+
+    #[test]
+    fn a_missing_link_is_reported() {
+        for name in [
+            "nope",
+            "../etc/passwd",
+            "Has-Caps",
+            "-lead",
+            &"a".repeat(65),
+        ] {
+            let (_d, engine) = skills_engine(
+                "missing-link",
+                &format!("Rules.\n\n## Always load\n\n- {name}\n"),
+                &[],
+            );
+            let p = prompt_of(&engine, "missing-link-solo");
+            let want = format!("drovr couldn't find skill {name} (linked from SKILL.md). Tell");
+            assert!(p.contains(&want), "{name}\n{p}");
+        }
+    }
+
+    #[test]
+    fn linked_skills_share_the_cap() {
+        let (_d, engine) = skills_engine(
+            "cap",
+            &format!(
+                "{}\n\n## Always load\n\n- big-a\n- big-b\n- big-c\n",
+                "x".repeat(50_000)
+            ),
+            &[
+                ("big-a", &"a".repeat(15_000)),
+                ("big-b", &"b".repeat(15_000)),
+                ("big-c", &"c".repeat(15_000)),
+            ],
+        );
+        let p = prompt_of(&engine, "cap-solo");
+        assert!(
+            p.contains("drovr left out the rest"),
+            "{}",
+            &p[p.len() - 500..]
+        );
+    }
+
+    #[test]
+    fn unlinked_skills_are_indexed() {
+        let (_d, engine) = skills_engine(
+            "index",
+            "Rules.\n",
+            &[(
+                "helm-upgrades",
+                "---\ndescription: Upgrade charts\n---\nbody\n",
+            )],
+        );
+        let p = prompt_of(&engine, "index-solo");
+        assert!(p.contains("## Skills"), "{p}");
+        assert!(p.contains("- helm-upgrades: Upgrade charts"), "{p}");
+    }
+
+    #[test]
+    fn the_builder_gets_no_standing_rules_or_index() {
+        let (_d, engine) = skills_engine(
+            "builder",
+            "Rules.\n",
+            &[("helm-upgrades", "---\ndescription: d\n---\nbody\n")],
+        );
+        let p = prompt_of(&engine, "builder-builder");
+        assert!(!p.contains("## Standing instructions"), "{p}");
+        assert!(!p.contains("## Skills"), "{p}");
+    }
+
+    #[test]
+    fn standing_size_counts_files_and_links_each_capped() {
+        let (_d, engine) = skills_engine(
+            "size",
+            &format!(
+                "{}\n\n## Always load\n\n- big\n- nope\n",
+                "x".repeat(30_000)
+            ),
+            &[("big", &"y".repeat(5_000))],
+        );
+        let n = standing_size(&engine.cfg);
+        assert!((24_900..=25_100).contains(&n), "{n}");
+        let (_d, engine) = skills_engine("size2", "short", &[]);
+        assert!(standing_size(&engine.cfg) < 100);
     }
 
     #[test]

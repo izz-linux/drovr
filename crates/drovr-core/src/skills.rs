@@ -99,7 +99,17 @@ pub fn set_link(text: &str, name: &str, add: bool) -> String {
     keep.concat()
 }
 
-fn skills_dir(cfg: &Config) -> PathBuf {
+/// Lowercase letters, digits and dashes, not starting with a dash, up to 64.
+pub(crate) fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && !name.starts_with('-')
+}
+
+pub(crate) fn skills_dir(cfg: &Config) -> PathBuf {
     PathBuf::from(expand_tilde(&cfg.retro.skills_dir))
 }
 

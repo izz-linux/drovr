@@ -657,13 +657,7 @@ fn check_change(change: &Value) -> Result<()> {
 }
 
 fn skill_name(name: &str) -> Result<&str> {
-    let ok = !name.is_empty()
-        && name.len() <= 64
-        && name
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-        && !name.starts_with('-');
-    if !ok {
+    if !crate::skills::valid_name(name) {
         bail!("skill names are lowercase letters, digits and dashes (got {name:?})");
     }
     Ok(name)
