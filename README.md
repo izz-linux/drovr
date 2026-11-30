@@ -59,6 +59,7 @@ drovr is at version 0.18.0. <!-- x-release-please-version -->
 **Not yet checked:**
 
 - Codex agents with a logged-in Codex, doing real work.
+- A self-improvement build with a real Claude Code and personal key: the `apiKeySource` the init line reports under `apiKeyHelper` (the check was written against a stand-in), the Bash sandbox, and saving the key from Settings.
 
 ## Quick start
 
@@ -303,7 +304,7 @@ drovr records what each run cost, in its database (`drovr.db` in its state folde
 - **Spend by day:** stacked by harness, for the last 2, 4, 8, 12 or 26 weeks, which start on Mondays. A ◆ marks each day a retro was started. **Show table** gives the same numbers as a table.
 - **By harness, model, stage and ticket:** each adds up to the total. A model run through OpenCode is marked `(OC)`, apart from the same model in Claude Code. A run on several tickets is split evenly between them.
 
-Runs whose CLI reported no cost are counted separately, and the totals leave them out. A retro with no cost in the spend log, such as one from before the log, isn't in the average retro.
+Runs whose CLI reported no cost are counted separately, and the totals leave them out. Builder runs on your personal key (see [Self-improvement](#self-improvement)) show on their own line, **Personal (drovr builds)**, and every other figure leaves them out. A retro with no cost in the spend log, such as one from before the log, isn't in the average retro.
 
 With the workflow on, the watcher also keeps what became of each PR it follows (`watch.github_repos`): when it was ready, merged or closed, pushes and failed CI once it was ready, how many of its heads others reviewed, and its size. The Overview shows the cost per merged PR (everything spent, divided by the PRs merged), the share reworked, and the median time from ready to merged.
 
@@ -354,14 +355,73 @@ Part of the ticket workflow (`workflow.enabled`), and it runs only when you star
    - **wake_rule:** a `watch.rules` entry.
    - **process:** a setting such as `stages.order`, or a change described for you to make.
    - **skill_edit / new_skill:** a whole `SKILL.md`.
+   - **skill_link / skill_unlink:** load a skill in full for every agent, or stop loading it (see [Linked and scoped skills](#linked-and-scoped-skills)).
+   - **drovr_change:** a change to drovr's own code: a Conventional Commit title and a spec. Approving it starts a builder that opens a PR (see [Self-improvement](#self-improvement)). Only offered when `self_improve.source_dir` is set.
 
    It also publishes a short report to Reports.
-3. **You decide:** proposals appear under **Retros** in Insights. **Approve** one at a time, or **Approve all**, or **Dismiss**. Approving applies it:
-   - **Config changes:** written to your `config.toml` with its comments and layout kept. The file before the change is saved beside it as `config.toml.before-retro`. drovr only changes the keys above.
+3. **You decide:** proposals appear under **Retros** in Insights. **Approve** one at a time, or **Approve all**, or **Dismiss**. **Approve all** skips `skill_link`, `skill_unlink` and `drovr_change`, which you approve one at a time. Approving applies it:
+   - **Config changes:** written to your `config.toml` with its comments and layout kept. The file before the change is saved beside it as `config.toml.before-retro`. drovr only changes these keys: `stages.models.<stage>`, `stages.order`, `stages.build_checkpoint_tokens`, `stages.build_checkpoint_usd`, `stages.tidy_on_close`, `watch.rules.<rule>`, `watch.merged_transition`, `retro.model`, `watch.jira_poll_secs`, `watch.pr_poll_secs`, `agent_queries.model` and `reports.archive_after_days`. Anything else, such as `defaults.instructions` or `permissions.auto_allow`, is yours to change.
    - **Skills:** written to `retro.skills_dir/<name>/SKILL.md` (`~/.claude/skills`), with the one it replaces kept beside it.
+   - **Links:** written under `## Always load` in the standing file, with the file before the change kept beside it.
    - **The record:** every approval and dismissal goes into the tickets' records and the retro's `decisions.jsonl`. Every later retro is told about them, whichever tickets it's on.
 
    Once its agent has finished and you've decided every proposal, a retro folds away under **N finished retros** at the bottom of **Retros**, one line each with what you approved and dismissed; click one to see it again. Tickets aren't removed once they've had a retro. You can run another on them later, and it sees the earlier one in their records.
+
+**The retro pushes back on itself.** A `process` proposal with an empty `change` is "a change you make yourself". Before it submits one, the retro has to say in `why` what it checked (config keys, `watch.rules`, skills, drovr's MCP tools) and why none of them does it. `submit_proposals` refuses one whose `why` is too short to say that. When a code change would do it, the retro proposes a `drovr_change` instead.
+
+**drovr's source, read-only.** With `self_improve.source_dir` set, the retro is told where your drovr checkout is and may read it, to see which config keys, rules, MCP tools and prompts exist:
+
+- **Claude Code:** the folder is passed with `--add-dir`, and Edit and Write there are denied.
+- **OpenCode:** a `deny` rule for edits there.
+- **Codex:** its sandbox reads the whole disk, so the folder is readable and never a writable root. A retro with the folder set never runs in `danger-full-access`; it's moved to `workspace-write`.
+
+These rules don't stop every write. The retro's Bash commands still go through the permission prompt, so one that writes there comes to your Inbox, unless `permissions.auto_allow` covers it. On Codex, the folder is writable if it's inside the retro's folder, or if `codex.extra_args` adds it as a writable root.
+
+#### Linked and scoped skills
+
+The standing skill in `defaults.instructions` reaches every agent, so it fills up with lessons that only fit one kind of work. The retro is told to keep standing rules for what applies to every agent on every task, and to put the rest in **scoped skills**, named after a technology or kind of work (`terraform-plans`, `helm-upgrades`, `pr-review`). It can propose moving a narrow rule out of the standing skill: a `skill_edit` of the standing skill and a `new_skill` (or `skill_edit`) of the scoped one, each naming the other in its `why`.
+
+- **Linked skills** load in full for every agent. A file in `defaults.instructions` lists them under a `## Always load` heading, one `- <name>` per line, and each resolves to `retro.skills_dir/<name>/SKILL.md`. drovr adds each as its own `### <name>` section after the file that links it. Links go one level deep: a linked skill's own `## Always load` is ignored, and a skill already included is skipped. A missing skill is reported to the agent, which tells you.
+- **Only you add a link.** The retro proposes one with `skill_link` and says in its evidence how many of the tickets it was relevant to. A `new_skill` can't have an `## Always load` section, and a `skill_edit` can't change the standing file's, so only `skill_link` and `skill_unlink` change links.
+- **The cap:** standing instructions and the skills they link share one 60,000-character cap. Past 80% of it, **Retros** shows a warning with the total, and the retro is told the budget is tight. A `skill_link` or `skill_unlink` proposal shows the skill's description, its size, and the total once it's approved.
+- **Other skills** are listed, not loaded. Every agent's prompt gets a `## Skills` index with one line for each skill in `retro.skills_dir` that nothing links (`- <name>: <description> (<path>)`), and is told to read a skill's file before working in its area. The index stops at about 4,000 characters, with a line saying how many more there are. It works on every harness, since the agent just reads a file.
+- **In Settings:** **Self-improvement** lists every skill, linked or not, with its size and the standing total against the cap.
+
+### Self-improvement
+
+When the retro finds something only a code change to drovr would fix, it proposes a `drovr_change`. Approving one starts a **builder**, a Claude Code agent that makes the change in a worktree of your drovr checkout and opens a PR. It's billed to your **personal** Anthropic API key, and it commits as your personal identity. It never uses your work login, your work settings or a gateway. Set it up under `[self_improve]`, and save the key in Settings → **Self-improvement** (see [USAGE.md](USAGE.md#set-up-self-improvement)). Until everything is set up, **Approve** on a `drovr_change` is disabled and lists what's missing.
+
+**The key** is kept in the macOS Keychain (service `drovr-self-improve`, account `drovr`). Settings saves it and only ever says whether one is set. The builder's Claude Code gets it through its `apiKeyHelper` setting, which reads the Keychain item, so the key is never in the builder's environment or any process it starts. macOS may ask once to allow `security` to read it.
+
+**Why it's kept apart:** on a work Mac, Claude Code is signed in to your work account, and your settings may route it through a gateway. The builder starts from a blank Claude Code setup:
+
+- **Its own folder:** a git worktree under drovr's data folder, `self-improve/worktrees/<branch>`, on a new `feat/<slug>` or `fix/<slug>` branch (from the title's type) off `origin/main`. Its git identity is set in that worktree only: `user.email`, `user.signingkey`, `gpg.format` and `commit.gpgsign`. drovr checks the key can sign before the builder starts.
+- **Its own Claude Code config:** `CLAUDE_CONFIG_DIR` is `<claude_config_dir>/<builder name>`, with no login in it. Its `settings.json` is yours from `<claude_config_dir>/settings.json`, if you keep one there, with drovr's on top. It runs the plain `claude` on `PATH` with `--setting-sources user` and `--strict-mcp-config`: not `claude.command` or `claude.extra_args`, no shared memory, no standing instructions or skills index, no project settings and no MCP servers but drovr's. The repo's `CLAUDE.md` still applies.
+- **Its own environment:** it starts empty, with only `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TERM` and `SSH_AUTH_SOCK` passed on, plus drovr's `DROVR_HOME` and `DROVR_AGENT`. Your tokens, cloud credentials and `ANTHROPIC_*` variables don't reach it.
+- **What it reads:** `Read` deny rules (which also cover Grep and Glob) shut off everything under your home folder and drovr's data folder, except its worktree and its caches.
+- **Its commands:** Claude Code's Bash sandbox is on, with no unsandboxed fallback. Commands write only to the worktree and the builder's own caches, `self-improve/cache/<name>/{cargo,target,pnpm}` in drovr's data folder (through `CARGO_HOME`, `CARGO_TARGET_DIR` and `npm_config_store_dir`), and reach only crates.io, npm and GitHub. The builder can't write `.git`, `.claude` or `.mcp.json` in its worktree, so it can't give itself permissions, hooks or MCP servers.
+- **What runs without asking:** reading and editing inside the worktree, and Bash commands there that fit a fixed list (`cargo build`, `test`, `check`, `clippy`, `fmt` and `run`; `pnpm install` with `--frozen-lockfile` or `--offline`, and `pnpm check`, `build`, `test` and `cli`; plain file commands such as `ls`, `cat`, `cp` and `rm`; `git` `status`, `diff`, `log`, `add`, `commit`, `push` and a few more, pushing only to a `feat/`, `fix/` or other typed branch; `gh pr create` and `gh pr view`). Everything else comes to your Inbox, whatever `permissions.auto_allow` and `defaults.permission_mode` say. `rg` and `find` aren't on the list: the builder uses Claude Code's Grep and Glob.
+- **Its tools:** only `ask_human`, `set_status`, `report_pr` and `report_done` from drovr, plus `approve` as its permission prompt.
+- **Its budget and model:** `--max-budget-usd` from `self_improve.max_budget_usd` ($10), and `self_improve.model`, or Claude Code's default.
+
+**The billing check.** Every builder run starts a `drovr hook guard` beside it. The guard reads the run's first `system`/`init` line and stops the run unless its `apiKeySource` is `user`, `project`, `org`, `temporary` or `apiKeyHelper`: an API key. A missing value, `oauth` (a subscription login) or no init line within 30 seconds stops it too, and the build fails with "not billing to the personal key" and the reason. The check bounds what a wrong setup can spend; it doesn't prevent it, since the first request may already have gone out when it stops the run.
+
+**States.** A `drovr_change` goes **pending → approved → building**, then **pr_opened** or **failed**:
+
+- **building:** once the builder has started. It shows in the app like any other agent, named `self-<slug>`.
+- **pr_opened:** when it calls `report_pr`. drovr accepts only `https://github.com/<owner>/<repo>/pull/<n>` on your checkout's `origin` repo. The builder pushes with `git push origin <branch>`. **Retros** shows the PR link.
+- **failed,** with the reason: the billing check, a run that errors or runs out of budget, `report_done` without a PR, or you stopping or removing the builder. **Approve again** starts a new builder on a new branch.
+
+Each change of state is a line in the retro's `decisions.jsonl` and in its tickets' records. The worktree is kept when a build ends, for you to look at; its caches are removed.
+
+**Spend:** builder runs are tagged personal in the spend log. Insights shows them on their own line, **Personal (drovr builds)**, and leaves them out of every other figure. Builders have no ticket, so retros don't count their runs either.
+
+**Limits.** These are accepted risks:
+
+- **Code the builder writes runs.** `build.rs`, tests and `package.json` scripts run through cargo and pnpm. The sandbox confines them, but they can write `$TMPDIR` and reach the allowed domains.
+- **That code can read the `gh` token,** which the builder needs to open PRs, and your signing key.
+- **Enterprise managed settings** (`/Library/Application Support/ClaudeCode/managed-settings.json`) still apply to the builder, and nothing can turn them off.
+- **You review every PR before merging it.** Nothing merges or releases on its own; release-please and the signed release flow stay the only way to ship.
 
 ### Pipeline (the watcher)
 
@@ -661,6 +721,7 @@ Agents read text other people write (tickets, pages, Slack messages), and that t
 - **Opening files:** **Open in browser** and **Show folder** open only HTML pages and plain folders in those places, never an app, a script or a `.command` file.
 - **Agents' tools:** `WebFetch` isn't auto-allowed: with `Read` also allowed, an agent could otherwise send any file anywhere without asking.
 - **Datadog reads:** with `datadog.pup` on, only a single plain `pup` command with no write words runs without asking, and always with `--read-only`. Anything that chains, pipes, redirects or substitutes comes to you.
+- **Self-improvement builders:** they run on your personal key in a blank Claude Code setup, with an empty environment, Read deny rules, Claude Code's Bash sandbox and a fixed list of commands that run without asking. What that doesn't contain is under [Self-improvement](#self-improvement).
 - **Lookups:** they run unattended, so they get only read-only tools that can't reach arbitrary web addresses: no fetchers, browsers or scrapers. `agent_queries.servers` can limit them further to named MCP servers.
 - **The phone page** (off by default): every API call needs the access token, from the cookie the sign-in link sets or an `Authorization: Bearer` header, plus an `X-Drovr` header, which a page on another site can't send. The diff endpoint only reads repos Code review lists for that agent. Reports are served sandboxed, with no origin, so a report's scripts can't read the cookie or call the API; they're served under a key that changes each time the server starts, and only from the plans folder. Anyone with the token can do what you can in the Inbox, including run proposed commands, so keep the link private, and use HTTPS (`remote.tls_cert`) or Tailscale on any network you don't trust: over plain HTTP the token crosses the network readable. To sign every phone out, delete `remote-token` in drovr's data folder (or change `remote.token`) and restart drovr.
 
@@ -682,11 +743,14 @@ Agents read text other people write (tickets, pages, Slack messages), and that t
 | `handoff` | A stage agent ends its stage; you approve it or send it back. Only with `workflow.enabled`, in a group made with it on |
 | `checkpoint` | The build stage writes where it is, to continue in a fresh session. Only with `workflow.enabled`, in a group made with it on |
 | `submit_proposals` | A retro's agent submits its proposals, each with evidence. Only with `workflow.enabled` |
+| `report_pr` | A self-improvement builder reports the PR it opened. Only `https://github.com/<owner>/<repo>/pull/<n>` on the `origin` of `self_improve.source_dir`. Builders only |
 | `report_done` | Mark the task finished, with a summary |
 | `record_decision` | Record a decision the agent made itself (question, options, choice, why) in the ticket's record. Only with `workflow.enabled` |
 | `draft_jira_update` | Draft a Jira comment or status move for you to edit and post. Only with `workflow.enabled` |
 | `wait_for_release` | Wait for a release of `owner/repo` and be woken when it's published (see [Releases agents wait for](#releases-agents-wait-for)); `clear` stops waiting. Orchestrators can set a worker's wait with `agent`. Only with `workflow.enabled` |
 | `approve` | The permission prompt used by headless runs (OpenCode's plugin reaches the same check through `drovr hook permission`) |
+
+A self-improvement builder gets only `ask_human`, `set_status`, `report_pr` and `report_done`, plus `approve` as its permission prompt.
 
 ## Configuration
 
@@ -725,8 +789,8 @@ drovr reads `~/.config/drovr/config.toml`. Every key is optional, and [`config.e
 | `workflow.enabled` | `false` | The ticket workflow: each ticket's record, the timeline, `record_decision`, the watcher and Pipeline. Off, drovr works as before (see [The record](#the-record-timeline)) |
 | `watch.jql` | your open sprint | The tickets the watcher follows |
 | `watch.github_repos` | `[]` | Where to look for their PRs: `owner/repo` or `owner/*` |
-| `watch.jira_poll_secs` | `300` | How often the watcher reads Jira |
-| `watch.pr_poll_secs` | `120` | How often it reads PRs (at most 60 while checks run) |
+| `watch.jira_poll_secs` | `300` | How often the watcher reads Jira. A retro can propose changing it |
+| `watch.pr_poll_secs` | `120` | How often it reads PRs (at most 60 while checks run). A retro can propose changing it |
 | `watch.gh` | `"gh"` | The GitHub CLI |
 | `watch.rules.<rule>` | see [the table](#what-the-watcher-does-about-a-change) | `wake`, `ask` or `ignore` for `ci_failed`, `ci_passed`, `changes_requested`, `new_review`, `ready_for_review`, `conflict`, `approved_green`, `merged`, `pr_closed`, `jira_changed` |
 | `watch.merged_transition` | `""` | When a ticket's PR merges, also draft moving the ticket with this transition (twg: its id) |
@@ -744,13 +808,20 @@ drovr reads `~/.config/drovr/config.toml`. Every key is optional, and [`config.e
 | `retro.model` | `""` | The retro agent's model; empty for the default |
 | `retro.skills_dir` | `"~/.claude/skills"` | Where approved skill proposals are written |
 | `retro.hide_decided` | `true` | Hide a ticket from the retro picker once you've decided every proposal of its retros, until there's new work on it |
+| `self_improve.source_dir` | `""` | Your drovr checkout. Retros may read it, and a `drovr_change` is built in a worktree of it. Empty turns `drovr_change` off (see [Self-improvement](#self-improvement)) |
+| `self_improve.model` | `""` | The builder's model; empty for Claude Code's default |
+| `self_improve.max_budget_usd` | `10` | The most one builder run may spend (`--max-budget-usd`); `defaults.max_budget_usd` doesn't apply to it |
+| `self_improve.git_email` | `""` | The builder's commit email, set in its worktree only |
+| `self_improve.signing_key` | `""` | The builder's signing key: a path to an SSH key, or a GPG key id. Commits are always signed |
+| `self_improve.signing_format` | `"ssh"` | `ssh` or `openpgp` (git's `gpg.format`) |
+| `self_improve.claude_config_dir` | `"~/.local/share/drovr/self-improve/claude"` | The builder's own Claude Code config, apart from your work login. Each builder gets `<claude_config_dir>/<name>`, on top of a `settings.json` you may keep here. The personal key isn't here: it's in the Keychain, saved from Settings |
 | `permissions.auto_allow` | read-only tools, `WebSearch` and `mcp__drovr__*` | Tools headless agents use without asking; a trailing `*` matches a prefix. `Tool(glob)` allows a tool only for files the glob matches, e.g. `Write(~/.claude/plans/**)`: `~` is your home, `*` matches within one path segment, `**` any number of them, relative paths are from the agent's folder, and every file a call touches (each one in a patch) must match. `WebFetch` asks in the Inbox: with `Read` allowed too, an agent misled by text in a ticket, page or Slack message could otherwise send your files to any URL. Add it back if you accept that. |
 | `permissions.wait_seconds` | `900` | How long a permission request waits for you before it's denied |
 | `orchestrator.auto_spawn` | `true` | Start workers without asking first |
 | `orchestrator.max_workers` | `6` | Maximum number of workers per group |
 | `commands.timeout_seconds` | `600` | Time limit for commands you approve |
 | `reports.dir` | `"~/.claude/plans"` | Where reports are saved and listed |
-| `reports.archive_after_days` | `0` | Move plans whose newest file is older than this many days into `<reports.dir>/archive/`, whole and never deleted; `0` turns it off. Runs daily and from Settings → **Clean up now**. A group's folder, `retros`, `archive` symlinks and anything starting with `.` stay |
+| `reports.archive_after_days` | `0` | Move plans whose newest file is older than this many days into `<reports.dir>/archive/`, whole and never deleted; `0` turns it off. Runs daily and from Settings → **Clean up now**. A group's folder, `retros`, `archive` symlinks and anything starting with `.` stay. A retro can propose changing it |
 | `inbox.keep_days` | `0` | Remove resolved Inbox items older than this many days, except an answer its agent hasn't received yet; `0` turns it off |
 | `datadog.pup` | `false` | Agents query Datadog with `pup`: read-only pup commands run without asking (with `--read-only` added), writes come to the Inbox (see [Datadog](#datadog)) |
 | `datadog.site` | `""` | Your Datadog site if it isn't US1, e.g. `"us5.datadoghq.com"`; passed to agents and lookups as `DD_SITE` |
@@ -765,7 +836,7 @@ drovr reads `~/.config/drovr/config.toml`. Every key is optional, and [`config.e
 | `[herdr]` | herdr's documented CLI | The herdr command templates (see below) |
 | `jira`, `confluence`, `slack` | `provider = "agent"` | How lookups reach each service (see below) |
 | `jira.default_query` | your open tickets | The JQL the Jira view lists when its search box is empty. Jira only: Confluence and Slack don't use it |
-| `agent_queries.model`, `.timeout_seconds` | `"haiku"`, `180` | The one-shot agent that runs lookups |
+| `agent_queries.model`, `.timeout_seconds` | `"haiku"`, `180` | The one-shot agent that runs lookups. A retro can propose changing the model |
 | `terminal.shell` | `""` | The terminal's shell; empty means `$SHELL`, else `/bin/zsh`. It always runs as a login shell. |
 | `terminal.font_family`, `.font_size` | `""`, `13` | The terminal's font; empty means the app's monospace font. Set a Nerd Font such as `"MesloLGS NF"` if your prompt (powerlevel10k, starship) uses its symbols. |
 | `terminal.option_as_meta` | `false` | Option sends Esc+, like iTerm2's "Esc+" setting, for Option-arrow word jumps in zsh |
@@ -841,6 +912,10 @@ If your herdr version takes different arguments, edit these templates instead of
 | State (agents, messages, inbox, notes) | `~/.local/share/drovr/drovr.db` |
 | Each agent's run logs, prompts and MCP config | `~/.local/share/drovr/agents/<name>/` |
 | Worktrees (if `defaults.worktrees`) | `~/.local/share/drovr/worktrees/<name>/` |
+| Self-improvement builders' worktrees, kept after a build | `~/.local/share/drovr/self-improve/worktrees/<branch>/` |
+| A builder's caches, removed when its build ends | `~/.local/share/drovr/self-improve/cache/<name>/` |
+| A builder's Claude Code config | `<self_improve.claude_config_dir>/<name>/` |
+| The personal API key | the macOS Keychain, service `drovr-self-improve`, account `drovr` |
 | The phone page's access token (if `remote.token` is empty) | `~/.local/share/drovr/remote-token` |
 | Reports | `~/.claude/plans/` (`<group>/` for groups) |
 | A ticket's record | `~/.claude/plans/<group>/<TICKET>/ledger.jsonl` (`~/.claude/plans/<TICKET>/` for a solo agent) |

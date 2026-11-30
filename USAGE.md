@@ -376,8 +376,61 @@ Turning it on doesn't change groups you already have: only groups created while 
 ### Run a retro
 
 1. **Start it:** **Start retro** in a ticket's timeline, or **Retro…** under **Retros** in Insights (⌘0) for several tickets, with a note if there's something to look at in particular. The picker lists tickets as **Not covered**, **New work**, **Covered** or **Hidden**, with their runs and cost since their last retro. **Hide** and **Show** move one; a decided one hides itself until there's new work on it (`retro.hide_decided`).
-2. A retro agent reads the records and the numbers drovr works out (cost by stage and model, rework, dismissals, misses) and proposes changes to stage models, checkpoint limits, wake rules, the process and your skills, each with its evidence. It's told what earlier retros proposed and what you decided, so it doesn't bring back what you dismissed without new evidence.
-3. **Decide:** under **Retros** in Insights, approve or dismiss each, or **Approve all**. Approving applies it: a config change keeps your file's comments and saves the previous one as `config.toml.before-retro`; a skill is written to `retro.skills_dir`. A retro you've decided all of folds away under **N finished retros**.
+2. A retro agent reads the records and the numbers drovr works out (cost by stage and model, rework, dismissals, misses) and proposes changes to stage models, checkpoint limits, wake rules, the process and your skills, each with its evidence. It's told what earlier retros proposed and what you decided, so it doesn't bring back what you dismissed without new evidence. Before it leaves you a "change you make yourself", it has to say what it checked and why none of it works. With `self_improve.source_dir` set, it can read drovr's source to check, and propose a `drovr_change` when only code would do.
+3. **Decide:** under **Retros** in Insights, approve or dismiss each, or **Approve all**. Approving applies it: a config change keeps your file's comments and saves the previous one as `config.toml.before-retro`; a skill is written to `retro.skills_dir`. **Approve all** skips skill links and drovr changes, which you approve one at a time. A retro you've decided all of folds away under **N finished retros**.
+
+#### Link a skill
+
+A linked skill loads in full for every agent; the rest are listed in each agent's prompt and read when they fit the work. To link one:
+
+1. **Let the retro propose it,** as a `skill_link`. It shows the skill's description, its size, and the standing total once it's approved. Above 48,000 of the 60,000 characters, the total turns yellow.
+2. **Approve it.** drovr adds `- <name>` under `## Always load` in the standing file it names, creating the section if it's missing, and keeps the file's previous version beside it. `skill_unlink` takes the line out again.
+3. **Or link it yourself:** add the line to a file in `defaults.instructions`.
+
+   ```markdown
+   ## Always load
+
+   - terraform-plans
+   ```
+
+   The name is a folder in `retro.skills_dir`. Agents load it from their next run. Settings → **Self-improvement** lists every skill, whether it's linked, and the standing total.
+
+#### Approve a drovr change
+
+1. **Set up self-improvement first** (below). Until then, **Approve** is disabled and lists what's missing.
+2. **Read the spec:** **Evidence (N) and the spec** under the proposal shows it, as Markdown.
+3. **Approve.** drovr makes a worktree of your checkout on a new `feat/…` or `fix/…` branch, checks your key can sign there, and starts a builder, `self-<slug>`. The proposal says **building**. Its permission requests for anything outside its worktree come to the Inbox, like any agent's.
+4. **Review the PR.** When the builder opens it, the proposal says **pr opened**, with the link. Review and merge it as you would any other; nothing merges on its own.
+
+### Set up self-improvement
+
+A drovr change is built on your personal Anthropic API key and signed as your personal identity, apart from your work login. You need `gh` signed in to GitHub as you, and a clone of drovr whose `origin` is drovr's GitHub repo.
+
+1. **Save the key:** Settings → **Self-improvement**, paste the key, **Save key**. It goes to the macOS Keychain (service `drovr-self-improve`), and Settings only says **A key is set**. The first build may make macOS ask to allow `security` to read it: allow it.
+2. **Fill in `[self_improve]`** in Settings:
+
+   ```toml
+   [self_improve]
+   source_dir = "~/src/drovr"        # your drovr checkout
+   git_email = "you@personal.example"
+   signing_key = "~/.ssh/id_ed25519_signing"   # an SSH key's path, or a GPG key id
+   signing_format = "ssh"            # or "openpgp"
+   max_budget_usd = 10               # the most one builder run may spend
+   ```
+
+   - **The signing key:** with `ssh`, the path to a private key. With `openpgp`, a key id `gpg --list-secret-keys` shows. Add it to GitHub as a signing key if you want the commits shown as verified.
+   - **`claude_config_dir`** (default `~/.local/share/drovr/self-improve/claude`) holds each builder's Claude Code config. You don't need to log in there. A `settings.json` you put in it is the base each builder's settings start from.
+3. **Check it:** Settings → **Self-improvement** lists what's still missing: `source_dir` isn't a git repo, no key, no `git_email` or `signing_key`, or a `signing_format` other than `ssh` or `openpgp`. Once the list is gone, **Approve** works on `drovr_change` proposals.
+
+### When a build fails
+
+The proposal says **failed**, with the reason, and **Approve again** starts a new builder on a new branch. Its worktree stays at `~/.local/share/drovr/self-improve/worktrees/<branch>` for you to look at; remove it with `git worktree remove` in your checkout when you're done.
+
+- **"not billing to the personal key":** the run's first line didn't show an API key as its source, or didn't come within 30 seconds, so drovr stopped it. Check that Settings says **A key is set**, that macOS let `security` read it, and that the base `settings.json` in `claude_config_dir` doesn't set a login of its own. The first request may already have been billed.
+- **"the signing key can't sign":** the approval failed before the builder started, and the proposal keeps its status. Try `git commit-tree -S` with the same key yourself, or fix `signing_key` and `signing_format`.
+- **Out of budget, or an error:** the run's error is the reason. Raise `self_improve.max_budget_usd`, or narrow the spec in a later retro.
+- **Done without a PR:** the builder called `report_done` before `report_pr`. Look at its output in the Agents view and its worktree.
+- **You stopped or removed it:** that fails the build too.
 
 ### Have an agent write a Confluence page
 
@@ -439,4 +492,4 @@ Agent and group names are lowercase letters, digits, `-` and `_`, starting with 
 | `drovr serve` | Serve the phone page and send notifications without the app (see `[remote]` in the config) |
 | `drovr help` | Show this list |
 
-Agents and run wrappers call four internal commands: `drovr mcp --agent <name>` is an agent's MCP server, `drovr hook finished <agent>` runs when a headless run exits, `drovr hook permission <agent>` is an OpenCode agent's permission prompt (its plugin passes the tool call on stdin and reads the answer), and `drovr status-line <agent>` is a herdr agent's Claude Code status line, which saves its cost.
+Agents and run wrappers call five internal commands: `drovr mcp --agent <name>` is an agent's MCP server, `drovr hook finished <agent>` runs when a headless run exits, `drovr hook guard <agent> <pid> <log>` stops a self-improvement builder's run that isn't billing its personal key, `drovr hook permission <agent>` is an OpenCode agent's permission prompt (its plugin passes the tool call on stdin and reads the answer), and `drovr status-line <agent>` is a herdr agent's Claude Code status line, which saves its cost.
