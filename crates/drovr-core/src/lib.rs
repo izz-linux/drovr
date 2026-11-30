@@ -23,6 +23,7 @@ pub mod reports;
 pub mod retro;
 pub mod review;
 pub mod rules;
+pub mod self_improve;
 pub mod sessions;
 pub mod shell;
 pub mod skills;

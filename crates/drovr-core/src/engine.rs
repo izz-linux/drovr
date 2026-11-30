@@ -766,7 +766,7 @@ impl Engine {
                 &self.cfg.your_name(),
             );
         }
-        if agent.stage != "self_improve" {
+        if agent.stage != crate::self_improve::STAGE {
             text += &self.standing_instructions();
             let index = crate::skills::index(&self.cfg, 4_000);
             if !index.is_empty() {
