@@ -33,7 +33,7 @@ fn tools(cfg: &crate::config::Config, staged: bool) -> Value {
     let Some(list) = all.as_array_mut() else {
         return all;
     };
-    list.retain(|t| t["name"] != "report_pr");
+    list.retain(|t| t["name"] != "report_ready");
     // Only once you've set up how drovr reads and writes Confluence pages.
     if cfg.confluence.page_get_cmd.trim().is_empty() {
         list.retain(|t| t["name"] != "publish_confluence");
@@ -156,8 +156,10 @@ fn base_tools() -> Value {
               "html": { "type": "string" },
               "path": { "type": "string", "description": "Absolute, or relative to your working directory." },
               "keep_versions": { "type": "boolean", "description": "Add a new copy instead of replacing the report with this title. Only when the human explicitly asked to keep earlier versions." } }), &["title"]) },
-        { "name": "report_pr", "description": "Self-improvement builders only: report the pull request you opened, by its URL.",
-          "inputSchema": s(json!({ "url": { "type": "string" } }), &["url"]) },
+        { "name": "report_ready", "description": "Self-improvement builders only: your work is committed. drovr checks your commits (at least one, each a one-line message, no merges), signs them, pushes your branch and opens the pull request with this title and description. If it returns an error, fix what it says and call it again.",
+          "inputSchema": s(json!({
+              "title": { "type": "string", "description": "The PR's title, a Conventional Commit: `feat: …`, `fix: …`." },
+              "body": { "type": "string", "description": "The PR's description, in markdown." } }), &["title", "body"]) },
         { "name": "report_done", "description": "Report that your task is finished, with a summary of what changed and what's left.",
           "inputSchema": s(json!({ "summary": { "type": "string" } }), &["summary"]) },
         { "name": "approve", "description": "Permission prompt used by drovr for headless runs.",
@@ -552,9 +554,10 @@ impl Server {
         let s = |k: &str| a[k].as_str().unwrap_or("").to_string();
         let wait = |default: u64| a["wait_seconds"].as_u64().unwrap_or(default);
         match tool {
-            "report_pr" => {
-                crate::self_improve::report_pr(&self.engine, &me, &s("url"))?;
-                Ok(json!("recorded; now call report_done"))
+            "report_ready" => {
+                let url =
+                    crate::self_improve::report_ready(&self.engine, &me, &s("title"), &s("body"))?;
+                Ok(json!(format!("opened {url}; now call report_done")))
             }
             "whoami" => Ok(json!({
                 "name": me.name, "role": me.role, "group": me.group_name, "cwd": me.cwd, "ticket": me.ticket, "task": me.task
@@ -1441,12 +1444,12 @@ mod tests {
         got.sort();
         assert_eq!(got, want);
         let others = names("api");
-        assert!(!others.iter().any(|t| t == "report_pr"), "{others:?}");
+        assert!(!others.iter().any(|t| t == "report_ready"), "{others:?}");
         assert!(others.iter().any(|t| t == "spawn_worker"), "{others:?}");
 
         let builder = Server::new(engine, "self-b".into());
         let err = builder
-            .call("report_pr", &json!({ "url": "x" }))
+            .call("report_ready", &json!({ "title": "feat: x", "body": "" }))
             .unwrap_err();
         assert!(!err.to_string().contains("isn't one of"), "{err}");
         for tool in ["send_message", "spawn_worker", "propose_command", "whoami"] {
@@ -1460,12 +1463,14 @@ mod tests {
             Engine::with(Store::open(&dir.join("t.db")).unwrap(), cfg, "drovr".into()),
             "api".into(),
         );
-        assert!(api.call("report_pr", &json!({ "url": "x" })).is_err());
+        assert!(api
+            .call("report_ready", &json!({ "title": "feat: x", "body": "" }))
+            .is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn report_pr_checks_the_repo() {
+    fn report_ready_reaches_the_builder() {
         use crate::self_improve::testing::Build;
         let server = |b: &Build, me: &str| {
             let e = Engine::with(
@@ -1477,18 +1482,19 @@ mod tests {
         };
         let b = Build::new("mcp-pr");
         let builder = server(&b, &b.agent.name);
-        let other = "https://github.com/other/drovr/pull/3";
-        assert!(builder.call("report_pr", &json!({ "url": other })).is_err());
+        let err = builder
+            .call("report_ready", &json!({ "title": "no type", "body": "b" }))
+            .unwrap_err();
+        assert!(err.to_string().contains("Conventional Commit"), "{err}");
         assert_eq!(b.last().0, "building");
-        let url = "https://github.com/acme/drovr/pull/5";
-        assert!(server(&b, "api-mcp-pr")
-            .call("report_pr", &json!({ "url": url }))
-            .is_err());
-        builder.call("report_pr", &json!({ "url": url })).unwrap();
-        builder
-            .call("report_done", &json!({ "summary": "opened it" }))
+        let resp = builder
+            .handle(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "report_ready", "arguments": { "title": "x", "body": "" } } }))
             .unwrap();
-        assert_eq!(b.last(), ("pr_opened".into(), url.into()));
+        assert_eq!(resp["result"]["isError"], true, "{resp}");
+        assert!(server(&b, "api-mcp-pr")
+            .call("report_ready", &json!({ "title": "feat: x", "body": "" }))
+            .is_err());
 
         // `report_done` without a PR fails the build.
         let b = Build::new("mcp-nopr");

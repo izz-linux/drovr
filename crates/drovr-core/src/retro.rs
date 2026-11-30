@@ -829,7 +829,7 @@ fn check_change(change: &Value) -> Result<()> {
 }
 
 /// A conventional commit title: `type(scope)!: description`.
-fn conventional(title: &str) -> bool {
+pub(crate) fn conventional(title: &str) -> bool {
     const TYPES: &[&str] = &[
         "feat", "fix", "docs", "chore", "refactor", "test", "ci", "perf", "build", "style",
         "revert",
@@ -2240,7 +2240,9 @@ mod tests {
             "{branches:?}"
         );
         for a in builders(&e) {
-            run_git(&src.0, &["worktree", "remove", "--force", &a.cwd]);
+            let _ = std::fs::remove_dir_all(&a.cwd);
+            let _ = std::fs::remove_dir_all(e.agent_dir(&a.name));
+            let _ = std::fs::remove_dir_all(crate::self_improve::cache_dir(&a.name));
         }
     }
 }

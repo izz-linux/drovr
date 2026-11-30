@@ -92,8 +92,20 @@ fn launchable(command: String) -> String {
     command
 }
 
+/// What drovr's MCP server runs with, on top of the run's environment. A
+/// builder's commands never see your SSH agent, but its MCP server, which
+/// signs and pushes its commits as you, does.
+fn mcp_env(agent: &Agent, ssh_auth_sock: Option<String>) -> Value {
+    let mut env = json!({ "DROVR_HOME": home().display().to_string() });
+    if let Some(sock) = ssh_auth_sock.filter(|_| agent.stage == crate::self_improve::STAGE) {
+        env["SSH_AUTH_SOCK"] = json!(sock);
+    }
+    env
+}
+
 /// The only inherited variables a builder's run keeps; it starts from an
-/// empty environment.
+/// empty environment. `DROVR_CONFIG` and `XDG_CONFIG_HOME` let its MCP
+/// server and hooks read the config the app does.
 const BUILDER_PASS_THROUGH: &[&str] = &[
     "PATH",
     "HOME",
@@ -105,7 +117,8 @@ const BUILDER_PASS_THROUGH: &[&str] = &[
     "LC_ALL",
     "LC_CTYPE",
     "TERM",
-    "SSH_AUTH_SOCK",
+    "DROVR_CONFIG",
+    "XDG_CONFIG_HOME",
 ];
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -723,7 +736,8 @@ impl Engine {
         dir
     }
 
-    fn mcp_config(&self, name: &str) -> Result<PathBuf> {
+    fn mcp_config(&self, agent: &Agent) -> Result<PathBuf> {
+        let name = agent.name.as_str();
         let path = self.agent_dir(name).join("mcp.json");
         let cfg = json!({
             "mcpServers": {
@@ -731,7 +745,7 @@ impl Engine {
                     "type": "stdio",
                     "command": self.cli.display().to_string(),
                     "args": ["mcp", "--agent", name],
-                    "env": { "DROVR_HOME": home().display().to_string() }
+                    "env": mcp_env(agent, std::env::var("SSH_AUTH_SOCK").ok()),
                 }
             }
         });
@@ -1397,7 +1411,7 @@ impl Engine {
             agent,
             cli: self.cli.clone(),
             home: home(),
-            mcp_config: self.mcp_config(&agent.name)?,
+            mcp_config: self.mcp_config(agent)?,
             dir: self.agent_dir(&agent.name),
             system_prompt: self.system_prompt_file(agent)?,
             settings_file: self.agent_dir(&agent.name).join("herdr-settings.json"),
@@ -3568,6 +3582,27 @@ mod tests {
     }
 
     #[test]
+    fn only_a_builders_mcp_server_gets_your_ssh_agent() {
+        let agent = |stage: &str| Agent {
+            name: "a".into(),
+            stage: stage.into(),
+            ..Agent::default()
+        };
+        let sock = || Some("/tmp/agent.sock".to_string());
+        let cases = [
+            (crate::self_improve::STAGE, sock(), Some("/tmp/agent.sock")),
+            (crate::self_improve::STAGE, None, None),
+            ("", sock(), None),
+            ("build", sock(), None),
+        ];
+        for (stage, given, want) in cases {
+            let env = mcp_env(&agent(stage), given);
+            assert_eq!(env["SSH_AUTH_SOCK"].as_str(), want, "{stage:?}");
+            assert_eq!(env["DROVR_HOME"], home().display().to_string(), "{stage:?}");
+        }
+    }
+
+    #[test]
     fn a_builders_run_starts_its_own_guard() {
         let tmp = TempDir(
             std::env::temp_dir().join(format!("drovr-guard-script-{}", std::process::id())),
@@ -3679,6 +3714,9 @@ mod tests {
             ("ANTHROPIC_BASE_URL", "https://work"),
             ("ANTHROPIC_API_KEY", "sk-ant-work"),
             ("CLAUDE_CONFIG_DIR", "/Users/me/.claude-work"),
+            ("SSH_AUTH_SOCK", "/tmp/agent.sock"),
+            ("DROVR_CONFIG", "/Users/me/drovr.toml"),
+            ("XDG_CONFIG_HOME", "/Users/me/.xdg"),
         ]
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .to_vec();
@@ -3706,6 +3744,8 @@ mod tests {
             ("PATH", Some("/usr/bin")),
             ("HOME", Some("/Users/me")),
             ("TERM", Some("xterm")),
+            ("DROVR_CONFIG", Some("/Users/me/drovr.toml")),
+            ("XDG_CONFIG_HOME", Some("/Users/me/.xdg")),
             // Claude Code gets the key from its helper; no process sees it.
             ("ANTHROPIC_API_KEY", None),
             ("CLAUDE_CONFIG_DIR", Some(config_dir.as_str())),

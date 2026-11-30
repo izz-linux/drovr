@@ -1,6 +1,6 @@
 //! The personal profile the self-improvement builder runs under: its Keychain
-//! entry, the setup check, PR branch names, what it may touch, and starting
-//! it in its own worktree.
+//! entry, the setup check, PR branch names, what it may touch, starting it in
+//! its own clone, and publishing what it commits.
 
 use crate::config::{expand_tilde, Config};
 use crate::engine::{Engine, NewAgent};
@@ -260,7 +260,7 @@ pub fn suffixed(branch: &str, now: f64) -> String {
 pub const BUILDER_TOOLS: &[&str] = &[
     "ask_human",
     "set_status",
-    "report_pr",
+    "report_ready",
     "report_done",
     "approve",
 ];
@@ -273,6 +273,8 @@ pub struct BuildMeta {
     pub proposal: String,
     pub worktree: String,
     pub branch: String,
+    /// The commit the branch started from: `origin/main` when it started.
+    pub base: String,
     pub pr: String,
 }
 
@@ -287,15 +289,13 @@ pub fn key_helper() -> String {
     )
 }
 
-/// The only hosts the builder's commands reach: crates, npm and GitHub.
+/// The only hosts the builder's commands reach: crates and npm. drovr pushes
+/// and opens the PR itself, outside the sandbox.
 const SANDBOX_DOMAINS: &[&str] = &[
     "crates.io",
     "static.crates.io",
     "index.crates.io",
     "registry.npmjs.org",
-    "github.com",
-    "api.github.com",
-    "objects.githubusercontent.com",
 ];
 
 /// A builder's own caches: `<data>/self-improve/cache/<name>`, with `cargo`
@@ -327,9 +327,18 @@ fn cache_env(cache: &Path) -> Vec<(String, String)> {
 /// every command. Commands write only to the worktree and the builder's own
 /// caches (plus the temp folder Claude Code always allows), reach only
 /// `SANDBOX_DOMAINS`, and read, besides what the `Read` deny rules leave,
-/// only the toolchains and what git and gh need. Built from paths alone:
-/// drovr runs nothing here and reads nothing in the worktree.
-fn sandbox(cfg: &Config, home: &Path, worktree: &Path, cache: &Path, path_var: &str) -> Value {
+/// only git's config and the toolchains. Nothing that holds or contains
+/// drovr's data folder (`data`) or the builder's Claude config is readable.
+/// Built from paths alone: drovr runs nothing here and reads nothing in the
+/// worktree.
+fn sandbox(
+    cfg: &Config,
+    home: &Path,
+    data: &Path,
+    worktree: &Path,
+    cache: &Path,
+    path_var: &str,
+) -> Value {
     let s = |p: &Path| p.display().to_string();
     let caches = ["cargo", "target", "pnpm"].map(|d| cache.join(d));
     let mut writes = vec![worktree.to_path_buf()];
@@ -337,36 +346,23 @@ fn sandbox(cfg: &Config, home: &Path, worktree: &Path, cache: &Path, path_var: &
 
     // Toolchains are yours and read-only: a toolchain the builder pins that
     // isn't installed fails.
-    let mut reads: Vec<PathBuf> = Vec::new();
-    for p in [
-        ".cargo/bin",
-        ".rustup",
-        ".gitconfig",
-        ".config/git",
-        ".config/gh",
-        ".ssh/known_hosts",
-    ] {
-        reads.push(home.join(p));
-    }
-    let key = cfg.self_improve.signing_key.trim();
-    if !key.is_empty() {
-        let key = PathBuf::from(expand_tilde(key));
-        if key.is_absolute() {
-            reads.push(PathBuf::from(format!("{}.pub", key.display())));
-            reads.push(key);
-        }
-    }
-    // Tools on PATH under your home, such as node under ~/.nvm, with the
-    // folder above a `bin` for their libraries.
+    let mut reads: Vec<PathBuf> = [".cargo/bin", ".rustup", ".gitconfig", ".config/git"]
+        .iter()
+        .map(|p| home.join(p))
+        .collect();
+    // The folders on PATH under your home, each exactly, or a version
+    // manager's whole toolchain for its `bin`.
     for dir in path_var.split(':').map(PathBuf::from) {
-        if !dir.starts_with(home) || dir == home || dir.starts_with(home.join(".cargo")) {
-            continue;
-        }
-        match (dir.file_name(), dir.parent()) {
-            (Some(n), Some(up)) if n == "bin" && up != home => reads.push(up.to_path_buf()),
-            _ => reads.push(dir),
+        if dir.starts_with(home) && dir != home && !dir.starts_with(home.join(".cargo")) {
+            reads.push(toolchain_root(home, &dir).unwrap_or(dir));
         }
     }
+    let config_dir = PathBuf::from(expand_tilde(cfg.self_improve.claude_config_dir.trim()));
+    let private: Vec<&Path> = [data, config_dir.as_path()]
+        .into_iter()
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect();
+    reads.retain(|r| !private.iter().any(|p| p.starts_with(r) || r.starts_with(p)));
     let mut seen = Vec::new();
     reads.retain(|p| {
         let new = !seen.contains(p);
@@ -388,6 +384,38 @@ fn sandbox(cfg: &Config, home: &Path, worktree: &Path, cache: &Path, path_var: &
             "strictAllowlist": true,
         },
     })
+}
+
+/// Version managers that keep each toolchain whole in one folder, with its
+/// `bin` inside: node's libraries sit next to its `bin`.
+const TOOLCHAIN_ROOTS: &[&str] = &[
+    ".nvm/versions/node",
+    ".local/share/mise/installs/*",
+    ".asdf/installs/*",
+];
+
+/// `<home>/<root>/<version>` for `<home>/<root>/<version>/bin`, where
+/// `<root>` is one of `TOOLCHAIN_ROOTS` (`*` is any one folder).
+fn toolchain_root(home: &Path, bin: &Path) -> Option<PathBuf> {
+    if bin.file_name()? != "bin" {
+        return None;
+    }
+    let version = bin.parent()?;
+    let rel: Vec<String> = version
+        .parent()?
+        .strip_prefix(home)
+        .ok()?
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let matches = |root: &&str| {
+        let want: Vec<&str> = root.split('/').collect();
+        want.len() == rel.len() && want.iter().zip(&rel).all(|(w, r)| *w == "*" || w == r)
+    };
+    TOOLCHAIN_ROOTS
+        .iter()
+        .any(matches)
+        .then(|| version.to_path_buf())
 }
 
 /// The builder's environment: its own caches (`cache_dir`) and its own
@@ -424,7 +452,7 @@ pub fn builder_env(
         "permissions": {
             "deny": read_rules(&[&home, &crate::config::home()], &[worktree, &cache]),
         },
-        "sandbox": sandbox(cfg, &home, worktree, &cache, &path_var),
+        "sandbox": sandbox(cfg, &home, &crate::config::home(), worktree, &cache, &path_var),
     });
     write_settings(&base.join("settings.json"), &dir, &ours)?;
     let mut env = vec![("CLAUDE_CONFIG_DIR".into(), dir.display().to_string())];
@@ -729,22 +757,12 @@ fn pr_repo(url: &str) -> Option<String> {
     }
 }
 
-/// A builder reports the PR it opened: it must be on drovr's `origin`.
-pub fn report_pr(engine: &Engine, agent: &Agent, url: &str) -> Result<()> {
-    if agent.stage != STAGE {
-        bail!("only a self-improvement builder reports a PR");
-    }
+/// Records the PR drovr opened for a builder: it must be on `repo`, drovr's
+/// `origin`.
+fn record_pr(engine: &Engine, agent: &Agent, repo: &str, url: &str) -> Result<()> {
     let mut meta = read_build(engine, &agent.name)?;
-    let status = crate::retro::status_of(Path::new(&meta.retro_dir), &meta.proposal);
-    if status != "building" {
-        bail!("proposal {} is {status}, not building", meta.proposal);
-    }
-    let src = PathBuf::from(expand_tilde(engine.cfg.self_improve.source_dir.trim()));
-    let origin = untrusted_git_in(&src, &["remote", "get-url", "origin"])?;
-    let repo =
-        github_repo(&origin).ok_or_else(|| anyhow!("drovr's origin ({origin}) isn't on GitHub"))?;
     let url = url.trim();
-    if pr_repo(url).as_deref() != Some(repo.as_str()) {
+    if pr_repo(url).as_deref() != Some(repo) {
         bail!("{url} isn't a pull request on github.com/{repo}");
     }
     meta.pr = url.to_string();
@@ -752,14 +770,270 @@ pub fn report_pr(engine: &Engine, agent: &Agent, url: &str) -> Result<()> {
         engine.agent_dir(&agent.name).join(META_FILE),
         serde_json::to_string_pretty(&meta)?,
     )?;
-    end_build(engine, agent, "pr_opened", url)?;
+    end_build(engine, agent, "pr_opened", url)
+}
+
+/// `owner/repo` of the `origin` of drovr's source, which must be on GitHub,
+/// and its URL as configured.
+fn source_origin(cfg: &Config) -> Result<(String, String)> {
+    let src = PathBuf::from(expand_tilde(cfg.self_improve.source_dir.trim()));
+    let url = git_in(&src, &["config", "--get", "remote.origin.url"])
+        .map_err(|_| anyhow!("drovr's source has no origin"))?;
+    let repo =
+        github_repo(&url).ok_or_else(|| anyhow!("drovr's origin ({url}) isn't on GitHub"))?;
+    Ok((repo, url))
+}
+
+/// A builder's work is committed: drovr checks its commits, signs them as
+/// you, pushes its branch and opens the PR, outside the sandbox. On any
+/// failure the build stays `building` and the builder hears why.
+pub fn report_ready(engine: &Engine, agent: &Agent, title: &str, body: &str) -> Result<String> {
+    if agent.stage != STAGE {
+        bail!("only a self-improvement builder reports it's ready");
+    }
+    let meta = read_build(engine, &agent.name)?;
+    let status = crate::retro::status_of(Path::new(&meta.retro_dir), &meta.proposal);
+    if status != "building" {
+        bail!("proposal {} is {status}, not building", meta.proposal);
+    }
+    let title = title.trim();
+    if !crate::retro::conventional(title) {
+        bail!("the title must be a Conventional Commit (`type: what changed`), not {title:?}");
+    }
+    let (repo, origin) = source_origin(&engine.cfg)?;
+    let url = publish(&engine.cfg, &meta, &origin, title, &strip_attribution(body))?;
+    record_pr(engine, agent, &repo, &url)?;
+    Ok(url)
+}
+
+/// `body` without `Co-Authored-By:` trailers or a "Generated with Claude
+/// Code" line: your PRs carry no AI attribution.
+fn strip_attribution(body: &str) -> String {
+    body.lines()
+        .filter(|l| {
+            let l = l.trim().to_lowercase();
+            !l.starts_with("co-authored-by:")
+                && !(l.contains("generated with") && l.contains("claude code"))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim_end()
+        .to_string()
+}
+
+/// drovr's own clone of your `origin`, where it signs and pushes builders'
+/// commits as you.
+fn publish_dir() -> PathBuf {
+    crate::config::home().join("self-improve").join("publish")
+}
+
+/// Held while drovr works in the publish clone; the lock goes with the
+/// process if it dies.
+struct PublishLock(#[allow(dead_code)] std::fs::File);
+
+impl PublishLock {
+    fn take() -> Result<PublishLock> {
+        use std::os::fd::AsRawFd;
+        let dir = crate::config::home().join("self-improve");
+        std::fs::create_dir_all(&dir)?;
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("publish.lock"))?;
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            bail!("couldn't lock the publish clone");
+        }
+        Ok(PublishLock(f))
+    }
+}
+
+/// The publish clone, cloned from `origin` the first time, with your
+/// identity and signing from `self_improve`.
+fn publish_clone(cfg: &Config, origin: &str) -> Result<PathBuf> {
+    let dir = publish_dir();
+    let d = dir.display().to_string();
+    if !dir.join(".git").is_dir() {
+        let _ = std::fs::remove_dir_all(&dir);
+        let parent = dir.parent().unwrap_or(&dir);
+        std::fs::create_dir_all(parent)?;
+        untrusted_git_in(parent, &["clone", "-q", "--", origin, &d])?;
+    }
+    untrusted_git_in(&dir, &["remote", "set-url", "origin", origin])?;
+    let si = &cfg.self_improve;
+    let key = match si.signing_format.as_str() {
+        "ssh" => expand_tilde(si.signing_key.trim()),
+        _ => si.signing_key.trim().to_string(),
+    };
+    let src = PathBuf::from(expand_tilde(si.source_dir.trim()));
+    for (k, v) in [
+        ("user.name", author_name(&src).as_str()),
+        ("user.email", si.git_email.trim()),
+        ("user.signingkey", key.as_str()),
+        ("gpg.format", si.signing_format.as_str()),
+        ("commit.gpgsign", "true"),
+    ] {
+        untrusted_git_in(&dir, &["config", k, v])?;
+    }
+    Ok(dir)
+}
+
+/// Your `user.name` in drovr's source, or `drovr`.
+fn author_name(src: &Path) -> String {
+    git_in(src, &["config", "user.name"])
+        .ok()
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "drovr".into())
+}
+
+/// git's empty tree, which every repository has.
+const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+/// A test signature in the publish clone, to show the key works.
+fn probe_signing(dir: &Path) -> Result<()> {
+    untrusted_git_in(dir, &["commit-tree", "-S", EMPTY_TREE, "-m", "probe"])
+        .map(|_| ())
+        .map_err(|e| anyhow!("the signing key can't sign: {e}"))
+}
+
+/// The builder's commits after `base`: at least one, none a merge, and
+/// each message one line, with no body or trailers.
+fn check_commits(dir: &Path, base: &str, branch: &str) -> Result<()> {
+    let range = format!("{base}..refs/heads/{branch}");
+    let commits = untrusted_git_in(dir, &["rev-list", "--reverse", &range])?;
+    if commits.is_empty() {
+        bail!("{branch} has no commits yet: commit your work, then call report_ready again");
+    }
+    let merges = untrusted_git_in(dir, &["rev-list", "--min-parents=2", &range])?;
+    if let Some(m) = merges.lines().next() {
+        bail!("{branch} has a merge commit ({m}); keep its history linear");
+    }
+    for c in commits.lines() {
+        let msg = untrusted_git_in(dir, &["log", "-1", "--format=%B", c])?;
+        if msg.contains('\n') {
+            bail!(
+                "commit {} has more than one line in its message; each message is a single Conventional Commit line, with no body or trailers",
+                &c[..c.len().min(12)]
+            );
+        }
+    }
     Ok(())
 }
 
-/// Starts a builder for an approved `drovr_change`: a worktree of drovr's
-/// source on a new branch, with signing set up there, and the agent in it.
-/// If any step fails, nothing is left behind and the proposal keeps its
-/// status.
+/// What `gh` drovr runs. Unit tests never run the real one.
+fn gh() -> Command {
+    #[cfg(test)]
+    return Command::new(testing::gh_program());
+    #[cfg(not(test))]
+    Command::new("gh")
+}
+
+/// In the publish clone, as you: fetches the builder's branch, checks it,
+/// signs its commits, pushes it and opens the PR. The URL gh printed.
+fn publish(
+    cfg: &Config,
+    meta: &BuildMeta,
+    origin: &str,
+    title: &str,
+    body: &str,
+) -> Result<String> {
+    let branch = meta.branch.as_str();
+    if branch == "main" || !name_ok(branch) {
+        bail!("{branch:?} isn't a branch drovr publishes");
+    }
+    let _lock = PublishLock::take()?;
+    let dir = publish_clone(cfg, origin)?;
+    let g = |args: &[&str]| untrusted_git_in(&dir, args);
+    let _ = g(&["rebase", "--abort"]);
+    g(&["fetch", "-q", "origin", "main"])?;
+    g(&[
+        "checkout",
+        "-q",
+        "-f",
+        "--detach",
+        "refs/remotes/origin/main",
+    ])?;
+    let refspec = format!("+refs/heads/{branch}:refs/heads/{branch}");
+    g(&["fetch", "-q", "--no-tags", &meta.worktree, &refspec])
+        .map_err(|e| anyhow!("couldn't read {branch} from your folder: {e}"))?;
+    let base = if meta.base.is_empty() {
+        "refs/remotes/origin/main"
+    } else {
+        meta.base.as_str()
+    };
+    g(&[
+        "merge-base",
+        "--is-ancestor",
+        base,
+        "refs/remotes/origin/main",
+    ])
+    .map_err(|_| anyhow!("{base} isn't on origin/main"))?;
+    g(&[
+        "merge-base",
+        "--is-ancestor",
+        base,
+        &format!("refs/heads/{branch}"),
+    ])
+    .map_err(|_| anyhow!("{branch} doesn't start from origin/main ({base})"))?;
+    check_commits(&dir, base, branch)?;
+    if let Err(e) = g(&["rebase", "-q", "--force-rebase", "--gpg-sign", base, branch]) {
+        let _ = g(&["rebase", "--abort"]);
+        bail!("couldn't sign the commits: {e}");
+    }
+    g(&["checkout", "-q", "--detach", "refs/remotes/origin/main"])?;
+    g(&["push", "-q", "origin", &format!("refs/heads/{branch}")])?;
+    let body_file = dir
+        .parent()
+        .unwrap_or(&dir)
+        .join(format!("pr-body-{}.md", branch.replace('/', "-")));
+    std::fs::write(&body_file, body)?;
+    let out = gh()
+        .current_dir(&dir)
+        .env("GH_PROMPT_DISABLED", "1")
+        .args([
+            "pr", "create", "--head", branch, "--base", "main", "--title", title,
+        ])
+        .arg("--body-file")
+        .arg(&body_file)
+        .output();
+    let _ = std::fs::remove_file(&body_file);
+    let url = match out {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .map(str::trim)
+            .rfind(|l| l.starts_with("https://"))
+            .map(String::from),
+        Ok(o) => {
+            let _ = g(&[
+                "push",
+                "-q",
+                "origin",
+                "--delete",
+                &format!("refs/heads/{branch}"),
+            ]);
+            bail!(
+                "gh pr create failed: {}",
+                String::from_utf8_lossy(&o.stderr).trim()
+            );
+        }
+        Err(e) => {
+            let _ = g(&[
+                "push",
+                "-q",
+                "origin",
+                "--delete",
+                &format!("refs/heads/{branch}"),
+            ]);
+            bail!("couldn't run gh: {e}");
+        }
+    };
+    url.ok_or_else(|| anyhow!("gh didn't print the PR's URL"))
+}
+
+/// Starts a builder for an approved `drovr_change`: a standalone clone of
+/// drovr's `origin/main` on a new branch, with no remote, and the agent in
+/// it. Signing is checked first, in the publish clone. If any step fails,
+/// nothing is left behind and the proposal keeps its status.
 pub fn start_builder(
     engine: &Engine,
     kc: &dyn Keychain,
@@ -775,31 +1049,39 @@ pub fn start_builder(
     let src = PathBuf::from(expand_tilde(cfg.self_improve.source_dir.trim()));
     let now = crate::store::now();
     let mut branch = branch_for(title, now)?;
+    let (_, origin) = source_origin(cfg)?;
     git_in(&src, &["fetch", "origin", "main"])?;
-    if branch_taken(&src, &branch) {
+    let base = git_in(
+        &src,
+        &["rev-parse", "--verify", "refs/remotes/origin/main^{commit}"],
+    )?;
+    {
+        let _lock = PublishLock::take()?;
+        probe_signing(&publish_clone(cfg, &origin)?)?;
+    }
+    let folder_of = |b: &str| {
+        crate::config::home()
+            .join("self-improve")
+            .join("worktrees")
+            .join(b.replace('/', "-"))
+    };
+    if branch_taken(&src, &branch) || folder_of(&branch).exists() {
         branch = suffixed(&branch, now);
     }
-    let worktree = crate::config::home()
-        .join("self-improve")
-        .join("worktrees")
-        .join(branch.replace('/', "-"));
-    std::fs::create_dir_all(worktree.parent().unwrap_or(&worktree))?;
-    let wt = worktree.display().to_string();
-    git_in(
-        &src,
-        &["worktree", "add", &wt, "-b", &branch, "origin/main"],
-    )?;
+    let folder = folder_of(&branch);
     let meta = BuildMeta {
         retro_dir: retro_dir.display().to_string(),
         proposal: p.id.clone(),
-        worktree: wt.clone(),
+        worktree: folder.display().to_string(),
         branch: branch.clone(),
+        base: base.clone(),
         pr: String::new(),
     };
-    spawn_builder(engine, &src, &meta, p).inspect_err(|_| {
-        let _ = untrusted_git_in(&src, &["worktree", "remove", "--force", &wt]);
-        let _ = untrusted_git_in(&src, &["branch", "-D", &branch]);
-    })
+    make_clone(cfg, &src, &folder, &branch, &base)
+        .and_then(|_| spawn_builder(engine, &meta, p))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_dir_all(&folder);
+        })
 }
 
 fn branch_taken(src: &Path, branch: &str) -> bool {
@@ -811,38 +1093,39 @@ fn branch_taken(src: &Path, branch: &str) -> bool {
     .any(|r| git_in(src, &["rev-parse", "--verify", "--quiet", r]).is_ok())
 }
 
-/// The builder's git identity, set in its worktree only, and a test
-/// signature to show the key works.
-fn set_up_signing(cfg: &Config, src: &Path, wt: &Path) -> Result<()> {
-    let si = &cfg.self_improve;
-    let key = match si.signing_format.as_str() {
-        "ssh" => expand_tilde(si.signing_key.trim()),
-        _ => si.signing_key.trim().to_string(),
-    };
-    git_in(src, &["config", "extensions.worktreeConfig", "true"])?;
-    for (k, v) in [
-        ("user.email", si.git_email.trim()),
-        ("user.signingkey", key.as_str()),
-        ("commit.gpgsign", "true"),
-        ("gpg.format", si.signing_format.as_str()),
-    ] {
-        git_in(wt, &["config", "--worktree", k, v])?;
+/// The builder's folder: a repository of its own, its `.git` inside, with
+/// `base` (the source's `origin/main`) checked out on `branch`, no remote,
+/// your identity, and no signing. Fetched rather than cloned, so it holds
+/// only main's history, and nothing is hardlinked to the source.
+fn make_clone(cfg: &Config, src: &Path, folder: &Path, branch: &str, base: &str) -> Result<()> {
+    std::fs::create_dir_all(folder)?;
+    let src_s = src.display().to_string();
+    git_in(folder, &["init", "-q"])?;
+    git_in(
+        folder,
+        &[
+            "fetch",
+            "-q",
+            "--no-tags",
+            &src_s,
+            "refs/remotes/origin/main",
+        ],
+    )?;
+    if git_in(folder, &["rev-parse", "FETCH_HEAD"])? != base {
+        bail!("origin/main moved while drovr was copying it; approve again");
     }
-    let out = git(wt)
-        .args(["commit-tree", "-S", "HEAD^{tree}", "-m", "probe"])
-        .output()
-        .map_err(|e| anyhow!("couldn't run git: {e}"))?;
-    if !out.status.success() {
-        bail!(
-            "the signing key can't sign: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+    git_in(folder, &["checkout", "-q", "-b", branch, base])?;
+    for (k, v) in [
+        ("user.name", author_name(src).as_str()),
+        ("user.email", cfg.self_improve.git_email.trim()),
+        ("commit.gpgsign", "false"),
+    ] {
+        git_in(folder, &["config", k, v])?;
     }
     Ok(())
 }
 
-fn spawn_builder(engine: &Engine, src: &Path, meta: &BuildMeta, p: &Proposal) -> Result<Agent> {
-    set_up_signing(&engine.cfg, src, Path::new(&meta.worktree))?;
+fn spawn_builder(engine: &Engine, meta: &BuildMeta, p: &Proposal) -> Result<Agent> {
     let tail = meta
         .branch
         .split_once('/')
@@ -880,7 +1163,7 @@ fn task_text(p: &Proposal, branch: &str) -> String {
     let title = code["title"].as_str().unwrap_or("").trim();
     let spec = code["spec"].as_str().unwrap_or("").trim();
     format!(
-        "# {}\n\n{spec}\n\n## How to build it\n\nYou're on branch `{branch}`, in a worktree of drovr's source.\n\n- Follow this repo's CLAUDE.md.\n- Write tests first. Run `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cd app && pnpm check` until they pass.\n- Commit with the title as a one-line message, no trailers: `{title}`. Push the branch with `git push origin {branch}`. Open a PR with `gh pr create` titled the same. Call `report_pr` with its URL, then `report_done`.\n",
+        "# {}\n\n{spec}\n\n## How to build it\n\nYou're on branch `{branch}`, in a clone of drovr's source with no remote.\n\n- Follow this repo's CLAUDE.md.\n- Write tests first. Run `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cd app && pnpm check` until they pass.\n- Commit your work with one-line Conventional Commit messages, no body and no trailers, such as `{title}`. Don't push: drovr signs, pushes and opens the PR.\n- Call `report_ready` with the PR's title (`{title}`) and its description. If it returns an error, fix what it says and call it again. Then call `report_done`.\n",
         p.title.trim()
     )
 }
@@ -964,8 +1247,6 @@ const GIT_SUBS: &[&str] = &[
     "commit",
     "restore",
     "rev-parse",
-    "fetch",
-    "push",
 ];
 
 fn charset_ok(cmd: &str) -> bool {
@@ -1096,55 +1377,6 @@ fn commit_ok(args: &[String]) -> bool {
     }
 }
 
-/// `gh pr create` with a fixed set of flags, each at most once.
-fn pr_create_ok(args: &[String]) -> bool {
-    let mut seen: Vec<&str> = Vec::new();
-    let mut it = args.iter();
-    while let Some(flag) = it.next() {
-        let flag = flag.as_str();
-        if seen.contains(&flag) {
-            return false;
-        }
-        seen.push(flag);
-        match flag {
-            "--draft" | "--fill" => {}
-            "--title" | "--body" => match it.next() {
-                Some(v) if text_ok(v) => {}
-                _ => return false,
-            },
-            "--base" | "--head" => match it.next() {
-                Some(v) if name_ok(v) => {}
-                _ => return false,
-            },
-            _ => return false,
-        }
-    }
-    true
-}
-
-/// `gh pr view [<number or branch>] [--json <fields>] [--web]`.
-fn pr_view_ok(args: &[String]) -> bool {
-    let mut positional = false;
-    let (mut json, mut web) = (false, false);
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        match a.as_str() {
-            "--web" if !web => web = true,
-            "--json" if !json => match it.next() {
-                Some(f)
-                    if !f.is_empty() && f.chars().all(|c| c.is_ascii_alphabetic() || c == ',') =>
-                {
-                    json = true
-                }
-                _ => return false,
-            },
-            other if !other.starts_with('-') && !positional && name_ok(other) => positional = true,
-            _ => return false,
-        }
-    }
-    true
-}
-
 /// `HEAD~1`, `main~3`: a `~` after a revision, followed only by digits.
 fn rev_tilde(arg: &str) -> bool {
     let mut parts = arg.split('~');
@@ -1219,45 +1451,10 @@ fn pnpm_ok(args: &[String], quoted: bool) -> bool {
         }
 }
 
-const PUSH_PREFIXES: &[&str] = &[
-    "feat", "fix", "docs", "chore", "refactor", "test", "ci", "perf", "build",
-];
-
-/// `origin <name>` where the name is a Conventional Commit type branch.
-fn push_ok(args: &[String]) -> bool {
-    let rest = match args {
-        [flag, rest @ ..] if flag == "-u" || flag == "--set-upstream" => rest,
-        rest => rest,
-    };
-    let [remote, name] = rest else {
-        return false;
-    };
-    let Some((prefix, tail)) = name.split_once('/') else {
-        return false;
-    };
-    remote == "origin"
-        && PUSH_PREFIXES.contains(&prefix)
-        && !tail.is_empty()
-        && !name.contains("..")
-        && name
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._/-".contains(c))
-}
-
-fn fetch_ok(args: &[String]) -> bool {
-    match args {
-        [] => true,
-        [remote] => remote == "origin",
-        [remote, name] => remote == "origin" && name_ok(name),
-        _ => false,
-    }
-}
-
+/// No `push` or `fetch`: the builder's clone has no remote, and drovr pushes.
 fn git_ok(sub: &str, rest: &[String]) -> bool {
     match sub {
         "commit" => commit_ok(rest),
-        "push" => push_ok(rest),
-        "fetch" => fetch_ok(rest),
         "branch" => rest.is_empty() || rest == ["--show-current"],
         _ => GIT_SUBS.contains(&sub),
     }
@@ -1281,16 +1478,7 @@ fn segment_ok(tokens: &[Tok], cwd: &mut PathBuf, root: &Path) -> bool {
                         || a.starts_with("--work-tree")
                 })
                 && git_ok(sub, rest)
-                && (matches!(sub, "commit" | "push") || args_ok(cmd, args, cwd, root))
-        }
-        "gh" => {
-            at_root
-                && sub == "pr"
-                && match rest {
-                    [action, flags @ ..] if action == "create" => pr_create_ok(flags),
-                    [action, flags @ ..] if action == "view" => pr_view_ok(flags),
-                    _ => false,
-                }
+                && (sub == "commit" || args_ok(cmd, args, cwd, root))
         }
         _ if !args_ok(cmd, args, cwd, root) => false,
         "cargo" => cargo_ok(args, quoted),
@@ -1361,21 +1549,48 @@ pub(crate) mod testing {
         }
     }
 
-    /// The global git config unit tests run git with, never yours.
-    pub fn git_global() -> PathBuf {
-        static PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-        PATH.get_or_init(|| {
-            let path = std::env::temp_dir()
-                .join(format!("drovr-test-gitconfig-{}", std::process::id()));
+    thread_local! {
+        static GLOBAL: Tmp = {
+            let t = Tmp::new();
             std::fs::write(
-                &path,
+                t.0.join("gitconfig"),
                 "[user]\n\tname = drovr test\n\temail = test@example.com\n[commit]\n\tgpgsign = false\n[init]\n\tdefaultBranch = main\n",
             )
             .unwrap();
-            path
-        })
-        .clone()
+            t
+        };
+        static GH: std::cell::RefCell<PathBuf> =
+            std::cell::RefCell::new(PathBuf::from("/nonexistent/drovr-test-gh"));
     }
+
+    /// The global git config unit tests run git with, never yours: one per
+    /// test thread, removed when the thread ends.
+    pub fn git_global() -> PathBuf {
+        GLOBAL.with(|t| t.0.join("gitconfig"))
+    }
+
+    /// Adds `key = value` to this thread's [`git_global`].
+    pub fn global_config(key: &str, value: &str) {
+        let out = Command::new("git")
+            .args(["config", "--file"])
+            .arg(git_global())
+            .args(["--add", key, value])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+    }
+
+    /// The `gh` drovr runs on this thread: a stand-in, never the real one.
+    pub fn gh_program() -> PathBuf {
+        GH.with(|g| g.borrow().clone())
+    }
+
+    pub fn set_gh(path: &Path) {
+        GH.with(|g| *g.borrow_mut() = path.to_path_buf());
+    }
+
+    /// The GitHub URL test sources have as `origin`.
+    pub const ORIGIN_URL: &str = "git@github.com:acme/drovr.git";
 
     pub fn run_git(dir: &Path, args: &[&str]) -> String {
         let out = git(dir).args(args).output().unwrap();
@@ -1408,13 +1623,15 @@ pub(crate) mod testing {
             t
         }
 
-        /// A checkout with one commit, whose `origin` is a local bare repo.
+        /// A checkout with one commit, whose `origin` is `ORIGIN_URL`, which
+        /// this thread's git reads as a local bare repo.
         pub fn with_origin() -> (Tmp, Tmp) {
             let origin = Tmp::new();
             run_git(&origin.0, &["init", "-q", "--bare"]);
+            global_config(&format!("url.{}.insteadOf", origin.s()), ORIGIN_URL);
             let src = Tmp::repo();
             run_git(&src.0, &["commit", "-q", "--allow-empty", "-m", "init"]);
-            run_git(&src.0, &["remote", "add", "origin", &origin.s()]);
+            run_git(&src.0, &["remote", "add", "origin", ORIGIN_URL]);
             run_git(&src.0, &["push", "-q", "origin", "HEAD:main"]);
             (src, origin)
         }
@@ -1515,7 +1732,7 @@ pub(crate) mod testing {
 
     /// The shape of `claude -p --output-format stream-json --verbose`'s first
     /// line, as the Agent SDK's `SDKSystemMessage` types it.
-    pub const INIT_LINE: &str = r#"{"type":"system","subtype":"init","cwd":"/w","session_id":"5f0c6f4e-1b1a-4c55-9a3e-6f1d2c0b9e11","tools":["Task","Bash","Glob","Grep","Read","Edit","Write","mcp__drovr__ask_human","mcp__drovr__set_status","mcp__drovr__report_pr","mcp__drovr__report_done"],"mcp_servers":[{"name":"drovr","status":"connected"}],"model":"claude-sonnet-4-5-20250929","permissionMode":"default","slash_commands":["compact","context","cost","init","review"],"apiKeySource":"apiKeyHelper","claude_code_version":"2.0.14","output_style":"default","agents":["general-purpose"],"uuid":"0b7d2e8a-3c1f-4f6e-8a9d-2e4b6c8d0f13"}"#;
+    pub const INIT_LINE: &str = r#"{"type":"system","subtype":"init","cwd":"/w","session_id":"5f0c6f4e-1b1a-4c55-9a3e-6f1d2c0b9e11","tools":["Task","Bash","Glob","Grep","Read","Edit","Write","mcp__drovr__ask_human","mcp__drovr__set_status","mcp__drovr__report_ready","mcp__drovr__report_done"],"mcp_servers":[{"name":"drovr","status":"connected"}],"model":"claude-sonnet-4-5-20250929","permissionMode":"default","slash_commands":["compact","context","cost","init","review"],"apiKeySource":"apiKeyHelper","claude_code_version":"2.0.14","output_style":"default","agents":["general-purpose"],"uuid":"0b7d2e8a-3c1f-4f6e-8a9d-2e4b6c8d0f13"}"#;
 
     /// A builder of proposal `p1` that is `building`, in a retro on SRE-1,
     /// with drovr's source at a repo whose origin is `acme/drovr` on GitHub.
@@ -1532,10 +1749,7 @@ pub(crate) mod testing {
         pub fn new(case: &str) -> Build {
             let scratch = Tmp::new();
             let src = Tmp::repo();
-            run_git(
-                &src.0,
-                &["remote", "add", "origin", "git@github.com:acme/drovr.git"],
-            );
+            run_git(&src.0, &["remote", "add", "origin", ORIGIN_URL]);
             let mut cfg = Config::default();
             cfg.defaults.auto_wake = false;
             cfg.workflow.enabled = true;
@@ -1572,7 +1786,7 @@ pub(crate) mod testing {
                 proposal: "p1".into(),
                 worktree: worktree.display().to_string(),
                 branch: "feat/x".into(),
-                pr: String::new(),
+                ..BuildMeta::default()
             };
             std::fs::write(
                 engine.agent_dir(&agent.name).join(META_FILE),
@@ -1881,15 +2095,15 @@ mod tests {
             (bash("git commit -am \"fix: y\""), true),
             (bash("git commit --message=\"fix: y\""), true),
             (bash("git commit --message \"fix: y\""), true),
-            (bash("git push origin fix/a-b"), true),
+            // drovr pushes and opens the PR: these go to the Inbox now.
+            (bash("git push origin fix/a-b"), false),
             (
                 bash("gh pr create --title \"feat: x\" --body \"y\" --base main"),
-                true,
+                false,
             ),
-            (bash("gh pr create --fill --draft --head feat/x"), true),
-            (bash("gh pr view 12 --json url"), true),
-            (bash("gh pr view feat/x --web"), true),
-            (bash("gh pr view"), true),
+            (bash("gh pr create --fill --draft --head feat/x"), false),
+            (bash("gh pr view 12 --json url"), false),
+            (bash("gh pr view"), false),
             (bash("git branch --show-current"), true),
             (bash("git branch"), true),
             (bash("git restore a.rs"), true),
@@ -1897,19 +2111,17 @@ mod tests {
             (bash("git push -u origin HEAD"), false),
             (bash("git fetch --all"), false),
             (bash("git fetch origin main --upload-pack=x"), false),
-            (bash("git fetch origin"), true),
-            (bash("git fetch origin feat/x"), true),
+            (bash("git fetch origin"), false),
+            (bash("git fetch origin feat/x"), false),
             (bash("gh pr create --title=\"a b\" --body \"c d\""), false),
             (bash("git log -1"), true),
             (bash("cargo test --workspace"), true),
             (bash("cd app && pnpm check"), true),
             (bash("git commit -m \"feat: add x\""), true),
-            (bash("git push -u origin feat/x"), true),
+            (bash("git push -u origin feat/x"), false),
             (bash("git log HEAD~1"), true),
-            (bash("gh pr create --title \"feat: x\" --body \"y\""), true),
-            (bash("gh pr view 12"), true),
             (bash("ls /dev/null"), true),
-            (bash("gh pr create --fill"), true),
+            (bash("gh pr create --fill"), false),
             (bash("cat --file=/etc/passwd"), false),
             (bash("cat \"/etc/passwd\""), false),
             (bash("ls /w/src; cat /etc/passwd"), false),
@@ -2101,9 +2313,26 @@ mod tests {
         }
     }
 
+    /// Whether any file under `dir` has another hard link.
+    fn hardlinked(dir: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| {
+                let p = e.path();
+                match p.symlink_metadata() {
+                    Ok(m) if m.is_dir() => hardlinked(&p),
+                    Ok(m) => m.nlink() > 1,
+                    Err(_) => false,
+                }
+            })
+    }
+
     #[test]
-    fn start_builder_sets_up_the_worktree() {
-        let (src, _origin) = Tmp::with_origin();
+    fn start_builder_makes_a_standalone_clone() {
+        let (src, origin) = Tmp::with_origin();
         let scratch = Tmp::new();
         let Some(mut cfg) = builder_config(&src, &scratch) else {
             return;
@@ -2150,27 +2379,48 @@ mod tests {
             .with_keychain(std::sync::Arc::new(FakeKeychain(Some(
                 "sk-ant-test".into(),
             ))));
+        // origin/main moves on after your checkout's main: the branch starts
+        // from origin/main, not from your checkout.
+        let ahead = Tmp::new();
+        run_git(&ahead.0, &["clone", "-q", &origin.s(), "."]);
+        run_git(&ahead.0, &["commit", "-q", "--allow-empty", "-m", "later"]);
+        run_git(&ahead.0, &["push", "-q", "origin", "HEAD:main"]);
+        let origin_main = run_git(&origin.0, &["rev-parse", "main"]);
+        run_git(
+            &src.0,
+            &["commit", "-q", "--allow-empty", "-m", "local only"],
+        );
+
         let agent = start_builder(&engine, &kc, &rdir, &p).unwrap();
         assert_eq!(agent.name, "self-worktree-setup");
         assert_eq!(agent.stage, STAGE);
         assert_eq!(agent.backend, "headless");
         assert_eq!(agent.cwd, wt.display().to_string());
+        assert!(wt.join(".git").is_dir(), "the clone's .git is its own");
+        assert!(!hardlinked(&wt.join(".git")), "an object is hardlinked");
         let in_wt = |args: &[&str]| run_git(&wt, args);
+        assert_eq!(in_wt(&["remote"]), "", "the clone has no remote");
         assert_eq!(in_wt(&["branch", "--show-current"]), "feat/worktree-setup");
+        assert_eq!(in_wt(&["rev-parse", "HEAD"]), origin_main);
+        assert_eq!(in_wt(&["rev-parse", "--git-dir"]), ".git");
         assert_eq!(in_wt(&["config", "user.email"]), "me@example.com");
+        assert_eq!(in_wt(&["config", "user.name"]), "drovr test");
+        assert_eq!(in_wt(&["config", "commit.gpgsign"]), "false");
+        assert!(git_in(&wt, &["config", "--local", "user.signingkey"]).is_err());
+        // Signing is drovr's, in its publish clone (shared by tests, so
+        // only its remote is checked here).
         assert_eq!(
-            in_wt(&["config", "user.signingkey"]),
-            cfg.self_improve.signing_key
+            run_git(&publish_dir(), &["config", "remote.origin.url"]),
+            ORIGIN_URL
         );
-        assert_eq!(in_wt(&["config", "commit.gpgsign"]), "true");
-        assert_eq!(in_wt(&["config", "gpg.format"]), "ssh");
         assert_eq!(
             run_git(&src.0, &["config", "user.email"]),
             "test@example.com"
         );
         assert_eq!(std::fs::read_to_string(git_global()).unwrap(), global);
         assert!(agent.task.contains("Do the thing."), "{}", agent.task);
-        assert!(agent.task.contains("report_pr"), "{}", agent.task);
+        assert!(agent.task.contains("report_ready"), "{}", agent.task);
+        assert!(agent.task.contains("Don't push"), "{}", agent.task);
 
         let meta: BuildMeta = serde_json::from_str(
             &std::fs::read_to_string(engine.agent_dir(&agent.name).join("self_improve.json"))
@@ -2186,6 +2436,7 @@ mod tests {
             ("p1", "feat/worktree-setup", "")
         );
         assert_eq!(meta.worktree, wt.display().to_string());
+        assert_eq!(meta.base, origin_main);
         assert_eq!(meta.retro_dir, rdir.display().to_string());
         assert_eq!(states(&rdir), ["approved", "building"]);
         let kinds: Vec<String> = crate::ledger::timeline(&cfg, "SRE-1")
@@ -2193,10 +2444,9 @@ mod tests {
             .map(|e| e["kind"].as_str().unwrap().to_string())
             .collect();
         assert_eq!(kinds, ["status", "proposal_approved", "proposal_building"]);
-        run_git(
-            &src.0,
-            &["worktree", "remove", "--force", &wt.display().to_string()],
-        );
+        let _ = std::fs::remove_dir_all(&wt);
+        let _ = std::fs::remove_dir_all(engine.agent_dir(&agent.name));
+        let _ = std::fs::remove_dir_all(cache_dir(&agent.name));
     }
 
     #[test]
@@ -2286,8 +2536,9 @@ mod tests {
         cfg.self_improve.signing_key = "/u/.ssh/personal".into();
         let cache = Path::new("/d/self-improve/cache/self-x");
         let path_var = "/u/.cargo/bin:/u/.nvm/versions/node/v22/bin:/usr/bin";
+        let data = Path::new("/d");
 
-        let s = sandbox(&cfg, home, wt, cache, path_var);
+        let s = sandbox(&cfg, home, data, wt, cache, path_var);
         assert_eq!(s["enabled"], true);
         assert_eq!(s["failIfUnavailable"], true);
         assert_eq!(s["allowUnsandboxedCommands"], false);
@@ -2298,10 +2549,7 @@ mod tests {
                 "crates.io",
                 "static.crates.io",
                 "index.crates.io",
-                "registry.npmjs.org",
-                "github.com",
-                "api.github.com",
-                "objects.githubusercontent.com"
+                "registry.npmjs.org"
             ])
         );
         assert_eq!(s["network"]["strictAllowlist"], true);
@@ -2327,24 +2575,94 @@ mod tests {
             "/u/.cargo/bin",
             "/u/.rustup",
             "/u/.gitconfig",
-            "/u/.config/gh",
-            "/u/.ssh/known_hosts",
-            "/u/.ssh/personal",
-            "/u/.ssh/personal.pub",
+            "/u/.config/git",
             "/u/.nvm/versions/node/v22",
         ] {
             assert!(reads.iter().any(|r| r == want), "{want}: {reads:?}");
         }
+        // Nothing only pushing or signing needed.
         for never in [
             "/u/.cargo",
             "/u/.cargo/registry",
             "/u/.cargo/git",
             "/u/.cargo/config.toml",
+            "/u/.config/gh",
             "/u/.ssh",
+            "/u/.ssh/known_hosts",
+            "/u/.ssh/personal",
+            "/u/.ssh/personal.pub",
             "/u",
             "/usr/bin",
         ] {
             assert!(!reads.iter().any(|r| r == never), "{never}: {reads:?}");
+        }
+        let text = s.to_string();
+        for never in ["github", "ssh", "/gh"] {
+            assert!(!text.contains(never), "{never}: {text}");
+        }
+    }
+
+    #[test]
+    fn path_folders_are_allowed_exactly() {
+        let home = Path::new("/u");
+        let data = Path::new("/u/.local/share/drovr");
+        let mut cfg = Config::default();
+        cfg.self_improve.claude_config_dir = "/u/.config/drovr-claude".into();
+        let path_var = [
+            "/u/.local/bin",
+            "/u/.local/share/drovr/bin",
+            "/u/.local/share/drovr",
+            "/u/.local/share",
+            "/u/.config/drovr-claude/bin",
+            "/u/.config/bin",
+            "/u/.nvm/versions/node/v22/bin",
+            "/u/.local/share/mise/installs/node/22.1.0/bin",
+            "/u/.asdf/installs/rust/1.80/bin",
+            "/u/tools/bin",
+            "/u/Library/pnpm",
+            "/u",
+            "/opt/homebrew/bin",
+        ]
+        .join(":");
+        let s = sandbox(
+            &cfg,
+            home,
+            data,
+            Path::new("/u/.local/share/drovr/self-improve/worktrees/feat-x"),
+            Path::new("/u/.local/share/drovr/self-improve/cache/self-x"),
+            &path_var,
+        );
+        let reads: Vec<&str> = s["filesystem"]["allowRead"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        let cases = [
+            ("/u/.local/bin", true),
+            ("/u/.local", false),
+            ("/u/tools/bin", true),
+            ("/u/tools", false),
+            ("/u/Library/pnpm", true),
+            ("/u/.nvm/versions/node/v22", true),
+            ("/u/.local/share/mise/installs/node/22.1.0", true),
+            ("/u/.asdf/installs/rust/1.80", true),
+            ("/u/.config/bin", true),
+            // drovr's data folder and the builder's Claude config, or
+            // anything holding them or in them, never.
+            ("/u/.local/share/drovr", false),
+            ("/u/.local/share/drovr/bin", false),
+            ("/u/.local/share", false),
+            ("/u/.config/drovr-claude/bin", false),
+            ("/u", false),
+            ("/opt/homebrew/bin", false),
+        ];
+        for (path, want) in cases {
+            assert_eq!(reads.contains(&path), want, "{path}: {reads:?}");
+        }
+        for r in &reads {
+            let r = Path::new(r);
+            assert!(!data.starts_with(r) && !r.starts_with(data), "{r:?}");
         }
     }
 
@@ -2653,7 +2971,7 @@ mod tests {
                         &json!({ "is_error": e, "error": "the budget ran out" }),
                     ),
                     Ev::Done => on_report_done(&b.engine, &b.agent),
-                    Ev::Pr => report_pr(&b.engine, &b.agent, url).unwrap(),
+                    Ev::Pr => record_pr(&b.engine, &b.agent, "acme/drovr", url).unwrap(),
                     Ev::Stopped => on_stopped(&b.engine, &b.agent),
                     Ev::Removed => {
                         b.engine.remove(&b.agent.name).unwrap();
@@ -2668,8 +2986,9 @@ mod tests {
     }
 
     #[test]
-    fn report_pr_checks_the_repo() {
+    fn record_pr_checks_the_repo() {
         let b = Build::new("rpr");
+        assert_eq!(source_origin(&b.engine.cfg).unwrap().0, "acme/drovr");
         for bad in [
             "https://github.com/other/drovr/pull/3",
             "https://github.com/acme/drovr-fork/pull/3",
@@ -2680,15 +2999,73 @@ mod tests {
             "http://github.com/acme/drovr/pull/3",
             "https://gitlab.com/acme/drovr/pull/3",
         ] {
-            assert!(report_pr(&b.engine, &b.agent, bad).is_err(), "{bad}");
+            assert!(
+                record_pr(&b.engine, &b.agent, "acme/drovr", bad).is_err(),
+                "{bad}"
+            );
             assert_eq!(b.last().0, "building", "{bad}");
         }
         let url = "https://github.com/acme/drovr/pull/42";
-        report_pr(&b.engine, &b.agent, url).unwrap();
+        record_pr(&b.engine, &b.agent, "acme/drovr", url).unwrap();
         assert_eq!(b.last(), ("pr_opened".into(), url.into()));
         assert_eq!(read_build(&b.engine, &b.agent.name).unwrap().pr, url);
-        let api = b.engine.agent("api-rpr").unwrap();
-        assert!(report_pr(&b.engine, &api, url).is_err());
+    }
+
+    #[test]
+    fn report_ready_refuses_before_publishing() {
+        let b = Build::new("rready");
+        let api = b.engine.agent("api-rready").unwrap();
+        let cases: [(&str, &Agent, &str, &str); 4] = [
+            (
+                "not a builder",
+                &api,
+                "feat: x",
+                "only a self-improvement builder",
+            ),
+            ("no type", &b.agent, "add x", "Conventional Commit"),
+            (
+                "unknown type",
+                &b.agent,
+                "wibble: add x",
+                "Conventional Commit",
+            ),
+            ("empty", &b.agent, "", "Conventional Commit"),
+        ];
+        for (name, agent, title, want) in cases {
+            let err = report_ready(&b.engine, agent, title, "body")
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(want), "{name}: {err}");
+            assert_eq!(b.last().0, "building", "{name}");
+        }
+        crate::retro::append_decision(&b.retro, "p1", "failed", "stopped").unwrap();
+        let err = report_ready(&b.engine, &b.agent, "feat: x", "")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("is failed, not building"), "{err}");
+    }
+
+    #[test]
+    fn the_body_loses_ai_attribution() {
+        let cases = [
+            ("Adds x.", "Adds x."),
+            (
+                "Adds x.\n\nCo-Authored-By: Claude <noreply@anthropic.com>",
+                "Adds x.",
+            ),
+            (
+                "Adds x.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n",
+                "Adds x.",
+            ),
+            (
+                "## Summary\n- a\n  co-authored-by: someone\nGenerated with Claude Code\n\nTests pass.",
+                "## Summary\n- a\n\nTests pass.",
+            ),
+            ("Generated with care.", "Generated with care."),
+        ];
+        for (body, want) in cases {
+            assert_eq!(strip_attribution(body), want, "{body:?}");
+        }
     }
 
     #[test]
@@ -2719,16 +3096,234 @@ mod tests {
     }
 
     #[test]
-    fn the_task_pushes_without_upstream() {
+    fn the_task_leaves_pushing_to_drovr() {
         let p = code_proposal("p1", "feat: x");
         let text = task_text(&p, "feat/x");
-        assert!(text.contains("`git push origin feat/x`"), "{text}");
-        assert!(!text.contains(" -u "), "{text}");
-        assert!(inside_worktree(
-            "Bash",
-            &json!({ "command": "git push origin feat/x" }),
-            Path::new("/w")
-        ));
+        assert!(text.contains("Don't push"), "{text}");
+        assert!(text.contains("`report_ready`"), "{text}");
+        assert!(!text.contains("git push"), "{text}");
+        assert!(!text.contains("gh pr"), "{text}");
+        for c in ["git push origin feat/x", "gh pr create --fill"] {
+            let input = json!({ "command": c });
+            assert!(!inside_worktree("Bash", &input, Path::new("/w")), "{c}");
+        }
+    }
+
+    /// A `gh` stand-in that keeps its arguments and body in `dir` and
+    /// prints `url` as `gh pr create` does.
+    fn fake_gh(dir: &Path, url: &str) -> PathBuf {
+        let script = dir.join("gh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{d}/gh-args'\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = --body-file ]; then cp \"$2\" '{d}/gh-body'; fi\n  shift\ndone\necho 'Creating pull request' >&2\necho '{url}'\n",
+                d = dir.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    /// Commits a file change in `wt` with `-m` once per line of `msg`.
+    fn commit(wt: &Path, file: &str, msg: &[&str]) {
+        std::fs::write(wt.join(file), msg.join("\n")).unwrap();
+        run_git(wt, &["add", file]);
+        let mut args = vec!["commit", "-q"];
+        for m in msg {
+            args.extend(["-m", m]);
+        }
+        run_git(wt, &args);
+    }
+
+    /// Writes a script to `dir` that leaves `<dir>/ran-<what>` when it runs.
+    fn tripwire(dir: &Path) -> PathBuf {
+        let script = dir.join("tripwire");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\ntouch '{}/ran-$1'\n", dir.display()),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    #[test]
+    fn report_ready_signs_pushes_and_opens_the_pr() {
+        let (src, origin) = Tmp::with_origin();
+        let scratch = Tmp::new();
+        let Some(cfg) = builder_config(&src, &scratch) else {
+            return;
+        };
+        let url = "https://github.com/acme/drovr/pull/9";
+        set_gh(&fake_gh(&scratch.0, url));
+        type Work = fn(&Path);
+        // (title, the builder's work, the error, if any)
+        let cases: [(&str, Work, Option<&str>); 5] = [
+            ("feat: ready none", |_| {}, Some("has no commits yet")),
+            (
+                "feat: ready body",
+                |wt| commit(wt, "a.txt", &["feat: a", "Co-Authored-By: Claude <x@y>"]),
+                Some("more than one line"),
+            ),
+            (
+                "feat: ready merge",
+                |wt| {
+                    run_git(wt, &["checkout", "-q", "-b", "side"]);
+                    commit(wt, "b.txt", &["feat: b"]);
+                    run_git(wt, &["checkout", "-q", "feat/ready-merge"]);
+                    commit(wt, "c.txt", &["feat: c"]);
+                    run_git(wt, &["merge", "-q", "--no-ff", "side", "-m", "feat: merge"]);
+                },
+                Some("merge commit"),
+            ),
+            (
+                "feat: ready good",
+                |wt| {
+                    commit(wt, "a.txt", &["feat: add a"]);
+                    commit(wt, "b.txt", &["test: cover a"]);
+                },
+                None,
+            ),
+            // gh fails: the pushed branch is taken back, so trying again works.
+            (
+                "feat: ready ghfail",
+                |wt| {
+                    commit(wt, "a.txt", &["feat: add a"]);
+                    set_gh(Path::new("/usr/bin/false"));
+                },
+                Some("gh pr create failed"),
+            ),
+        ];
+        let list: Vec<Proposal> = cases
+            .iter()
+            .enumerate()
+            .map(|(i, (title, _, _))| code_proposal(&format!("p{i}"), title))
+            .collect();
+        let rdir = retro_with(&cfg, &list);
+        let engine = Engine::with(
+            Store::open(&scratch.0.join("t.db")).unwrap(),
+            cfg.clone(),
+            "drovr".into(),
+        )
+        .with_keychain(std::sync::Arc::new(FakeKeychain(Some(
+            "sk-ant-test".into(),
+        ))));
+        let kc = FakeKeychain(Some("sk-ant-test".into()));
+        let body = "Adds a.\n\nCo-Authored-By: Claude <noreply@anthropic.com>\n🤖 Generated with [Claude Code](https://claude.com/claude-code)";
+        let trip = tripwire(&scratch.0);
+        let mut made = Vec::new();
+        for ((title, work, want), p) in cases.iter().zip(&list) {
+            let agent = start_builder(&engine, &kc, &rdir, p).unwrap();
+            let wt = PathBuf::from(&agent.cwd);
+            made.push((agent.name.clone(), wt.clone()));
+            work(&wt);
+            if want.is_none() {
+                // Nothing in the builder's own repo config runs as you.
+                let t = trip.display().to_string();
+                for (k, v) in [
+                    ("uploadpack.packObjectsHook", format!("{t} packobjects")),
+                    ("core.fsmonitor", format!("{t} fsmonitor")),
+                    ("core.alternateRefsCommand", format!("{t} altrefs")),
+                    ("core.hooksPath", wt.join("hooks").display().to_string()),
+                ] {
+                    run_git(&wt, &["config", k, &v]);
+                }
+                std::fs::create_dir_all(wt.join("hooks")).unwrap();
+                for hook in [
+                    "pre-push",
+                    "post-checkout",
+                    "post-rewrite",
+                    "reference-transaction",
+                ] {
+                    std::fs::write(
+                        wt.join("hooks").join(hook),
+                        format!("#!/bin/sh\n{t} {hook}\n"),
+                    )
+                    .unwrap();
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(
+                        wt.join("hooks").join(hook),
+                        std::fs::Permissions::from_mode(0o755),
+                    )
+                    .unwrap();
+                }
+            }
+            let got = report_ready(&engine, &agent, title, body);
+            let status = crate::retro::status_of(&rdir, &p.id);
+            match want {
+                Some(w) => {
+                    let err = got.unwrap_err().to_string();
+                    assert!(err.contains(w), "{title}: {err}");
+                    assert_eq!(status, "building", "{title}");
+                    let branch = branch_for(title, 0.0).unwrap();
+                    assert!(
+                        git_in(&origin.0, &["rev-parse", "--verify", &branch]).is_err(),
+                        "{title}: pushed"
+                    );
+                }
+                None => {
+                    assert_eq!(got.unwrap(), url, "{title}");
+                    assert_eq!(status, "pr_opened", "{title}");
+                    assert_eq!(read_build(&engine, &agent.name).unwrap().pr, url);
+                }
+            }
+        }
+        let ran: Vec<String> = std::fs::read_dir(&scratch.0)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("ran-"))
+            .collect();
+        assert!(ran.is_empty(), "the builder's repo config ran: {ran:?}");
+
+        let o = |args: &[&str]| run_git(&origin.0, args);
+        let main = o(&["rev-parse", "main"]);
+        let commits = o(&["rev-list", "--reverse", "main..feat/ready-good"]);
+        let commits: Vec<&str> = commits.lines().collect();
+        assert_eq!(commits.len(), 2);
+        assert_eq!(o(&["rev-parse", "feat/ready-good~2"]), main);
+        for (c, msg) in commits.iter().zip(["feat: add a", "test: cover a"]) {
+            let raw = o(&["cat-file", "commit", c]);
+            assert!(
+                raw.contains("\ngpgsig -----BEGIN SSH SIGNATURE-----"),
+                "{raw}"
+            );
+            assert_eq!(o(&["log", "-1", "--format=%B", c]), msg);
+            assert_eq!(
+                o(&["log", "-1", "--format=%ae %ce", c]),
+                "me@example.com me@example.com"
+            );
+        }
+        let args = std::fs::read_to_string(scratch.0.join("gh-args")).unwrap();
+        let args: Vec<&str> = args.lines().collect();
+        assert_eq!(
+            args[..9],
+            [
+                "pr",
+                "create",
+                "--head",
+                "feat/ready-good",
+                "--base",
+                "main",
+                "--title",
+                "feat: ready good",
+                "--body-file"
+            ]
+        );
+        assert_eq!(
+            std::fs::read_to_string(scratch.0.join("gh-body")).unwrap(),
+            "Adds a."
+        );
+        assert!(!Path::new(args[9]).exists(), "the body file is left behind");
+
+        for (name, wt) in made {
+            let _ = std::fs::remove_dir_all(wt);
+            let _ = std::fs::remove_dir_all(engine.agent_dir(&name));
+            let _ = std::fs::remove_dir_all(cache_dir(&name));
+        }
     }
 
     /// A process that looks like `<name>`'s run to `run_alive`, in its own group.
