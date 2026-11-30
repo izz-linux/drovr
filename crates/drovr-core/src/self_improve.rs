@@ -331,7 +331,20 @@ fn name_ok(name: &str) -> bool {
 
 fn args_ok(cmd: &str, args: &[String], cwd: &Path, root: &Path) -> bool {
     let git = cmd == "git";
-    args.iter().all(|a| arg_ok(a, git, cwd, root))
+    let revs = git
+        && args
+            .first()
+            .is_some_and(|s| ["log", "show", "diff"].contains(&s.as_str()));
+    args.iter().all(|a| arg_ok(a, git, revs, cwd, root))
+}
+
+/// `@`, `@~N` or `@^N`: git's shorthand for HEAD.
+fn at_rev(arg: &str) -> bool {
+    arg == "@"
+        || arg
+            .strip_prefix("@~")
+            .or_else(|| arg.strip_prefix("@^"))
+            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
 }
 
 /// `git commit -m <msg>`, `-am <msg>`, `--message <msg>` or `--message=<msg>`.
@@ -399,8 +412,13 @@ fn rev_tilde(arg: &str) -> bool {
     !first.is_empty() && parts.all(|p| p.chars().all(|c| c.is_ascii_digit()))
 }
 
-fn arg_ok(arg: &str, git: bool, cwd: &Path, root: &Path) -> bool {
+/// An `@file` argument is expanded by rustc and others into more arguments.
+fn arg_ok(arg: &str, git: bool, revs: bool, cwd: &Path, root: &Path) -> bool {
     if arg.contains("://") || arg.contains(char::is_whitespace) || !bundle_ok(arg) {
+        return false;
+    }
+    let at = |s: &str| s.starts_with('@');
+    if (at(arg) || glued_value(arg).is_some_and(at)) && !(revs && at_rev(arg)) {
         return false;
     }
     if arg.contains('~') && !(git && rev_tilde(arg)) {
@@ -546,7 +564,7 @@ fn segment_ok(tokens: &[Tok], cwd: &mut PathBuf, root: &Path) -> bool {
         },
         "find" => !args.iter().any(|a| FIND_DANGEROUS.contains(&a.as_str())),
         "rg" => !args.iter().any(|a| a.starts_with("--pre")),
-        "rm" => args
+        "rm" | "mv" | "cp" | "touch" => args
             .iter()
             .filter(|a| !a.starts_with('-'))
             .all(|a| resolve(&cwd.join(a)) != resolve(root)),
@@ -955,6 +973,28 @@ mod tests {
             (bash("rm -rf ./"), false),
             (bash("rm -r -- ."), false),
             (bash("rm -rf src"), true),
+            (bash("cargo clippy -- @/etc/passwd"), false),
+            (bash("cargo test -- @x"), false),
+            (bash("cargo build @args"), false),
+            (bash("pnpm build @x"), false),
+            (bash("cat @x"), false),
+            (bash("grep -r --file=@x ."), false),
+            (bash("git status @"), false),
+            (bash("git log @x"), false),
+            (bash("git log @~"), false),
+            (bash("git log @{1}"), false),
+            (bash("git add @"), false),
+            (bash("git log @~1"), true),
+            (bash("git show @^2"), true),
+            (bash("git diff @"), true),
+            (bash("mv . x"), false),
+            (bash("mv ./ x"), false),
+            (bash("cp -r . x"), false),
+            (bash("touch ."), false),
+            (bash("cd app && rm -rf .."), false),
+            (bash("mv a b"), true),
+            (bash("cp a b"), true),
+            (bash("touch a"), true),
             (bash("git diff --output=.git/config"), false),
             (bash("git log --output=sub/.git"), false),
             (bash("git add .git"), false),
