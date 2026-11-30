@@ -1481,8 +1481,9 @@ impl Engine {
 
     /// A builder starts from an empty environment: a few basics from
     /// `inherited`, drovr's own `DROVR_HOME` (where `drovr hook finished`
-    /// finds its state) and `DROVR_AGENT`, its personal key and its own
-    /// Claude config folder. None of your work setup reaches it.
+    /// finds its state) and `DROVR_AGENT`, and its own Claude config folder,
+    /// whose key helper gives Claude Code the personal key. None of your work
+    /// setup, and not the key, reaches it.
     fn child_env_from(
         &self,
         agent: &Agent,
@@ -1511,6 +1512,7 @@ impl Engine {
             &self.cfg,
             self.keychain.as_ref(),
             Path::new(&agent.cwd),
+            &agent.name,
         )?);
         Ok((env, true))
     }
@@ -3573,12 +3575,13 @@ mod tests {
             )
             .unwrap();
         assert!(clear);
-        let config_dir = dir.join("claude").display().to_string();
+        let config_dir = dir.join("claude/b").display().to_string();
         let cases = [
             ("PATH", Some("/usr/bin")),
             ("HOME", Some("/Users/me")),
             ("TERM", Some("xterm")),
-            ("ANTHROPIC_API_KEY", Some("sk-ant-test")),
+            // Claude Code gets the key from its helper; no process sees it.
+            ("ANTHROPIC_API_KEY", None),
             ("CLAUDE_CONFIG_DIR", Some(config_dir.as_str())),
             ("DROVR_AGENT", Some("b")),
             ("GITHUB_TOKEN", None),
@@ -3593,10 +3596,6 @@ mod tests {
             assert_eq!(value(&env, k).as_deref(), want, "{k}");
         }
         assert!(value(&env, "DROVR_HOME").is_some());
-        assert_eq!(
-            env.iter().filter(|(k, _)| k == "ANTHROPIC_API_KEY").count(),
-            1
-        );
 
         let (env, clear) = engine
             .child_env_from(&agent(""), harness_env, inherited)

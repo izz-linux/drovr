@@ -14,6 +14,7 @@ use std::process::Command;
 
 pub const STAGE: &str = "self_improve";
 pub const KEYCHAIN_SERVICE: &str = "drovr-self-improve";
+pub const KEYCHAIN_ACCOUNT: &str = "drovr";
 
 /// Where the builder's personal API key lives.
 pub trait Keychain: Send + Sync {
@@ -49,7 +50,7 @@ impl Keychain for MacKeychain {
                 "-s",
                 KEYCHAIN_SERVICE,
                 "-a",
-                "drovr",
+                KEYCHAIN_ACCOUNT,
                 "-w",
             ])
             .arg(key)
@@ -203,34 +204,183 @@ pub struct BuildMeta {
 const META_FILE: &str = "self_improve.json";
 const NAME_MAX: usize = 40;
 
-/// The builder's environment: the personal key, read now, and its own
-/// Claude Code config folder, whose settings let it read only `worktree`
-/// under your home and drovr's data folder.
+/// The command Claude Code runs (`apiKeyHelper`) for the builder's personal
+/// key. drovr never reads the key, and no process the builder starts sees it.
+pub fn key_helper() -> String {
+    format!(
+        "/usr/bin/security find-generic-password -s {KEYCHAIN_SERVICE} -a {KEYCHAIN_ACCOUNT} -w"
+    )
+}
+
+/// The only hosts the builder's commands reach: crates, npm and GitHub.
+const SANDBOX_DOMAINS: &[&str] = &[
+    "crates.io",
+    "static.crates.io",
+    "index.crates.io",
+    "registry.npmjs.org",
+    "github.com",
+    "api.github.com",
+    "objects.githubusercontent.com",
+];
+
+/// Runs a tool in a folder, for its stdout; None if it fails.
+type Runner<'a> = &'a dyn Fn(&Path, &str, &[&str]) -> Option<String>;
+
+/// The real tools, except in unit tests, which never run cargo or pnpm.
+fn run_tool(dir: &Path, cmd: &str, args: &[&str]) -> Option<String> {
+    if cfg!(test) {
+        return None;
+    }
+    let out = Command::new(cmd)
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Claude Code's Bash sandbox for the builder (`sandbox` in its settings):
+/// on, with no unsandboxed retry and no auto-allow, so `approve` still sees
+/// every command. Commands write only to the worktree (and the temp folder
+/// Claude Code always allows) plus the cargo and pnpm caches, reach only
+/// `SANDBOX_DOMAINS`, and read, besides what the `Read` deny rules leave,
+/// only what cargo, pnpm, git and gh need.
+fn sandbox(cfg: &Config, home: &Path, worktree: &Path, path_var: &str, run: Runner) -> Value {
+    let s = |p: &Path| p.display().to_string();
+    // The worktree's own .cargo/config.toml can name the target folder, so a
+    // resolved folder counts only under a cache root, never anywhere else.
+    let cache_roots = [
+        home.join("Library/Caches"),
+        home.join("Library/pnpm"),
+        home.join(".cache"),
+        home.join(".local/share/pnpm"),
+        PathBuf::from("/private/tmp"),
+        PathBuf::from("/private/var/folders"),
+    ];
+    let cache = |p: PathBuf| {
+        let plain = p.is_absolute()
+            && p.components()
+                .all(|c| c != Component::ParentDir && c != Component::CurDir);
+        (plain && cache_roots.iter().any(|r| p.starts_with(r) && p != *r)).then_some(p)
+    };
+    let mut caches = vec![home.join(".cargo/registry"), home.join(".cargo/git")];
+    let target = run(
+        worktree,
+        "cargo",
+        &[
+            "metadata",
+            "--format-version",
+            "1",
+            "--no-deps",
+            "--offline",
+        ],
+    )
+    .and_then(|out| serde_json::from_str::<Value>(&out).ok())
+    .and_then(|m| m["target_directory"].as_str().map(PathBuf::from))
+    .filter(|t| !t.starts_with(worktree))
+    .and_then(cache);
+    caches.extend(target);
+    // From your home, so the worktree's .npmrc can't move it.
+    caches.extend(
+        run(home, "pnpm", &["store", "path"])
+            .map(PathBuf::from)
+            .and_then(cache),
+    );
+    let mut writes = vec![worktree.to_path_buf()];
+    writes.extend(caches.iter().cloned());
+
+    let mut reads: Vec<PathBuf> = caches;
+    for p in [
+        ".cargo/bin",
+        ".cargo/config.toml",
+        ".cargo/config",
+        ".rustup",
+        ".gitconfig",
+        ".config/git",
+        ".config/gh",
+        ".ssh/known_hosts",
+    ] {
+        reads.push(home.join(p));
+    }
+    let key = cfg.self_improve.signing_key.trim();
+    if !key.is_empty() {
+        let key = PathBuf::from(expand_tilde(key));
+        if key.is_absolute() {
+            reads.push(PathBuf::from(format!("{}.pub", key.display())));
+            reads.push(key);
+        }
+    }
+    // Tools on PATH under your home, such as node under ~/.nvm, with the
+    // folder above a `bin` for their libraries.
+    for dir in path_var.split(':').map(PathBuf::from) {
+        if !dir.starts_with(home) || dir == home || dir.starts_with(home.join(".cargo")) {
+            continue;
+        }
+        match (dir.file_name(), dir.parent()) {
+            (Some(n), Some(up)) if n == "bin" && up != home => reads.push(up.to_path_buf()),
+            _ => reads.push(dir),
+        }
+    }
+    let mut seen = Vec::new();
+    reads.retain(|p| {
+        let new = !seen.contains(p);
+        seen.push(p.clone());
+        new
+    });
+
+    json!({
+        "enabled": true,
+        "failIfUnavailable": true,
+        "allowUnsandboxedCommands": false,
+        "autoAllowBashIfSandboxed": false,
+        "filesystem": {
+            "allowWrite": writes.iter().map(|p| s(p)).collect::<Vec<_>>(),
+            "allowRead": reads.iter().map(|p| s(p)).collect::<Vec<_>>(),
+        },
+        "network": {
+            "allowedDomains": SANDBOX_DOMAINS,
+            "strictAllowlist": true,
+        },
+    })
+}
+
+/// The builder's environment: its own Claude Code config folder,
+/// `<claude_config_dir>/<name>`. Its settings are yours from
+/// `<claude_config_dir>/settings.json` with drovr's on top: the key helper,
+/// `Read` rules that leave only `worktree` readable under your home and
+/// drovr's data folder, and the sandbox. Each builder has its own, so one's
+/// rules never reach another.
 pub fn builder_env(
     cfg: &Config,
     kc: &dyn Keychain,
     worktree: &Path,
+    name: &str,
 ) -> Result<Vec<(String, String)>> {
-    let key = kc.get()?;
-    if key.trim().is_empty() {
-        bail!("the personal key in the Keychain is empty");
+    if !kc.exists() {
+        bail!("there's no personal key in the Keychain ({KEYCHAIN_SERVICE})");
     }
-    let dir = expand_tilde(cfg.self_improve.claude_config_dir.trim());
-    if dir.is_empty() {
+    let base = expand_tilde(cfg.self_improve.claude_config_dir.trim());
+    if base.is_empty() {
         bail!("self_improve.claude_config_dir is empty");
     }
-    std::fs::create_dir_all(&dir).map_err(|e| anyhow!("couldn't create {dir}: {e}"))?;
-    write_settings(
-        Path::new(&dir),
-        &read_rules(
-            &[&crate::config::user_home(), &crate::config::home()],
-            worktree,
-        ),
-    )?;
-    Ok(vec![
-        ("ANTHROPIC_API_KEY".into(), key),
-        ("CLAUDE_CONFIG_DIR".into(), dir),
-    ])
+    let base = PathBuf::from(base);
+    let dir = base.join(name);
+    let home = crate::config::user_home();
+    let path_var = std::env::var("PATH").unwrap_or_default();
+    let ours = json!({
+        "apiKeyHelper": key_helper(),
+        "permissions": {
+            "deny": read_rules(&[&home, &crate::config::home()], worktree),
+        },
+        "sandbox": sandbox(cfg, &home, worktree, &path_var, &run_tool),
+    });
+    write_settings(&base.join("settings.json"), &dir, &ours)?;
+    Ok(vec![(
+        "CLAUDE_CONFIG_DIR".into(),
+        dir.display().to_string(),
+    )])
 }
 
 /// `Read` deny rules (which Claude Code applies to Grep and Glob too) that
@@ -286,33 +436,41 @@ fn read_rules(roots: &[&Path], worktree: &Path) -> Vec<String> {
     rules
 }
 
-/// Adds `rules` to `permissions.deny` in the builder's `settings.json`,
-/// keeping whatever else is there.
-fn write_settings(dir: &Path, rules: &[String]) -> Result<()> {
-    let file = dir.join("settings.json");
-    let mut settings = match std::fs::read_to_string(&file) {
+/// Writes `<dir>/settings.json`: `base` (yours, if it exists) with `ours`
+/// merged on top. Lists are joined, other values are ours.
+fn write_settings(base: &Path, dir: &Path, ours: &Value) -> Result<()> {
+    let mut settings = match std::fs::read_to_string(base) {
         Ok(text) => serde_json::from_str::<Value>(&text)
             .ok()
             .filter(Value::is_object)
-            .ok_or_else(|| anyhow!("{} isn't a JSON object", file.display()))?,
+            .ok_or_else(|| anyhow!("{} isn't a JSON object", base.display()))?,
         Err(_) => json!({}),
     };
-    if !settings["permissions"].is_object() {
-        settings["permissions"] = json!({});
-    }
-    let deny = &mut settings["permissions"]["deny"];
-    if !deny.is_array() {
-        *deny = json!([]);
-    }
-    if let Some(list) = deny.as_array_mut() {
-        for r in rules {
-            if !list.iter().any(|x| x == r.as_str()) {
-                list.push(json!(r));
+    merge(&mut settings, ours);
+    std::fs::create_dir_all(dir).map_err(|e| anyhow!("couldn't create {}: {e}", dir.display()))?;
+    std::fs::write(
+        dir.join("settings.json"),
+        serde_json::to_string_pretty(&settings)?,
+    )?;
+    Ok(())
+}
+
+fn merge(into: &mut Value, ours: &Value) {
+    match (into, ours) {
+        (Value::Object(a), Value::Object(b)) => {
+            for (k, v) in b {
+                merge(a.entry(k.clone()).or_insert(Value::Null), v);
             }
         }
+        (Value::Array(a), Value::Array(b)) => {
+            for v in b {
+                if !a.contains(v) {
+                    a.push(v.clone());
+                }
+            }
+        }
+        (slot, v) => *slot = v.clone(),
     }
-    std::fs::write(&file, serde_json::to_string_pretty(&settings)?)?;
-    Ok(())
 }
 
 /// `self-<tail>`, cut to fit, with `-2`, `-3`… when it's taken.
@@ -1665,42 +1823,152 @@ mod tests {
     }
 
     #[test]
-    fn builder_env_sets_the_key_or_fails() {
+    fn builder_env_points_at_its_own_settings_or_fails() {
         let scratch = Tmp::new();
-        let dir = scratch.0.join("cfg/claude");
+        let base = scratch.0.join("cfg/claude");
+        std::fs::create_dir_all(&base).unwrap();
+        let yours = json!({ "theme": "dark" }).to_string();
+        std::fs::write(base.join("settings.json"), &yours).unwrap();
         let mut cfg = Config::default();
-        cfg.self_improve.claude_config_dir = dir.display().to_string();
+        cfg.self_improve.claude_config_dir = base.display().to_string();
+        let own = base.join("self-x");
         let cases = [
             ("a key", Some("sk-ant-test"), true),
             ("no key", None, false),
-            ("an empty key", Some(""), false),
         ];
         for (name, key, ok) in cases {
             let got = builder_env(
                 &cfg,
                 &FakeKeychain(key.map(String::from)),
                 &scratch.0.join("wt"),
+                "self-x",
             );
             if ok {
                 assert_eq!(
                     got.unwrap(),
-                    [
-                        ("ANTHROPIC_API_KEY".to_string(), "sk-ant-test".to_string()),
-                        ("CLAUDE_CONFIG_DIR".to_string(), dir.display().to_string()),
-                    ],
+                    [("CLAUDE_CONFIG_DIR".to_string(), own.display().to_string())],
                     "{name}"
                 );
             } else {
                 assert!(got.is_err(), "{name}");
             }
         }
-        assert!(dir.is_dir());
-        let settings: Value =
-            serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).unwrap())
-                .unwrap();
+        let text = std::fs::read_to_string(own.join("settings.json")).unwrap();
+        assert!(!text.contains("sk-ant"), "{text}");
+        let settings: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            settings["apiKeyHelper"],
+            "/usr/bin/security find-generic-password -s drovr-self-improve -a drovr -w"
+        );
+        assert_eq!(settings["theme"], "dark");
+        assert_eq!(settings["sandbox"]["enabled"], true);
         assert!(settings["permissions"]["deny"]
             .as_array()
             .is_some_and(|d| !d.is_empty()));
+        assert_eq!(
+            std::fs::read_to_string(base.join("settings.json")).unwrap(),
+            yours
+        );
+    }
+
+    #[test]
+    fn the_sandbox_holds_the_builder_in() {
+        let home = Path::new("/u");
+        let wt = Path::new("/d/self-improve/worktrees/feat-x");
+        let mut cfg = Config::default();
+        cfg.self_improve.signing_key = "/u/.ssh/personal".into();
+        let metadata = json!({ "target_directory": "/u/Library/Caches/target" }).to_string();
+        let runs = |target: Option<String>, store: Option<String>| {
+            move |_: &Path, cmd: &str, _: &[&str]| match cmd {
+                "cargo" => target.clone(),
+                "pnpm" => store.clone(),
+                _ => None,
+            }
+        };
+        let path_var = "/u/.cargo/bin:/u/.nvm/versions/node/v22/bin:/usr/bin";
+
+        let s = sandbox(
+            &cfg,
+            home,
+            wt,
+            path_var,
+            &runs(Some(metadata), Some("/u/Library/pnpm/store/v10".into())),
+        );
+        assert_eq!(s["enabled"], true);
+        assert_eq!(s["failIfUnavailable"], true);
+        assert_eq!(s["allowUnsandboxedCommands"], false);
+        assert_eq!(s["autoAllowBashIfSandboxed"], false);
+        assert_eq!(
+            s["network"]["allowedDomains"],
+            json!([
+                "crates.io",
+                "static.crates.io",
+                "index.crates.io",
+                "registry.npmjs.org",
+                "github.com",
+                "api.github.com",
+                "objects.githubusercontent.com"
+            ])
+        );
+        assert_eq!(s["network"]["strictAllowlist"], true);
+        let list = |k: &str| -> Vec<String> {
+            s["filesystem"][k]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(
+            list("allowWrite"),
+            [
+                "/d/self-improve/worktrees/feat-x",
+                "/u/.cargo/registry",
+                "/u/.cargo/git",
+                "/u/Library/Caches/target",
+                "/u/Library/pnpm/store/v10",
+            ]
+        );
+        let reads = list("allowRead");
+        for want in [
+            "/u/.cargo/bin",
+            "/u/.cargo/registry",
+            "/u/.rustup",
+            "/u/.gitconfig",
+            "/u/.config/gh",
+            "/u/.ssh/known_hosts",
+            "/u/.ssh/personal",
+            "/u/.ssh/personal.pub",
+            "/u/.nvm/versions/node/v22",
+            "/u/Library/Caches/target",
+        ] {
+            assert!(reads.iter().any(|r| r == want), "{want}: {reads:?}");
+        }
+        for never in ["/u/.cargo", "/u/.ssh", "/u", "/usr/bin"] {
+            assert!(!reads.iter().any(|r| r == never), "{never}: {reads:?}");
+        }
+
+        // Inside the worktree, when the commands fail, or anywhere that
+        // isn't a cache (the worktree's own .cargo/config.toml or .npmrc
+        // could name one): nothing more.
+        let at = |t: &str| Some(json!({ "target_directory": t }).to_string());
+        for run in [
+            runs(at("/d/self-improve/worktrees/feat-x/target"), None),
+            runs(None, None),
+            runs(at("/u/.ssh"), Some("/u/.aws".into())),
+            runs(at("/usr/local/bin"), Some("/u".into())),
+            runs(at("/tmp/../u/.ssh"), Some("relative/store".into())),
+        ] {
+            let s = sandbox(&cfg, home, wt, "", &run);
+            assert_eq!(
+                s["filesystem"]["allowWrite"],
+                json!([
+                    "/d/self-improve/worktrees/feat-x",
+                    "/u/.cargo/registry",
+                    "/u/.cargo/git"
+                ])
+            );
+        }
     }
 
     /// The path a `Read(//…)` rule covers.
@@ -1799,33 +2067,46 @@ mod tests {
     #[test]
     fn settings_keep_what_was_there() {
         let dir = Tmp::new();
-        let file = dir.0.join("settings.json");
-        let rules = vec!["Read(//a/**)".to_string(), "Read(//b)".to_string()];
+        let base = dir.0.join("settings.json");
+        let out = dir.0.join("self-x");
+        let ours = json!({
+            "apiKeyHelper": "helper",
+            "permissions": { "deny": ["Read(//a/**)", "Read(//b)"] },
+            "sandbox": { "enabled": true, "allowUnsandboxedCommands": false },
+        });
         let cases = [
             ("no file", None, json!(["Read(//a/**)", "Read(//b)"])),
             (
                 "other keys and rules",
-                Some(
-                    json!({ "theme": "dark", "permissions": { "allow": ["Bash(ls)"], "deny": ["Read(//b)", "WebFetch"] } }),
-                ),
+                Some(json!({
+                    "theme": "dark",
+                    "apiKeyHelper": "yours",
+                    "permissions": { "allow": ["Bash(ls)"], "deny": ["Read(//b)", "WebFetch"] },
+                    "sandbox": { "allowUnsandboxedCommands": true, "excludedCommands": ["x"] },
+                })),
                 json!(["Read(//b)", "WebFetch", "Read(//a/**)"]),
             ),
         ];
         for (name, before, want) in cases {
-            let _ = std::fs::remove_file(&file);
+            let _ = std::fs::remove_file(&base);
             if let Some(b) = &before {
-                std::fs::write(&file, b.to_string()).unwrap();
+                std::fs::write(&base, b.to_string()).unwrap();
             }
-            write_settings(&dir.0, &rules).unwrap();
+            write_settings(&base, &out, &ours).unwrap();
             let got: Value =
-                serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+                serde_json::from_str(&std::fs::read_to_string(out.join("settings.json")).unwrap())
+                    .unwrap();
             assert_eq!(got["permissions"]["deny"], want, "{name}");
+            assert_eq!(got["apiKeyHelper"], "helper", "{name}");
+            assert_eq!(got["sandbox"]["allowUnsandboxedCommands"], false, "{name}");
+            assert_eq!(got["sandbox"]["enabled"], true, "{name}");
             if before.is_some() {
                 assert_eq!(got["theme"], "dark", "{name}");
                 assert_eq!(got["permissions"]["allow"], json!(["Bash(ls)"]), "{name}");
+                assert_eq!(got["sandbox"]["excludedCommands"], json!(["x"]), "{name}");
             }
         }
-        std::fs::write(&file, "not json").unwrap();
-        assert!(write_settings(&dir.0, &rules).is_err());
+        std::fs::write(&base, "not json").unwrap();
+        assert!(write_settings(&base, &out, &ours).is_err());
     }
 }
