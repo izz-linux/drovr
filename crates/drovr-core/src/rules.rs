@@ -6,6 +6,8 @@
 
 use crate::engine::{truncate, Engine};
 use crate::ledger;
+use crate::outcomes::is_repo;
+use crate::review;
 use crate::shell::{self, quote};
 use crate::store::Agent;
 use crate::watch::{Pr, Ticket};
@@ -41,6 +43,24 @@ pub fn owner_of(engine: &Engine, ticket: &str) -> Option<Agent> {
         .or_else(|| on.iter().filter(active).find(|a| a.role != "orchestrator"))
         .or_else(|| on.iter().find(|a| a.role == "orchestrator"))
         .cloned()
+}
+
+/// The agent that pushed a PR: one that isn't stopped and has the PR's
+/// branch checked out in a clone of its repo, the most recent first. It
+/// needn't have taken the ticket.
+fn pusher_of(engine: &Engine, pr: &Pr) -> Option<Agent> {
+    if pr.branch.is_empty() {
+        return None;
+    }
+    let mut on = engine.store.agents(None).unwrap_or_default();
+    on.retain(|a| a.run_state != "stopped");
+    on.sort_by(|a, b| b.updated.total_cmp(&a.updated));
+    on.into_iter().find(|a| {
+        review::roots(&a.cwd, &engine.transcripts(a))
+            .iter()
+            .filter_map(|root| review::checked_out(root))
+            .any(|(branch, remote)| branch == pr.branch && is_repo(&remote, &pr.repo))
+    })
 }
 
 /// Act on what changed on a PR since the last poll.
@@ -88,6 +108,8 @@ pub fn on_pr(engine: &Engine, before: &Pr, pr: &mut Pr) {
     if pr.state == "CLOSED" && before.state != "CLOSED" {
         triggers.push("pr_closed");
     }
+    // Who acts, found once and only if something fires.
+    let mut owner: Option<Option<Agent>> = None;
     for trigger in triggers {
         let key = if trigger == "new_review" {
             format!("new_review@{}#{}", pr.head, pr.reviews)
@@ -101,7 +123,9 @@ pub fn on_pr(engine: &Engine, before: &Pr, pr: &mut Pr) {
         let Some(ticket) = pr.tickets.first().cloned() else {
             continue;
         };
-        let owner = owner_of(engine, &ticket);
+        let owner = owner
+            .get_or_insert_with(|| pusher_of(engine, pr).or_else(|| owner_of(engine, &ticket)))
+            .clone();
         let (text, todo) = pr_text(engine, trigger, pr);
         let title = format!("{ticket} · PR #{}: {}", pr.number, headline(trigger));
         act(
@@ -983,6 +1007,69 @@ mod tests {
         let mut g = pr("success", "APPROVED", "MERGEABLE", "OPEN");
         on_pr(&engine, &now, &mut g);
         assert!(engine.store.items(Some("pending"), 50).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wakes_the_agent_on_the_prs_branch() {
+        let (dir, engine) = setup("pusher");
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &str| {
+            shell::sh(
+                &format!("git {args}"),
+                Some(&repo),
+                None,
+                Duration::from_secs(10),
+            )
+            .unwrap()
+            .into_stdout("git")
+            .unwrap()
+        };
+        git("init -q -b feat/kinds");
+        git("remote add origin git@github.com:O/r.git");
+        let add = |name: &str, group: &str, cwd: &str| {
+            engine
+                .store
+                .add_agent(&Agent {
+                    name: name.into(),
+                    group_name: group.into(),
+                    role: "worker".into(),
+                    run_state: "working".into(),
+                    cwd: cwd.into(),
+                    ..Agent::default()
+                })
+                .unwrap()
+        };
+        // It pushed the branch but never took the ticket; another agent is on the ticket.
+        add("pusher", "", &repo.display().to_string());
+        add("wif-api", "wif", "/tmp");
+        let before = pr("pending", "REVIEW_REQUIRED", "MERGEABLE", "OPEN");
+        let mut now = pr("success", "REVIEW_REQUIRED", "MERGEABLE", "OPEN");
+        now.branch = "feat/kinds".into();
+        on_pr(&engine, &before.clone(), &mut now);
+        let queued = engine.store.queued("pusher").unwrap();
+        assert_eq!(queued.len(), 1);
+        assert!(queued[0].body.contains("CI passed"));
+        assert!(engine.store.queued("wif-api").unwrap().is_empty());
+
+        // Stopped, it isn't woken: the ticket's agent is.
+        engine
+            .store
+            .set_agent("pusher", "run_state", "stopped")
+            .unwrap();
+        let mut failed = pr("failure", "REVIEW_REQUIRED", "MERGEABLE", "OPEN");
+        failed.branch = "feat/kinds".into();
+        on_pr(&engine, &now, &mut failed);
+        let woken = engine.store.queued("wif-api").unwrap();
+        assert_eq!(woken.len(), 1);
+        assert!(woken[0].body.contains("CI failed"));
+        assert!(!engine
+            .store
+            .items(Some("pending"), 50)
+            .unwrap()
+            .iter()
+            .any(|i| i.title.contains("CI")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

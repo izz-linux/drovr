@@ -392,7 +392,7 @@ drovr runs twg for the watcher with `DO_NOT_TRACK=1`, which turns off its analyt
 
 #### What the watcher does about a change
 
-For each change, `watch.rules` says whether to **wake** the agent that owns the work, **ask** you in the Inbox first, or **ignore** it (it's still in the record). The owner is the ticket's worker or solo agent that isn't stopped (the most recently active), else its group's lead.
+For each change, `watch.rules` says whether to **wake** the agent that owns the work, **ask** you in the Inbox first, or **ignore** it (it's still in the record). For a PR, the owner is the agent that pushed it: one that isn't stopped and has the PR's branch checked out in a clone of its repo, whether or not it took the ticket. Otherwise, and for a ticket's changes in Jira, it's the ticket's worker or solo agent that isn't stopped (the most recently active), else its group's lead. With no owner, a wake rule asks you instead. Agents are told not to watch their own checks after a push, but to end their turn and wait for the watcher.
 
 | Rule | When | Default | What the agent gets |
 | --- | --- | --- | --- |
