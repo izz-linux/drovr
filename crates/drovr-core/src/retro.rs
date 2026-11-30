@@ -716,28 +716,16 @@ fn earlier_decisions(retros: &[Retro]) -> String {
     }
 }
 
-/// `<retro>/.deciding-<id>.lock`, made new while a proposal is being
-/// decided and removed when that's done, however it went. It holds the
-/// deciding process's pid: a lock whose process is gone (drovr died
-/// mid-approval) is stale and taken over.
-struct DecideLock(PathBuf);
-
-/// Whether the pid in a lock file is a running process. A lock that's
-/// empty or unreadable (just being written) counts as held.
-fn lock_held(path: &Path) -> bool {
-    let Some(pid) = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| s.trim().parse::<i32>().ok())
-    else {
-        return true;
-    };
-    pid > 0
-        && (unsafe { libc::kill(pid, 0) } == 0
-            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
-}
+/// `<retro>/.deciding-<id>.lock`, held with `flock` while a proposal is
+/// being decided and removed when that's done, however it went. The kernel
+/// drops the lock when its process dies, so a file left by a drovr that quit
+/// mid-approval is just taken: there is no pid to check and no takeover race.
+struct DecideLock(PathBuf, #[allow(dead_code)] std::fs::File);
 
 impl DecideLock {
     fn take(dir: &Path, id: &str) -> Result<DecideLock> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::MetadataExt;
         let safe: String = id
             .chars()
             .map(|c| {
@@ -749,36 +737,35 @@ impl DecideLock {
             })
             .collect();
         let path = dir.join(format!(".deciding-{safe}.lock"));
-        for _ in 0..2 {
-            match std::fs::OpenOptions::new()
+        loop {
+            let f = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
                 .write(true)
-                .create_new(true)
                 .open(&path)
-            {
-                Ok(mut f) => {
-                    use std::io::Write;
-                    let lock = DecideLock(path);
-                    write!(f, "{}", std::process::id())?;
-                    return Ok(lock);
+                .map_err(|e| anyhow!("couldn't lock proposal {id}: {e}"))?;
+            if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                bail!(
+                    "proposal {id} is already being approved (lock {}; delete it if no approval is running)",
+                    path.display()
+                );
+            }
+            // The holder before us may have removed the file as we opened
+            // it: then our lock is on a file nobody else will find.
+            let ours = f.metadata()?;
+            match std::fs::symlink_metadata(&path) {
+                Ok(now) if now.ino() == ours.ino() && now.dev() == ours.dev() => {
+                    return Ok(DecideLock(path, f));
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if lock_held(&path) {
-                        bail!(
-                            "proposal {id} is already being approved (lock {}; delete it if no approval is running)",
-                            path.display()
-                        );
-                    }
-                    let _ = std::fs::remove_file(&path);
-                }
-                Err(e) => bail!("couldn't lock proposal {id}: {e}"),
+                _ => continue,
             }
         }
-        bail!("couldn't lock proposal {id}: {}", path.display())
     }
 }
 
 impl Drop for DecideLock {
     fn drop(&mut self) {
+        // Removed while still locked, so whoever opens it next makes a new one.
         let _ = std::fs::remove_file(&self.0);
     }
 }
@@ -2214,27 +2201,29 @@ mod tests {
         let lock = |id: &str| rdir.join(format!(".deciding-{id}.lock"));
         assert!(!lock("p2").exists(), "a failed approval keeps its lock");
 
-        // A second approval while the first is still going is refused: a
-        // lock of a live process, or one still being written.
+        // A second approval while the first is still going is refused.
         let path = lock("p1").display().to_string();
-        for held in [std::process::id().to_string(), String::new()] {
-            std::fs::write(lock("p1"), &held).unwrap();
-            for approve in [true, false] {
-                let err = e
-                    .decide_proposal(&d, "p1", approve)
-                    .unwrap_err()
-                    .to_string();
-                assert!(err.contains("already being approved"), "{err}");
-                assert!(err.contains(&path), "{err}");
-            }
-            assert_eq!(status("p1"), "pending");
-            assert!(lock("p1").exists(), "someone else's lock was removed");
+        let held = std::fs::File::create(lock("p1")).unwrap();
+        {
+            use std::os::fd::AsRawFd;
+            assert_eq!(
+                unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+                0
+            );
         }
-        // A lock whose process is gone is stale and taken over.
-        let mut gone = std::process::Command::new("true").spawn().unwrap();
-        let dead = gone.id();
-        gone.wait().unwrap();
-        std::fs::write(lock("p1"), dead.to_string()).unwrap();
+        for approve in [true, false] {
+            let err = e
+                .decide_proposal(&d, "p1", approve)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("already being approved"), "{err}");
+            assert!(err.contains(&path), "{err}");
+        }
+        assert_eq!(status("p1"), "pending");
+        assert!(lock("p1").exists(), "someone else's lock was removed");
+        // Its process is gone, which drops the flock: the file left behind
+        // is taken.
+        drop(held);
 
         let started = e.decide_proposal(&d, "p1", true).unwrap();
         assert!(!lock("p1").exists(), "a finished approval keeps its lock");
