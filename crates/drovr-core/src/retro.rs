@@ -1336,7 +1336,16 @@ mod tests {
             json!({ "kind": "answered", "agent": "g-triage", "type": "jira", "status": "dismissed", "waited_s": 40 }),
         );
         add(json!({ "kind": "pr_status", "changes": { "ci": ["pending", "failure"] } }));
+        let own = |e: Value| ledger::append(&cfg, "g", "SELF-1", &e).unwrap();
+        own(
+            json!({ "kind": "agent_started", "agent": "self-b", "stage": crate::self_improve::STAGE }),
+        );
+        own(json!({ "kind": "run_start", "agent": "self-b", "run": 1, "model": "" }));
+        own(
+            json!({ "kind": "run_end", "agent": "self-b", "run": 1, "cost_usd": 9.0, "models": ["claude-opus-5-5"] }),
+        );
         let e = evidence(&cfg, &["SRE-1".into()], &BTreeMap::new());
+        assert!(!e.to_string().contains(crate::self_improve::STAGE), "{e}");
         let t = &e["tickets"]["SRE-1"];
         assert_eq!(
             (

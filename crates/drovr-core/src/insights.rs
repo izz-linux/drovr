@@ -28,6 +28,8 @@ pub struct Week {
     #[serde(flatten)]
     pub total: Total,
     pub by_harness: Vec<Part>,
+    /// What builders spent on the personal key; `total` leaves it out.
+    pub personal_usd: f64,
     /// When each retro that started this week did.
     pub retros: Vec<f64>,
 }
@@ -49,6 +51,9 @@ pub struct Insights {
     /// What a retro's agent cost, over the retros with a cost logged (those
     /// from before the spend log have none); None without one.
     pub retro_average: Option<f64>,
+    /// What builders spent on the personal key, kept out of every other
+    /// figure.
+    pub personal: Part,
     /// 0 for none.
     pub weekly_target_usd: f64,
 }
@@ -129,6 +134,10 @@ impl Engine {
         }
 
         let mut out = Insights {
+            personal: Part {
+                name: "personal".into(),
+                ..Part::default()
+            },
             weekly_target_usd: self.cfg.insights.weekly_target_usd,
             ..Insights::default()
         };
@@ -138,6 +147,11 @@ impl Engine {
         let mut retro_costs: BTreeMap<&str, f64> = BTreeMap::new();
         for row in self.store.spend_since(bounds[0])? {
             let Some(w) = week_of(row.ts) else { continue };
+            if row.billing == crate::spend::PERSONAL {
+                out.personal.total.add(&row, 1);
+                weeks[w].personal_usd += row.cost_usd.unwrap_or(0.0);
+                continue;
+            }
             out.total.add(&row, 1);
             weeks[w].total.add(&row, 1);
             let harness = or(&row.harness, "unknown");
@@ -312,6 +326,26 @@ mod tests {
                 ("no ticket", 1.0, 1, 0)
             ]
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn insights_keeps_personal_apart() {
+        let mut personal = row(250.0, "claude", "m", crate::self_improve::STAGE, Some(2.0));
+        personal.billing = "personal".into();
+        let (e, dir) = engine(
+            "personal",
+            &[row(210.0, "claude", "m", "build", Some(3.0)), personal],
+        );
+        let i = e.insights(&WEEKS).unwrap();
+        assert_eq!((i.total.cost, i.total.runs), (3.0, 1));
+        assert_eq!(parts(&i.by_harness), [("claude", 3.0, 1, 0)]);
+        assert_eq!(parts(&i.by_stage), [("build", 3.0, 1, 0)]);
+        assert_eq!(parts(&i.by_model), [("m", 3.0, 1, 0)]);
+        assert_eq!((i.personal.total.cost, i.personal.total.runs), (2.0, 1));
+        assert_eq!(i.weeks[1].personal_usd, 2.0);
+        assert_eq!(i.weeks[1].total.cost, 3.0);
+        assert_eq!(i.week_average, Some(1.5));
         let _ = std::fs::remove_dir_all(dir);
     }
 
