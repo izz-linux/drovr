@@ -61,7 +61,7 @@ jobs:
           sha=$(git rev-parse HEAD)
           {
             echo "version=${base}-experimental.${RUN_NUMBER}"
-            echo "bundle_version=${base}.${RUN_NUMBER}"
+            echo "bundle_version=${RUN_NUMBER}"
             echo "tag=experimental-${base}.${RUN_NUMBER}"
             echo "sha=${sha}"
             echo "sha7=${sha:0:7}"

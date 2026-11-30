@@ -902,7 +902,7 @@ gh workflow run experimental.yml -f branch=<branch>
 ```
 
 - **Where it runs:** always from `main`, because the `release` environment only allows `main`. The `branch` input is only what gets built, and the build uses the exact commit the branch pointed at when the run started.
-- **Version:** `<base>-experimental.<run number>`, where `<base>` is the version in the branch's `tauri.conf.json`. It's stamped into the runner's checkout at build time and never committed. The app's bundle version (`CFBundleVersion`) is `<base>.<run number>`.
+- **Version:** `<base>-experimental.<run number>`, where `<base>` is the version in the branch's `tauri.conf.json`. It's stamped into the runner's checkout at build time and never committed. The app's bundle version (`CFBundleVersion`) is the run number.
 - **Tag and title:** the tag is `experimental-<base>.<run number>` and the release is titled `drovr <version> (<branch> @ <sha7>)`. The notes list the changes since the last `v*` tag reachable from the branch.
 - **Prerelease:** it's marked as a prerelease and is never "Latest". Nothing deletes old ones: remove a release and its tag by hand when you're done with it.
 
