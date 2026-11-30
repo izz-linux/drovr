@@ -545,11 +545,18 @@ Then publish a short report with `publish_report` (title "Retro: {tickets}"): wh
             bail!("{} isn't a retro", dir.display());
         }
         let meta = read_meta(&dir)?;
-        let p = proposals(&dir)
-            .into_iter()
-            .find(|p| p.id == id)
-            .ok_or_else(|| anyhow!("no proposal {id}"))?;
-        let code = p.kind == "drovr_change";
+        let find = || {
+            proposals(&dir)
+                .into_iter()
+                .find(|p| p.id == id)
+                .ok_or_else(|| anyhow!("no proposal {id}"))
+        };
+        let code = find()?.kind == "drovr_change";
+        // One decision on a drovr change at a time, from reading its status
+        // until its new one is written: two approvals would start two
+        // builders.
+        let _lock = code.then(|| DecideLock::take(&dir, id)).transpose()?;
+        let p = find()?;
         match p.status.as_str() {
             "pending" => {}
             // A failed build can be tried again, on a new branch.
@@ -706,6 +713,43 @@ fn earlier_decisions(retros: &[Retro]) -> String {
         "none".into()
     } else {
         lines.join("\n")
+    }
+}
+
+/// `<retro>/.deciding-<id>.lock`, made new while a proposal is being
+/// decided and removed when that's done, however it went.
+struct DecideLock(PathBuf);
+
+impl DecideLock {
+    fn take(dir: &Path, id: &str) -> Result<DecideLock> {
+        let safe: String = id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let path = dir.join(format!(".deciding-{safe}.lock"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(_) => Ok(DecideLock(path)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                bail!("proposal {id} is already being approved")
+            }
+            Err(e) => bail!("couldn't lock proposal {id}: {e}"),
+        }
+    }
+}
+
+impl Drop for DecideLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -2137,8 +2181,24 @@ mod tests {
             .to_string();
         assert!(err.contains("personal key"), "{err}");
         assert_eq!(status("p2"), "pending");
+        let lock = |id: &str| rdir.join(format!(".deciding-{id}.lock"));
+        assert!(!lock("p2").exists(), "a failed approval keeps its lock");
+
+        // A second approval while the first is still going is refused.
+        std::fs::write(lock("p1"), "").unwrap();
+        for approve in [true, false] {
+            let err = e
+                .decide_proposal(&d, "p1", approve)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("already being approved"), "{err}");
+        }
+        assert_eq!(status("p1"), "pending");
+        assert!(lock("p1").exists(), "someone else's lock was removed");
+        std::fs::remove_file(lock("p1")).unwrap();
 
         let started = e.decide_proposal(&d, "p1", true).unwrap();
+        assert!(!lock("p1").exists(), "a finished approval keeps its lock");
         assert!(started.contains("self-decide-states"), "{started}");
         assert_eq!(states(&rdir), ["approved", "building"]);
         let builders = |e: &Engine| -> Vec<crate::store::Agent> {

@@ -47,9 +47,19 @@
     if (a) { starting = false; note = ""; load(); }
   }
 
+  // Proposals with a decision in flight: their buttons stay off until it's
+  // back, so a second click can't start a second builder.
+  let busy = $state<Record<string, boolean>>({});
   async function decide(r: Retro, p: Proposal, approve: boolean) {
-    const res = await act(() => api.decideProposal(r.dir, p.id, approve));
-    if (res !== undefined && approve) toast(res || "Approved");
+    const key = r.dir + p.id;
+    if (busy[key]) return;
+    busy[key] = true;
+    try {
+      const res = await act(() => api.decideProposal(r.dir, p.id, approve));
+      if (res !== undefined && approve) toast(res || "Approved");
+    } finally {
+      busy[key] = false;
+    }
     load();
     loadSelfImprove();
   }
@@ -156,8 +166,8 @@
             <strong class="grow">{p.title}</strong>
             {#if decidable(p)}
               {#if p.status === "failed"}<span class="pill bad" title={p.result}>failed</span>{/if}
-              <button class="primary" disabled={blocked} title={blocked ? "Finish setting up self-improvement first" : ""} onclick={() => decide(r, p, true)}>{p.status === "failed" ? "Approve again" : "Approve"}</button>
-              <button class="ghost" onclick={() => decide(r, p, false)}>Dismiss</button>
+              <button class="primary" disabled={blocked || busy[r.dir + p.id]} title={blocked ? "Finish setting up self-improvement first" : ""} onclick={() => decide(r, p, true)}>{p.status === "failed" ? "Approve again" : "Approve"}</button>
+              <button class="ghost" disabled={busy[r.dir + p.id]} onclick={() => decide(r, p, false)}>Dismiss</button>
             {:else if isCode(p) && p.status === "building"}<span class="pill busy">building</span>
             {:else if isCode(p) && p.status === "pr_opened"}<span class="pill good">pr opened</span>
             {:else}<span class="muted small">{p.status}</span>{/if}
