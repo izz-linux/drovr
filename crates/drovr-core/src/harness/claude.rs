@@ -200,8 +200,11 @@ fn claude_common(run: &Run) -> Vec<String> {
     if super::untrusted_workspace(run.agent) {
         args.extend(["--setting-sources".into(), "user".into()]);
     }
+    if let Some(source) = super::retro_source(cfg, run.agent) {
+        args.extend(["--add-dir".into(), source.display().to_string()]);
+    }
     if let Some(settings) = crate::memory::settings(cfg, run.agent) {
-        args.extend(["--settings".into(), settings]);
+        args.extend(["--settings".into(), settings.to_string()]);
     }
     args.extend(cfg.claude.extra_args.iter().cloned());
     args

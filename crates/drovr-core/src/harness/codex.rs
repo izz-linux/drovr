@@ -109,6 +109,10 @@ fn codex_common(run: &Run) -> Result<Vec<String>> {
     }
     let sandbox = if super::read_only(run.agent) {
         "read-only".to_string()
+    } else if super::retro_source(cfg, run.agent).is_some()
+        && cfg.codex.sandbox == "danger-full-access"
+    {
+        "workspace-write".to_string()
     } else {
         cfg.codex.sandbox.clone()
     };

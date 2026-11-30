@@ -303,6 +303,9 @@ fn config(run: &Run) -> Value {
     // wins: this holds in a herdr pane too, where there's no plugin.
     if super::read_only(run.agent) {
         cfg["permissions"] = json!([{ "action": "edit", "resource": "*", "effect": "deny" }]);
+    } else if let Some(source) = super::retro_source(run.cfg, run.agent) {
+        let resource = format!("{}/**", source.display());
+        cfg["permissions"] = json!([{ "action": "edit", "resource": resource, "effect": "deny" }]);
     }
     cfg
 }

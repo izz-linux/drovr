@@ -5,7 +5,7 @@
 
 use crate::config::{expand_tilde, Config};
 use crate::store::Agent;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::path::PathBuf;
 
 /// The shared memory folder, or None when agents keep Claude Code's own
@@ -21,18 +21,28 @@ pub fn writes(agent: &Agent) -> bool {
     agent.role != "worker"
 }
 
-/// Claude Code's `--settings` for the agent: the shared memory folder, and
-/// for a worker, Write and Edit refused there.
-pub fn settings(cfg: &Config, agent: &Agent) -> Option<String> {
-    let dir = dir(cfg)?;
-    let mut s = json!({ "autoMemoryDirectory": dir.display().to_string() });
-    if !writes(agent) {
-        // `//` starts an absolute path in a permission rule. Claude Code applies
-        // Edit rules to Write too, and warns about a Write rule on a path.
-        let rule = format!("/{}/**", dir.display());
-        s["permissions"] = json!({ "deny": [format!("Edit({rule})")] });
+/// Claude Code's `--settings` for the agent: the shared memory folder, with
+/// Write and Edit refused there for a worker, and Write and Edit refused in
+/// drovr's source for a retro.
+pub fn settings(cfg: &Config, agent: &Agent) -> Option<Value> {
+    let mut s = json!({});
+    let mut deny = Vec::new();
+    // `//` starts an absolute path in a permission rule. Claude Code applies
+    // Edit rules to Write too, and warns about a Write rule on a path.
+    let rule = |dir: &PathBuf| format!("Edit(/{}/**)", dir.display());
+    if let Some(dir) = dir(cfg) {
+        s["autoMemoryDirectory"] = json!(dir.display().to_string());
+        if !writes(agent) {
+            deny.push(rule(&dir));
+        }
     }
-    Some(s.to_string())
+    if let Some(source) = crate::harness::retro_source(cfg, agent) {
+        deny.push(rule(&source));
+    }
+    if !deny.is_empty() {
+        s["permissions"] = json!({ "deny": deny });
+    }
+    s.as_object().is_some_and(|o| !o.is_empty()).then_some(s)
 }
 
 /// What the agent is told about the shared memory.
@@ -84,11 +94,32 @@ mod tests {
     }
 
     #[test]
+    fn a_retro_cant_edit_the_source_alongside_the_memory_rules() {
+        let mut cfg = Config::default();
+        cfg.self_improve.source_dir = "/src/drovr".into();
+        let retro = Agent {
+            stage: "retro".into(),
+            ..agent("worker")
+        };
+        assert_eq!(
+            settings(&cfg, &retro),
+            Some(json!({ "permissions": { "deny": ["Edit(//src/drovr/**)"] } }))
+        );
+        cfg.memory.dir = "/m/memory".into();
+        assert_eq!(
+            settings(&cfg, &retro),
+            Some(json!({
+                "autoMemoryDirectory": "/m/memory",
+                "permissions": { "deny": ["Edit(//m/memory/**)", "Edit(//src/drovr/**)"] }
+            }))
+        );
+    }
+
+    #[test]
     fn only_leads_and_solo_agents_write_it() {
         let mut cfg = Config::default();
         cfg.memory.dir = "/m/memory".into();
-        let parse =
-            |s: Option<String>| serde_json::from_str::<serde_json::Value>(&s.unwrap()).unwrap();
+        let parse = |s: Option<serde_json::Value>| s.unwrap();
         for role in ["orchestrator", "solo"] {
             assert_eq!(
                 parse(settings(&cfg, &agent(role))),

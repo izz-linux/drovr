@@ -60,6 +60,14 @@ pub fn read_only(agent: &Agent) -> bool {
     agent.stage == crate::config::REVIEW
 }
 
+/// drovr's own source, which a retro agent may read but not change: set
+/// when the agent is a retro and `self_improve.source_dir` is.
+pub fn retro_source(cfg: &Config, agent: &Agent) -> Option<PathBuf> {
+    let dir = cfg.self_improve.source_dir.trim();
+    (agent.stage == "retro" && !dir.is_empty())
+        .then(|| PathBuf::from(crate::config::expand_tilde(dir)))
+}
+
 /// The tools an agent can't use: `defaults.disallowed_tools`, and for a
 /// reviewer, the ones that change files.
 pub fn disallowed(cfg: &Config, agent: &Agent) -> Vec<String> {
@@ -427,6 +435,70 @@ mod tests {
             serde_json::json!([{ "action": "edit", "resource": "*", "effect": "deny" }])
         );
         assert!(opencode(&builder).get("permissions").is_none());
+    }
+
+    #[test]
+    fn a_retro_reads_but_cant_write_the_source_in_any_harness() {
+        use crate::harness::testing::with_config;
+        let mut cfg = Config::default();
+        cfg.self_improve.source_dir = "/src/drovr".into();
+        let retro = Agent {
+            stage: "retro".into(),
+            ..agent("s1")
+        };
+        let other = agent("s1");
+        let flag = |args: &[String], name: &str| {
+            args.iter()
+                .position(|a| a == name)
+                .map(|i| args[i + 1].clone())
+        };
+        let claude = |a: &Agent| {
+            with_config(a, Session::New, cfg.clone(), |r| {
+                named("claude").unwrap().headless_args(r).unwrap()
+            })
+        };
+        let args = claude(&retro);
+        assert_eq!(flag(&args, "--add-dir").as_deref(), Some("/src/drovr"));
+        let settings: Value = serde_json::from_str(&flag(&args, "--settings").unwrap()).unwrap();
+        assert_eq!(
+            settings["permissions"]["deny"],
+            serde_json::json!(["Edit(//src/drovr/**)"])
+        );
+        let args = claude(&other);
+        assert_eq!(flag(&args, "--add-dir"), None);
+        assert_eq!(flag(&args, "--settings"), None);
+
+        let codex = |a: &Agent, sandbox: &str| {
+            let mut cfg = cfg.clone();
+            cfg.codex.sandbox = sandbox.into();
+            with_config(a, Session::New, cfg, |r| {
+                named("codex").unwrap().headless_args(r).unwrap()
+            })
+        };
+        let args = codex(&retro, "workspace-write");
+        assert_eq!(flag(&args, "-s").as_deref(), Some("workspace-write"));
+        assert!(!args.iter().any(|a| a.contains("/src/drovr")));
+        assert_eq!(
+            flag(&codex(&retro, "danger-full-access"), "-s").as_deref(),
+            Some("workspace-write")
+        );
+        assert_eq!(
+            flag(&codex(&other, "danger-full-access"), "-s").as_deref(),
+            Some("danger-full-access")
+        );
+
+        let opencode = |a: &Agent| {
+            with_config(a, Session::New, cfg.clone(), |r| {
+                let env = named("opencode").unwrap().headless_env(r).unwrap();
+                let text = std::fs::read_to_string(&env[0].1).unwrap();
+                serde_json::from_str::<Value>(&text).unwrap()
+            })
+        };
+        assert_eq!(
+            opencode(&retro)["permissions"],
+            serde_json::json!([{ "action": "edit", "resource": "/src/drovr/**", "effect": "deny" }])
+        );
+        assert!(opencode(&other).get("permissions").is_none());
     }
 
     #[test]
