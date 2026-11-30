@@ -751,6 +751,70 @@ async fn decide_proposal(dir: String, id: String, approve: bool) -> Res<String> 
     blocking(move |e| e.decide_proposal(&dir, &id, approve)).await
 }
 
+// -- self-improvement ---------------------------------------------------------
+
+/// What still has to be set up before a `drovr_change` can be approved.
+#[tauri::command]
+async fn self_improve_status() -> Res<drovr_core::self_improve::Setup> {
+    blocking(|e| Ok(drovr_core::self_improve::setup(&e.cfg, e.keychain.as_ref()))).await
+}
+
+/// Save the builder's personal key to the Keychain. It's never returned.
+#[tauri::command]
+async fn set_personal_key(key: String) -> Res<()> {
+    blocking(move |e| save_personal_key(e.keychain.as_ref(), &key)).await
+}
+
+fn save_personal_key(kc: &dyn drovr_core::self_improve::Keychain, key: &str) -> anyhow::Result<()> {
+    let key = key.trim();
+    if key.is_empty() {
+        anyhow::bail!("the key is empty");
+    }
+    kc.set(key)
+}
+
+#[derive(Serialize)]
+struct SkillRow {
+    name: String,
+    description: String,
+    linked: bool,
+    chars: usize,
+}
+
+#[derive(Serialize)]
+struct SkillsOverview {
+    skills: Vec<SkillRow>,
+    /// What the standing instructions and linked skills take, in characters.
+    standing: usize,
+    cap: usize,
+}
+
+/// Every skill, whether it's linked, and the standing size against the cap.
+#[tauri::command]
+async fn skills_overview() -> Res<SkillsOverview> {
+    blocking(|e| Ok(overview(&e.cfg))).await
+}
+
+fn overview(cfg: &drovr_core::Config) -> SkillsOverview {
+    let linked: Vec<String> = drovr_core::skills::linked(cfg)
+        .into_iter()
+        .map(|(_, n)| n)
+        .collect();
+    SkillsOverview {
+        skills: drovr_core::skills::all(cfg)
+            .into_iter()
+            .map(|s| SkillRow {
+                linked: linked.contains(&s.name),
+                name: s.name,
+                description: s.description,
+                chars: s.chars,
+            })
+            .collect(),
+        standing: drovr_core::engine::standing_size(cfg),
+        cap: drovr_core::engine::STANDING_CAP,
+    }
+}
+
 // -- reports ------------------------------------------------------------------
 
 #[derive(Serialize)]
@@ -902,7 +966,13 @@ async fn config_info() -> Res<Value> {
         let path = config::config_path();
         let text = std::fs::read_to_string(&path).unwrap_or_default();
         let effective = toml_string(&e.cfg);
-        Ok(json!({ "path": path, "home": config::home(), "text": text, "effective": effective }))
+        Ok(json!({
+            "path": path,
+            "home": config::home(),
+            "text": text,
+            "effective": effective,
+            "self_improve": e.cfg.self_improve,
+        }))
     })
     .await
 }
@@ -1043,6 +1113,9 @@ pub fn run() {
             retro_tickets,
             set_retro_hidden,
             retros,
+            self_improve_status,
+            set_personal_key,
+            skills_overview,
             insights,
             insights_models,
             decide_proposal,
@@ -1145,5 +1218,122 @@ mod tests {
         assert!(!link("http://asset.localhost/report.html"));
         assert!(!link("http://tauri.localhost/"));
         assert!(!link("about:blank"));
+    }
+
+    /// Keeps what was set, and never touches the real Keychain.
+    #[derive(Default)]
+    struct FakeKeychain {
+        saved: std::sync::Mutex<Option<String>>,
+        fail: bool,
+    }
+
+    impl drovr_core::self_improve::Keychain for FakeKeychain {
+        fn get(&self) -> anyhow::Result<String> {
+            self.saved
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("no key"))
+        }
+        fn set(&self, key: &str) -> anyhow::Result<()> {
+            if self.fail {
+                anyhow::bail!("couldn't save the personal key to the Keychain");
+            }
+            *self.saved.lock().unwrap() = Some(key.to_string());
+            Ok(())
+        }
+        fn exists(&self) -> bool {
+            self.saved.lock().unwrap().is_some()
+        }
+    }
+
+    #[test]
+    fn saves_the_personal_key_trimmed() {
+        let cases: &[(&str, Option<&str>)] = &[
+            ("sk-ant-abc", Some("sk-ant-abc")),
+            ("  sk-ant-abc\n", Some("sk-ant-abc")),
+            ("", None),
+            (" \t\n", None),
+        ];
+        for (input, want) in cases {
+            let kc = FakeKeychain::default();
+            let res = super::save_personal_key(&kc, input);
+            assert_eq!(res.is_ok(), want.is_some(), "{input:?}");
+            assert_eq!(kc.saved.lock().unwrap().as_deref(), *want, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_save_does_not_say_the_key() {
+        let kc = FakeKeychain {
+            fail: true,
+            ..Default::default()
+        };
+        let err = super::save_personal_key(&kc, "sk-ant-secret").unwrap_err();
+        assert!(!format!("{err:#}").contains("sk-ant-secret"));
+    }
+
+    #[test]
+    fn status_says_only_what_is_missing() {
+        let cfg = drovr_core::Config::default();
+        let kc = FakeKeychain::default();
+        let before = serde_json::to_value(drovr_core::self_improve::setup(&cfg, &kc)).unwrap();
+        assert_eq!(before["ok"], false);
+        let missing = |v: &serde_json::Value| -> Vec<String> {
+            serde_json::from_value(v["missing"].clone()).unwrap()
+        };
+        // Settings tells "A key is set" from "No key set" by these words.
+        let no_key = |v: &serde_json::Value| missing(v).iter().any(|m| m.contains("personal key"));
+        assert!(no_key(&before));
+        super::save_personal_key(&kc, "sk-ant-secret").unwrap();
+        let after = serde_json::to_value(drovr_core::self_improve::setup(&cfg, &kc)).unwrap();
+        assert!(!no_key(&after));
+        assert!(!after.to_string().contains("sk-ant-secret"));
+        let mut keys: Vec<&String> = after.as_object().unwrap().keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["missing", "ok"]);
+    }
+
+    #[test]
+    fn overview_lists_skills_and_the_standing_size() {
+        let dir = std::env::temp_dir().join(format!("drovr-skills-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let skills = dir.join("skills");
+        for (name, body) in [("helm", "Helm rules."), ("terraform", "Plan first.")] {
+            std::fs::create_dir_all(skills.join(name)).unwrap();
+            std::fs::write(
+                skills.join(name).join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: {name} work\n---\n{body}\n"),
+            )
+            .unwrap();
+        }
+        let standing = dir.join("standing.md");
+        std::fs::write(&standing, "Be brief.\n\n## Always load\n\n- terraform\n").unwrap();
+        let mut cfg = drovr_core::Config::default();
+        cfg.retro.skills_dir = skills.display().to_string();
+        cfg.defaults.instructions = vec![standing.display().to_string()];
+
+        let o = super::overview(&cfg);
+        let rows: Vec<(&str, &str, bool)> = o
+            .skills
+            .iter()
+            .map(|s| (s.name.as_str(), s.description.as_str(), s.linked))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("helm", "helm work", false),
+                ("terraform", "terraform work", true)
+            ]
+        );
+        assert!(o.skills.iter().all(|s| s.chars > 0));
+        assert_eq!(o.standing, drovr_core::engine::standing_size(&cfg));
+        assert!(o.standing > 0);
+        assert_eq!(o.cap, 60_000);
+        let v = serde_json::to_value(&o).unwrap();
+        for k in ["skills", "standing", "cap"] {
+            assert!(v.get(k).is_some(), "{k}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
