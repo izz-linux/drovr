@@ -969,55 +969,202 @@ const SNAPSHOT_DROPS: &[&str] = &[
     "shallow",
 ];
 
-/// Copies `src` to `dst`, refusing any symlink, any file with another hard
-/// link, and anything but plain files and folders. Nothing is followed.
-fn copy_plain(src: &Path, dst: &Path) -> Result<()> {
-    let meta = src.symlink_metadata()?;
-    if meta.file_type().is_symlink() {
-        bail!("{} is a symlink", src.display());
+/// The most a snapshot copies of a builder's `.git`.
+const SNAPSHOT_BYTES: u64 = 512 << 20;
+const SNAPSHOT_ENTRIES: u64 = 200_000;
+
+/// What a snapshot may still copy.
+struct Budget {
+    bytes: u64,
+    entries: u64,
+}
+
+#[cfg(test)]
+type Hook = Option<Box<dyn Fn(&Path)>>;
+
+#[cfg(test)]
+thread_local! {
+    /// Runs between checking an entry and opening it, so a test can swap it.
+    static BEFORE_OPEN: std::cell::RefCell<Hook> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Opens `name` in the folder `dir` without following a symlink, even one
+/// put there after it was checked: a symlink fails with ELOOP.
+fn open_at(
+    dir: &std::os::fd::OwnedFd,
+    name: &std::ffi::CStr,
+    flags: libc::c_int,
+) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            flags | libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
     }
-    if meta.is_dir() {
-        std::fs::create_dir_all(dst)?;
-        for e in std::fs::read_dir(src)? {
-            let e = e?;
-            copy_plain(&e.path(), &dst.join(e.file_name()))?;
-        }
-        Ok(())
-    } else if meta.is_file() {
-        use std::os::unix::fs::MetadataExt;
-        // A hard link could be another repository's file.
-        if meta.nlink() > 1 {
-            bail!("{} has another hard link", src.display());
-        }
-        std::fs::copy(src, dst)?;
-        Ok(())
-    } else {
-        bail!("{} isn't a file or folder", src.display())
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+}
+
+/// What the open `fd` is now.
+fn fstat(fd: &std::os::fd::OwnedFd) -> std::io::Result<libc::stat> {
+    use std::os::fd::AsRawFd;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+        return Err(std::io::Error::last_os_error());
     }
+    Ok(st)
+}
+
+/// What `name` in the folder `dir` is, without following it.
+fn lstat_at(dir: &std::os::fd::OwnedFd, name: &std::ffi::CStr) -> std::io::Result<libc::stat> {
+    use std::os::fd::AsRawFd;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let r = unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if r != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(st)
+}
+
+/// The names in the open folder `dir`, but `.` and `..`.
+fn names_in(dir: &std::os::fd::OwnedFd) -> std::io::Result<Vec<std::ffi::CString>> {
+    use std::os::fd::AsRawFd;
+    let fd = unsafe { libc::dup(dir.as_raw_fd()) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let d = unsafe { libc::fdopendir(fd) };
+    if d.is_null() {
+        let e = std::io::Error::last_os_error();
+        unsafe { libc::close(fd) };
+        return Err(e);
+    }
+    let mut names = Vec::new();
+    loop {
+        let e = unsafe { libc::readdir(d) };
+        if e.is_null() {
+            break;
+        }
+        let name = unsafe { std::ffi::CStr::from_ptr((*e).d_name.as_ptr()) };
+        if name.to_bytes() != b"." && name.to_bytes() != b".." {
+            names.push(name.to_owned());
+        }
+    }
+    unsafe { libc::closedir(d) };
+    Ok(names)
+}
+
+/// Copies the open folder `dir` (at `at`) to `dst`, opening everything
+/// relative to its folder's handle with `O_NOFOLLOW` and copying from the
+/// handle, so nothing swapped in after a check is followed. Refuses a
+/// symlink, a file with another hard link, anything but plain files and
+/// folders, and more than `budget`.
+fn copy_dir(dir: &std::os::fd::OwnedFd, at: &Path, dst: &Path, budget: &mut Budget) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    std::fs::create_dir_all(dst)?;
+    for name in names_in(dir)? {
+        let os = std::ffi::OsStr::from_bytes(name.to_bytes());
+        let shown = at.join(os);
+        if budget.entries == 0 {
+            bail!("it has more than {SNAPSHOT_ENTRIES} files");
+        }
+        budget.entries -= 1;
+        let kind = |st: &libc::stat| st.st_mode & libc::S_IFMT;
+        let before = lstat_at(dir, &name)?;
+        if kind(&before) == libc::S_IFLNK {
+            bail!("{} is a symlink", shown.display());
+        }
+        if kind(&before) != libc::S_IFDIR && kind(&before) != libc::S_IFREG {
+            bail!("{} isn't a file or folder", shown.display());
+        }
+        #[cfg(test)]
+        BEFORE_OPEN.with(|h| {
+            if let Some(h) = &*h.borrow() {
+                h(&shown)
+            }
+        });
+        let fd = match open_at(dir, &name, 0) {
+            Ok(fd) => fd,
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                bail!("{} is a symlink", shown.display())
+            }
+            Err(e) => bail!("couldn't open {}: {e}", shown.display()),
+        };
+        let st = fstat(&fd)?;
+        if kind(&st) == libc::S_IFDIR {
+            copy_dir(&fd, &shown, &dst.join(os), budget)?;
+        } else if kind(&st) == libc::S_IFREG {
+            // A hard link could be another repository's file.
+            if st.st_nlink > 1 {
+                bail!("{} has another hard link", shown.display());
+            }
+            let mut from = std::fs::File::from(fd);
+            let mut to = std::fs::File::create(dst.join(os))?;
+            let n = std::io::copy(
+                &mut std::io::Read::take(&mut from, budget.bytes + 1),
+                &mut to,
+            )?;
+            if n > budget.bytes {
+                bail!("it's more than {} MiB", SNAPSHOT_BYTES >> 20);
+            }
+            budget.bytes -= n;
+        } else {
+            bail!("{} isn't a file or folder", shown.display());
+        }
+    }
+    Ok(())
 }
 
 /// The builder's `.git`, copied into drovr's data folder without following
 /// anything: its objects must all be its own. `.git` must be a real folder
-/// with no symlink in it. The copy loses its alternates and anything else
-/// that reaches outside it, and gets a plain config of drovr's.
+/// with no symlink or hard link in it. The copy loses its alternates and
+/// anything else that reaches outside it, and gets a plain config of drovr's.
 fn snapshot(folder: &Path, branch: &str) -> Result<Snapshot> {
-    let git_dir = folder.join(".git");
-    let real_dir = git_dir
-        .symlink_metadata()
-        .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
-    let folder_real = folder
-        .symlink_metadata()
-        .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
-    if !folder_real || !real_dir {
-        bail!("{} isn't a repository folder of its own", folder.display());
+    snapshot_within(
+        folder,
+        branch,
+        Budget {
+            bytes: SNAPSHOT_BYTES,
+            entries: SNAPSHOT_ENTRIES,
+        },
+    )
+}
+
+fn snapshot_within(folder: &Path, branch: &str, mut budget: Budget) -> Result<Snapshot> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let own = || anyhow!("{} isn't a repository folder of its own", folder.display());
+    let path = std::ffi::CString::new(folder.as_os_str().as_bytes()).map_err(|_| own())?;
+    let fd = unsafe {
+        libc::open(
+            path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(own());
     }
+    let top = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+    let git = open_at(&top, c".git", libc::O_DIRECTORY).map_err(|_| own())?;
     let dst = crate::config::home()
         .join("self-improve")
         .join("snapshots")
         .join(branch.replace('/', "-"));
     let _ = std::fs::remove_dir_all(&dst);
     let snap = Snapshot(dst);
-    copy_plain(&git_dir, &snap.0).map_err(|e| {
+    copy_dir(&git, &folder.join(".git"), &snap.0, &mut budget).map_err(|e| {
         anyhow!(
             "drovr won't read your repository: {e}. Keep everything in .git a plain file or folder"
         )
@@ -1032,19 +1179,32 @@ fn snapshot(folder: &Path, branch: &str) -> Result<Snapshot> {
     Ok(snap)
 }
 
-/// The URL of the open PR for `branch`, if gh knows one.
-fn existing_pr(dir: &Path, branch: &str) -> Option<String> {
+/// The URL of the open PR for `branch` on `repo` from `repo`'s owner (not
+/// a fork's branch of the same name), if gh knows one.
+fn existing_pr(dir: &Path, branch: &str, repo: &str) -> Option<String> {
+    let owner = repo.split('/').next()?;
     let out = gh()
         .current_dir(dir)
         .env("GH_PROMPT_DISABLED", "1")
-        .args(["pr", "list", "--head", branch, "--json", "url"])
+        .args([
+            "pr",
+            "list",
+            "--head",
+            branch,
+            "--json",
+            "url,headRepositoryOwner",
+        ])
         .output()
         .ok()
         .filter(|o| o.status.success())?;
     let list: Value = serde_json::from_slice(&out.stdout).ok()?;
-    list.as_array()?
-        .iter()
-        .find_map(|p| p["url"].as_str().map(String::from))
+    list.as_array()?.iter().find_map(|p| {
+        p["headRepositoryOwner"]["login"]
+            .as_str()
+            .is_some_and(|o| o.eq_ignore_ascii_case(owner))
+            .then(|| p["url"].as_str().map(String::from))
+            .flatten()
+    })
 }
 
 /// The builder's commits after `base`, written again by drovr: the same
@@ -1201,7 +1361,7 @@ fn publish(
         Err(e) => format!("couldn't run gh: {e}"),
     };
     // It may have opened the PR anyway.
-    if let Some(u) = existing_pr(&dir, branch).filter(|u| ours(u)) {
+    if let Some(u) = existing_pr(&dir, branch, repo).filter(|u| ours(u)) {
         return Ok(u);
     }
     if unpush(&dir, branch, &tip) {
@@ -3293,13 +3453,14 @@ mod tests {
     /// A `gh` stand-in that keeps its arguments and body in `dir`. What it
     /// does is `<dir>/gh-mode`: `ok` (or none) prints `url` as `gh pr create`
     /// does; `fail` exits 1; `nourl` prints nothing; `opened` exits 1 but
-    /// `gh pr list` shows the PR.
+    /// `gh pr list` shows the PR; `forked` exits 1 and `gh pr list` shows
+    /// only a fork's PR of the same branch name.
     fn fake_gh(dir: &Path, url: &str) -> PathBuf {
         let script = dir.join("gh");
         std::fs::write(
             &script,
             format!(
-                "#!/bin/sh\nd='{d}'\nmode=$(cat \"$d/gh-mode\" 2>/dev/null || echo ok)\nif [ \"$1 $2\" = 'pr list' ]; then\n  if [ \"$mode\" = opened ]; then echo '[{{\"url\":\"{url}\"}}]'; else echo '[]'; fi\n  exit 0\nfi\nprintf '%s\\n' \"$@\" > \"$d/gh-args\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = --body-file ]; then cp \"$2\" \"$d/gh-body\"; fi\n  shift\ndone\ncase \"$mode\" in\n  fail|opened) echo 'boom' >&2; exit 1;;\n  nourl) exit 0;;\nesac\necho 'Creating pull request' >&2\necho '{url}'\n",
+                "#!/bin/sh\nd='{d}'\nmode=$(cat \"$d/gh-mode\" 2>/dev/null || echo ok)\nif [ \"$1 $2\" = 'pr list' ]; then\n  case \"$mode\" in\n    opened) echo '[{{\"url\":\"{url}\",\"headRepositoryOwner\":{{\"login\":\"ACME\"}}}}]';;\n    forked) echo '[{{\"url\":\"{url}\",\"headRepositoryOwner\":{{\"login\":\"mallory\"}}}}]';;\n    *) echo '[]';;\n  esac\n  exit 0\nfi\nprintf '%s\\n' \"$@\" > \"$d/gh-args\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = --body-file ]; then cp \"$2\" \"$d/gh-body\"; fi\n  shift\ndone\ncase \"$mode\" in\n  fail|opened|forked) echo 'boom' >&2; exit 1;;\n  nourl) exit 0;;\nesac\necho 'Creating pull request' >&2\necho '{url}'\n",
                 d = dir.display()
             ),
         )
@@ -3398,7 +3559,7 @@ mod tests {
 
         type Work = fn(&Path, &Path);
         // (title, the builder's work, then gh's mode, what report_ready does)
-        let cases: [(&str, Work, &str, Want); 10] = [
+        let cases: [(&str, Work, &str, Want); 11] = [
             (
                 "feat: ready none",
                 |_, _| {},
@@ -3480,6 +3641,13 @@ mod tests {
                 |wt, _| commit(wt, "a.txt", &["feat: add a"]),
                 "opened",
                 Want::Pr,
+            ),
+            // A fork's PR from a branch of the same name isn't ours.
+            (
+                "feat: ready forked",
+                |wt, _| commit(wt, "a.txt", &["feat: add a"]),
+                "forked",
+                Want::Err("gh pr create failed"),
             ),
             (
                 "feat: ready good",
@@ -3625,6 +3793,17 @@ mod tests {
         let commits = o(&["rev-list", "--reverse", "main..feat/ready-good"]);
         let commits: Vec<&str> = commits.lines().collect();
         assert_eq!(commits.len(), 2);
+        // Each pushed commit has exactly the builder's tree.
+        let good = PathBuf::from(&agents["feat: ready good"].cwd);
+        let theirs = run_git(&good, &["rev-list", "--reverse", "HEAD", "--not", &main]);
+        let theirs: Vec<&str> = theirs.lines().collect();
+        assert_eq!(theirs.len(), 2);
+        for (c, b) in commits.iter().zip(&theirs) {
+            assert_eq!(
+                o(&["rev-parse", &format!("{c}^{{tree}}")]),
+                run_git(&good, &["rev-parse", &format!("{b}^{{tree}}")])
+            );
+        }
         assert_eq!(o(&["rev-parse", "feat/ready-good~2"]), main);
         for (c, msg) in commits.iter().zip(["feat: add a", "test: cover a"]) {
             let raw = o(&["cat-file", "commit", c]);
@@ -3725,6 +3904,98 @@ mod tests {
         let err = snapshot(&folder, "feat/s").err().unwrap().to_string();
         assert!(err.contains("another hard link"), "{err}");
         assert!(!dir.exists(), "a refused copy is left behind");
+    }
+
+    #[test]
+    fn the_snapshot_refuses_a_symlink_swapped_in_after_the_check() {
+        let t = Tmp::new();
+        let folder = t.0.join("b");
+        std::fs::create_dir_all(folder.join(".git/objects/pack")).unwrap();
+        std::fs::write(folder.join(".git/HEAD"), "ref: refs/heads/x\n").unwrap();
+        std::fs::write(folder.join(".git/objects/pack/own.pack"), "mine").unwrap();
+        std::fs::write(t.0.join("foreign"), "SECRET").unwrap();
+        let foreign_dir = t.0.join("foreign-dir");
+        std::fs::create_dir_all(&foreign_dir).unwrap();
+        std::fs::write(foreign_dir.join("p"), "SECRET").unwrap();
+        // (what is swapped, for what) once it has been checked
+        let cases = [
+            ("own.pack", t.0.join("foreign")),
+            ("pack", foreign_dir.clone()),
+        ];
+        for (swapped, to) in cases {
+            let (swapped_c, to_c) = (swapped.to_string(), to.clone());
+            BEFORE_OPEN.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move |p: &Path| {
+                    if p.file_name().is_some_and(|n| n == swapped_c.as_str()) {
+                        let tmp = p.with_extension("swap");
+                        std::os::unix::fs::symlink(&to_c, &tmp).unwrap();
+                        if p.is_dir() {
+                            std::fs::rename(p, p.with_extension("old")).unwrap();
+                        }
+                        std::fs::rename(&tmp, p).unwrap();
+                    }
+                }))
+            });
+            let got = snapshot(&folder, "feat/race");
+            BEFORE_OPEN.with(|h| *h.borrow_mut() = None);
+            let err = got.err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(err.contains("is a symlink"), "{swapped}: {err}");
+            assert!(!crate::config::home()
+                .join("self-improve/snapshots/feat-race")
+                .exists());
+            // Put it back.
+            let pack = folder.join(".git/objects/pack");
+            if swapped == "pack" {
+                std::fs::remove_file(&pack).unwrap();
+                std::fs::rename(pack.with_extension("old"), &pack).unwrap();
+            } else {
+                std::fs::remove_file(pack.join("own.pack")).unwrap();
+                std::fs::write(pack.join("own.pack"), "mine").unwrap();
+            }
+        }
+        // Untouched, it copies.
+        let snap = snapshot(&folder, "feat/race").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(snap.0.join("objects/pack/own.pack")).unwrap(),
+            "mine"
+        );
+    }
+
+    #[test]
+    fn the_snapshot_has_a_size_cap() {
+        let t = Tmp::new();
+        let folder = t.0.join("b");
+        std::fs::create_dir_all(folder.join(".git/objects")).unwrap();
+        for i in 0..4 {
+            std::fs::write(folder.join(format!(".git/objects/{i}")), "0123456789").unwrap();
+        }
+        // (bytes, entries, the error, if any)
+        let cases = [
+            (40, 5, None),
+            (39, 5, Some("more than 512 MiB")),
+            (100, 4, Some("more than 200000 files")),
+        ];
+        for (bytes, entries, want) in cases {
+            let got = snapshot_within(&folder, "feat/cap", Budget { bytes, entries });
+            match want {
+                None => assert!(got.is_ok(), "{bytes} {entries}"),
+                Some(w) => {
+                    let err = got.err().unwrap().to_string();
+                    assert!(err.contains(w), "{bytes} {entries}: {err}");
+                }
+            }
+        }
+        // A FIFO is refused, and opening it doesn't hang.
+        let fifo = std::ffi::CString::new(
+            folder
+                .join(".git/objects/fifo")
+                .as_os_str()
+                .as_encoded_bytes(),
+        )
+        .unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let err = snapshot(&folder, "feat/cap").err().unwrap().to_string();
+        assert!(err.contains("isn't a file or folder"), "{err}");
     }
 
     /// A process that looks like `<name>`'s run to `run_alive`, in its own group.
