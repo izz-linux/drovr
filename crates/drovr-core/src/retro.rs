@@ -41,6 +41,10 @@ const KEYS: &[&str] = &[
     "watch.rules.",
     "watch.merged_transition",
     "retro.model",
+    "watch.jira_poll_secs",
+    "watch.pr_poll_secs",
+    "agent_queries.model",
+    "reports.archive_after_days",
 ];
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -810,6 +814,28 @@ mod tests {
             check_change(&json!({ "skill": { "name": "release-risk", "content": "" } })).is_err()
         );
         assert!(check_change(&json!({})).is_ok());
+        for key in [
+            "watch.jira_poll_secs",
+            "watch.pr_poll_secs",
+            "agent_queries.model",
+            "reports.archive_after_days",
+        ] {
+            assert!(
+                check_change(&json!({ "config": { "key": key, "value": 1 } })).is_ok(),
+                "{key}"
+            );
+        }
+        for key in [
+            "defaults.disallowed_tools",
+            "permissions.auto_allow",
+            "defaults.instructions",
+            "self_improve.source_dir",
+        ] {
+            assert!(
+                check_change(&json!({ "config": { "key": key, "value": 1 } })).is_err(),
+                "{key}"
+            );
+        }
     }
 
     #[test]
