@@ -587,9 +587,16 @@ mod tests {
             Some("mcp__drovr__approve")
         );
         assert_eq!(flag(&args, "--model"), None);
-        for absent in ["--work-flag", "--settings", "--setting-sources"] {
+        for absent in ["--work-flag", "--settings"] {
             assert!(!args.iter().any(|a| a == absent), "{absent}: {args:?}");
         }
+        // Only $CLAUDE_CONFIG_DIR/settings.json: not the worktree's own.
+        assert_eq!(
+            args.iter().filter(|a| *a == "--setting-sources").count(),
+            1,
+            "{args:?}"
+        );
+        assert_eq!(flag(&args, "--setting-sources").as_deref(), Some("user"));
         assert_eq!(flag(&args, "--session-id").as_deref(), Some("s1"));
         assert!(args.iter().any(|a| a == "--mcp-config"), "{args:?}");
         assert!(args.iter().any(|a| a == "--strict-mcp-config"), "{args:?}");

@@ -205,7 +205,7 @@ fn headless_start(run: &Run) -> Vec<String> {
 }
 
 /// A builder's own flags, apart from your usual Claude Code setup: no
-/// `claude.extra_args`, memory settings or setting sources, its own budget
+/// `claude.extra_args` or memory settings, only user settings, its own budget
 /// and model, and every permission through drovr.
 fn builder_args(run: &Run) -> Vec<String> {
     let si = &run.cfg.self_improve;
@@ -217,6 +217,10 @@ fn builder_args(run: &Run) -> Vec<String> {
         run.system_prompt.display().to_string(),
         "--permission-mode".into(),
         "default".into(),
+        // Only $CLAUDE_CONFIG_DIR/settings.json, drovr's: never the
+        // worktree's own project or local settings.
+        "--setting-sources".into(),
+        "user".into(),
     ];
     if si.max_budget_usd > 0.0 {
         args.extend(["--max-budget-usd".into(), si.max_budget_usd.to_string()]);

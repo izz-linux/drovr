@@ -1510,6 +1510,7 @@ impl Engine {
         env.extend(crate::self_improve::builder_env(
             &self.cfg,
             self.keychain.as_ref(),
+            Path::new(&agent.cwd),
         )?);
         Ok((env, true))
     }

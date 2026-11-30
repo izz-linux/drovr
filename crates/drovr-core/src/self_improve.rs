@@ -204,8 +204,13 @@ const META_FILE: &str = "self_improve.json";
 const NAME_MAX: usize = 40;
 
 /// The builder's environment: the personal key, read now, and its own
-/// Claude Code config folder.
-pub fn builder_env(cfg: &Config, kc: &dyn Keychain) -> Result<Vec<(String, String)>> {
+/// Claude Code config folder, whose settings let it read only `worktree`
+/// under your home and drovr's data folder.
+pub fn builder_env(
+    cfg: &Config,
+    kc: &dyn Keychain,
+    worktree: &Path,
+) -> Result<Vec<(String, String)>> {
     let key = kc.get()?;
     if key.trim().is_empty() {
         bail!("the personal key in the Keychain is empty");
@@ -217,7 +222,10 @@ pub fn builder_env(cfg: &Config, kc: &dyn Keychain) -> Result<Vec<(String, Strin
     std::fs::create_dir_all(&dir).map_err(|e| anyhow!("couldn't create {dir}: {e}"))?;
     write_settings(
         Path::new(&dir),
-        &read_rules(&crate::config::user_home(), &crate::config::home()),
+        &read_rules(
+            &[&crate::config::user_home(), &crate::config::home()],
+            worktree,
+        ),
     )?;
     Ok(vec![
         ("ANTHROPIC_API_KEY".into(), key),
@@ -225,23 +233,20 @@ pub fn builder_env(cfg: &Config, kc: &dyn Keychain) -> Result<Vec<(String, Strin
     ])
 }
 
-/// Where your secrets and work setup live, under your home folder.
-const HOME_SECRETS: &[&str] = &[
-    ".ssh", ".aws", ".config", ".kube", ".gnupg", ".claude", ".docker", ".netrc", "Library",
-];
-
-/// `Read` deny rules (which Claude Code applies to Grep and Glob too) for
-/// your secrets and drovr's data folder, all but its `self-improve` subtree,
-/// where the builder works. Absolute paths start with `//`.
-fn read_rules(user_home: &Path, data: &Path) -> Vec<String> {
-    let own = data.join("self-improve");
+/// `Read` deny rules (which Claude Code applies to Grep and Glob too) that
+/// leave only `worktree` readable under each of `roots` (your home folder and
+/// drovr's data folder). Under a root that holds the worktree, everything off
+/// the path down to it is denied, level by level; any other root is denied
+/// whole. Entries are listed when the run starts. Absolute paths start with
+/// `//`.
+fn read_rules(roots: &[&Path], worktree: &Path) -> Vec<String> {
     let rule = |p: &Path| {
         [
             format!("Read(/{})", p.display()),
             format!("Read(/{}/**)", p.display()),
         ]
     };
-    // Everything in `dir` but the entry on the way to `own`.
+    // Everything in `dir` but `keep`.
     let siblings = |dir: &Path, keep: &Path| -> Vec<PathBuf> {
         let mut out: Vec<PathBuf> = std::fs::read_dir(dir)
             .into_iter()
@@ -254,15 +259,13 @@ fn read_rules(user_home: &Path, data: &Path) -> Vec<String> {
         out
     };
     let mut denied = Vec::new();
-    for s in HOME_SECRETS {
-        let p = user_home.join(s);
-        if !own.starts_with(&p) {
-            denied.push(p);
+    for root in roots {
+        let mut cur = root.to_path_buf();
+        if !worktree.starts_with(&cur) {
+            denied.extend(siblings(&cur, worktree));
             continue;
         }
-        // The data folder is under this one: deny around the way down.
-        let mut cur = p;
-        while let Some(next) = own
+        while let Some(next) = worktree
             .strip_prefix(&cur)
             .ok()
             .and_then(|rest| rest.components().next())
@@ -272,7 +275,6 @@ fn read_rules(user_home: &Path, data: &Path) -> Vec<String> {
             cur = next;
         }
     }
-    denied.extend(siblings(data, &own));
     let mut rules: Vec<String> = Vec::new();
     for p in denied {
         for r in rule(&p) {
@@ -522,16 +524,24 @@ fn path_inside(path: &str, base: &Path, root: &Path) -> bool {
     }
 }
 
-/// Inside the worktree and not a `.git` entry or anything under one, at any
-/// depth and in any case: a rewritten gitfile points git at another repo.
+/// Entries a builder may read but never write. A rewritten gitfile points git
+/// at another repo; `.claude` and `.mcp.json` would give the builder its own
+/// permissions, hooks or MCP servers.
+const READ_ONLY_NAMES: &[&str] = &[".git", ".claude", ".mcp.json"];
+
+/// Inside the worktree and not one of `READ_ONLY_NAMES` or anything under one,
+/// at any depth and in any case.
 fn path_writable(path: &str, base: &Path, root: &Path) -> bool {
     if !path_inside(path, base, root) {
         return false;
     }
     match (resolve(&base.join(path)), resolve(root)) {
         (Some(full), Some(root)) => full.strip_prefix(&root).is_ok_and(|rel| {
-            !rel.components()
-                .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
+            !rel.components().any(|c| {
+                READ_ONLY_NAMES
+                    .iter()
+                    .any(|n| c.as_os_str().eq_ignore_ascii_case(n))
+            })
         }),
         _ => false,
     }
@@ -1453,6 +1463,17 @@ mod tests {
             (file("Write", "/w/sub/.git"), false),
             (file("Write", "/w/.Git/config"), false),
             (file("Write", ".git"), false),
+            (file("Write", "/w/.claude/settings.json"), false),
+            (file("Edit", "/w/.claude/settings.local.json"), false),
+            (file("Write", "/w/.CLAUDE/x"), false),
+            (file("Write", "/w/sub/.claude/x"), false),
+            (file("Write", "/w/.mcp.json"), false),
+            (file("Edit", "/w/sub/.MCP.json"), false),
+            (bash("cp a .claude/settings.json"), false),
+            (bash("mv a .mcp.json"), false),
+            (bash("mkdir .claude"), false),
+            (file("Read", "/w/.claude/settings.json"), true),
+            (file("Write", "/w/claude.md"), true),
             (file("Write", "/w/.gitignore"), true),
             (file("Write", "/w/sub/.github/x.yml"), true),
             (file("Read", "/w/.git"), true),
@@ -1655,7 +1676,11 @@ mod tests {
             ("an empty key", Some(""), false),
         ];
         for (name, key, ok) in cases {
-            let got = builder_env(&cfg, &FakeKeychain(key.map(String::from)));
+            let got = builder_env(
+                &cfg,
+                &FakeKeychain(key.map(String::from)),
+                &scratch.0.join("wt"),
+            );
             if ok {
                 assert_eq!(
                     got.unwrap(),
@@ -1687,33 +1712,60 @@ mod tests {
         PathBuf::from(inner.strip_suffix("/**").unwrap_or(inner))
     }
 
+    /// Makes each of `paths` under `root`: a file, with its folders.
+    fn touch_all(root: &Path, paths: &[&str]) {
+        for p in paths {
+            let p = root.join(p);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "").unwrap();
+        }
+    }
+
     #[test]
     fn read_rules_keep_the_builder_out_of_secrets() {
         let fake_home = Tmp::new();
-        let data = Tmp::new();
-        for d in ["agents", "worktrees", "self-improve/worktrees/feat-x"] {
-            std::fs::create_dir_all(data.0.join(d)).unwrap();
-        }
-        std::fs::write(data.0.join("drovr.db"), "").unwrap();
-        let rules = read_rules(&fake_home.0, &data.0);
+        let data = fake_home.0.join(".local/share/drovr");
+        touch_all(
+            &fake_home.0,
+            &[
+                ".claude.json",
+                ".gitconfig",
+                ".git-credentials",
+                ".npmrc",
+                ".cargo/credentials.toml",
+                ".zsh_history",
+                ".ssh/id_ed25519",
+                ".config/gh/hosts.yml",
+                ".local/bin/x",
+                "work/repo/x",
+                ".local/share/drovr/drovr.db",
+                ".local/share/drovr/agents/api/mcp.json",
+                ".local/share/drovr/self-improve/claude/settings.json",
+                ".local/share/drovr/self-improve/worktrees/feat-y/a.rs",
+                ".local/share/drovr/self-improve/worktrees/feat-x/src/a.rs",
+            ],
+        );
+        let wt = data.join("self-improve/worktrees/feat-x");
+        let rules = read_rules(&[&fake_home.0, &data], &wt);
         let covered = |p: &Path| rules.iter().any(|r| p.starts_with(rule_path(r)));
         let h = |p: &str| fake_home.0.join(p);
         let cases = [
+            (h(".claude.json"), true),
+            (h(".gitconfig"), true),
+            (h(".git-credentials"), true),
+            (h(".npmrc"), true),
+            (h(".cargo/credentials.toml"), true),
+            (h(".zsh_history"), true),
             (h(".ssh/id_ed25519"), true),
-            (h(".aws/credentials"), true),
             (h(".config/gh/hosts.yml"), true),
-            (h(".kube/config"), true),
-            (h(".gnupg/x"), true),
-            (h(".claude/settings.json"), true),
-            (h(".docker/config.json"), true),
-            (h(".netrc"), true),
-            (h("Library/Keychains/x"), true),
-            (data.0.join("drovr.db"), true),
-            (data.0.join("agents/api/mcp.json"), true),
-            (data.0.join("worktrees/api/x"), true),
-            (data.0.join("self-improve/worktrees/feat-x/src/a.rs"), false),
-            (data.0.join("self-improve"), false),
-            (h("work/repo/x"), false),
+            (h(".local/bin/x"), true),
+            (h("work/repo/x"), true),
+            (data.join("drovr.db"), true),
+            (data.join("agents/api/mcp.json"), true),
+            (data.join("self-improve/claude/settings.json"), true),
+            (data.join("self-improve/worktrees/feat-y/a.rs"), true),
+            (wt.join("src/a.rs"), false),
+            (wt.clone(), false),
         ];
         for (path, want) in cases {
             assert_eq!(covered(&path), want, "{} in {rules:?}", path.display());
@@ -1721,22 +1773,27 @@ mod tests {
         for r in &rules {
             assert!(r.starts_with("Read(//"), "{r}");
         }
-        let netrc = format!("Read(/{})", h(".netrc").display());
-        assert!(rules.contains(&netrc), "{rules:?}");
+        let gitconfig = format!("Read(/{})", h(".gitconfig").display());
+        assert!(rules.contains(&gitconfig), "{rules:?}");
 
-        // A data folder under one of those keeps its self-improve subtree.
-        let under = fake_home.0.join(".config/drovr");
-        std::fs::create_dir_all(under.join("self-improve/worktrees/feat-y")).unwrap();
-        std::fs::create_dir_all(under.join("agents")).unwrap();
-        std::fs::create_dir_all(h(".config/gh")).unwrap();
-        let rules = read_rules(&fake_home.0, &under);
-        let covered = |p: &Path| rules.iter().any(|r| p.starts_with(rule_path(r)));
-        assert!(
-            !covered(&under.join("self-improve/worktrees/feat-y/a.rs")),
-            "{rules:?}"
+        // A worktree outside your home: all of your home is denied.
+        let other = Tmp::new();
+        let wt = other.0.join("self-improve/worktrees/feat-z");
+        touch_all(
+            &other.0,
+            &["drovr.db", "self-improve/worktrees/feat-z/a.rs"],
         );
-        assert!(covered(&under.join("agents/x")), "{rules:?}");
-        assert!(covered(&h(".config/gh/hosts.yml")), "{rules:?}");
+        let rules = read_rules(&[&fake_home.0, &other.0], &wt);
+        let covered = |p: &Path| rules.iter().any(|r| p.starts_with(rule_path(r)));
+        for (path, want) in [
+            (h(".gitconfig"), true),
+            (h("work/repo/x"), true),
+            (h(".local/share/drovr/drovr.db"), true),
+            (other.0.join("drovr.db"), true),
+            (wt.join("a.rs"), false),
+        ] {
+            assert_eq!(covered(&path), want, "{} in {rules:?}", path.display());
+        }
     }
 
     #[test]
