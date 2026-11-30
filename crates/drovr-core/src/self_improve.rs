@@ -190,8 +190,24 @@ fn path_inside(path: &str, base: &Path, root: &Path) -> bool {
     }
 }
 
+/// Inside the worktree and not a `.git` entry or anything under one, at any
+/// depth and in any case: a rewritten gitfile points git at another repo.
+fn path_writable(path: &str, base: &Path, root: &Path) -> bool {
+    if !path_inside(path, base, root) {
+        return false;
+    }
+    match (resolve(&base.join(path)), resolve(root)) {
+        (Some(full), Some(root)) => full.strip_prefix(&root).is_ok_and(|rel| {
+            !rel.components()
+                .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
+        }),
+        _ => false,
+    }
+}
+
 const CARGO_SUBS: &[&str] = &["build", "test", "check", "clippy", "fmt", "run"];
-const PNPM_SUBS: &[&str] = &["install", "check", "build", "test", "cli", "run"];
+const PNPM_SCRIPTS: &[&str] = &["check", "build", "test", "cli"];
+const PNPM_INSTALL_FLAGS: &[&str] = &["--frozen-lockfile", "--prefer-offline", "--offline"];
 const PLAIN_CMDS: &[&str] = &[
     "ls", "cat", "head", "tail", "wc", "grep", "rg", "find", "diff", "mkdir", "touch", "mv", "cp",
     "rm", "true",
@@ -230,10 +246,16 @@ fn charset_ok(cmd: &str) -> bool {
     true
 }
 
-/// Splits on `&&`. Quoted spans are literal parts of a token. `None` for
-/// anything unbalanced or empty.
-fn tokenize(cmd: &str) -> Option<Vec<Vec<String>>> {
-    fn flush(tok: &mut String, in_tok: &mut bool, seg: &mut Vec<String>) {
+#[derive(Default)]
+struct Tok {
+    text: String,
+    quoted: bool,
+}
+
+/// Splits on `&&`. Quoted spans are literal parts of a token, and a token
+/// with any is marked quoted. `None` for anything unbalanced or empty.
+fn tokenize(cmd: &str) -> Option<Vec<Vec<Tok>>> {
+    fn flush(tok: &mut Tok, in_tok: &mut bool, seg: &mut Vec<Tok>) {
         if *in_tok {
             seg.push(std::mem::take(tok));
             *in_tok = false;
@@ -241,17 +263,18 @@ fn tokenize(cmd: &str) -> Option<Vec<Vec<String>>> {
     }
     let mut segs = Vec::new();
     let mut seg = Vec::new();
-    let mut tok = String::new();
+    let mut tok = Tok::default();
     let mut in_tok = false;
     let mut chars = cmd.chars();
     while let Some(c) = chars.next() {
         match c {
             '"' | '\'' => {
                 in_tok = true;
+                tok.quoted = true;
                 loop {
                     match chars.next()? {
                         q if q == c => break,
-                        other => tok.push(other),
+                        other => tok.text.push(other),
                     }
                 }
             }
@@ -265,7 +288,7 @@ fn tokenize(cmd: &str) -> Option<Vec<Vec<String>>> {
             }
             c if c.is_whitespace() => flush(&mut tok, &mut in_tok, &mut seg),
             other => {
-                tok.push(other);
+                tok.text.push(other);
                 in_tok = true;
             }
         }
@@ -392,8 +415,50 @@ fn arg_ok(arg: &str, git: bool, cwd: &Path, root: &Path) -> bool {
         p == "/dev/null"
             || (!p.starts_with('~')
                 && !p.split('/').any(|s| s == "..")
-                && path_inside(p, cwd, root))
+                && path_writable(p, cwd, root))
     })
+}
+
+fn package_ok(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
+}
+
+/// A known subcommand. No `--config`, no `-Z`, and no `=` or quote anywhere
+/// but `--package=<name>`: a TOML value isn't a path we can check.
+fn cargo_ok(args: &[String], quoted: bool) -> bool {
+    let Some((sub, rest)) = args.split_first() else {
+        return false;
+    };
+    !quoted
+        && CARGO_SUBS.contains(&sub.as_str())
+        && rest.iter().all(|a| {
+            if let Some(name) = a.strip_prefix("--package=") {
+                return package_ok(name);
+            }
+            let short = a.starts_with('-') && !a.starts_with("--");
+            !a.contains(['=', '\'', '"'])
+                && !a.starts_with("--config")
+                && !(a.len() > 2 && "--config".starts_with(a.as_str()))
+                && !(short && a.contains('Z'))
+        })
+}
+
+/// `pnpm install` with a few flags, or one of the app's own scripts, bare.
+fn pnpm_ok(args: &[String], quoted: bool) -> bool {
+    let script = |s: &String| PNPM_SCRIPTS.contains(&s.as_str());
+    !quoted
+        && match args {
+            [sub, flags @ ..] if sub == "install" => flags
+                .iter()
+                .all(|f| PNPM_INSTALL_FLAGS.contains(&f.as_str())),
+            [sub, s] if sub == "run" => script(s),
+            [s] => script(s),
+            _ => false,
+        }
 }
 
 const PUSH_PREFIXES: &[&str] = &[
@@ -440,21 +505,29 @@ fn git_ok(sub: &str, rest: &[String]) -> bool {
     }
 }
 
-fn segment_ok(tokens: &[String], cwd: &mut PathBuf, root: &Path) -> bool {
+fn segment_ok(tokens: &[Tok], cwd: &mut PathBuf, root: &Path) -> bool {
+    let quoted = tokens.iter().any(|t| t.quoted);
+    let tokens: Vec<String> = tokens.iter().map(|t| t.text.clone()).collect();
     let Some((cmd, args)) = tokens.split_first() else {
         return false;
     };
     let sub = args.first().map(String::as_str).unwrap_or("");
     let rest = args.get(1..).unwrap_or(&[]);
+    let at_root = cwd.as_path() == root;
     match cmd.as_str() {
         "git" => {
-            !args.iter().any(|a| {
-                a.starts_with("-C") || a.starts_with("--git-dir") || a.starts_with("--work-tree")
-            }) && git_ok(sub, rest)
+            at_root
+                && !args.iter().any(|a| {
+                    a.starts_with("-C")
+                        || a.starts_with("--git-dir")
+                        || a.starts_with("--work-tree")
+                })
+                && git_ok(sub, rest)
                 && (matches!(sub, "commit" | "push") || args_ok(cmd, args, cwd, root))
         }
         "gh" => {
-            sub == "pr"
+            at_root
+                && sub == "pr"
                 && match rest {
                     [action, flags @ ..] if action == "create" => pr_create_ok(flags),
                     [action, flags @ ..] if action == "view" => pr_view_ok(flags),
@@ -462,8 +535,8 @@ fn segment_ok(tokens: &[String], cwd: &mut PathBuf, root: &Path) -> bool {
                 }
         }
         _ if !args_ok(cmd, args, cwd, root) => false,
-        "cargo" => CARGO_SUBS.contains(&sub),
-        "pnpm" => PNPM_SUBS.contains(&sub),
+        "cargo" => cargo_ok(args, quoted),
+        "pnpm" => pnpm_ok(args, quoted),
         "cd" => match args {
             [dir] if !dir.starts_with(['-', '/', '~']) => {
                 *cwd = cwd.join(dir);
@@ -473,6 +546,10 @@ fn segment_ok(tokens: &[String], cwd: &mut PathBuf, root: &Path) -> bool {
         },
         "find" => !args.iter().any(|a| FIND_DANGEROUS.contains(&a.as_str())),
         "rg" => !args.iter().any(|a| a.starts_with("--pre")),
+        "rm" => args
+            .iter()
+            .filter(|a| !a.starts_with('-'))
+            .all(|a| resolve(&cwd.join(a)) != resolve(root)),
         c => PLAIN_CMDS.contains(&c),
     }
 }
@@ -493,10 +570,14 @@ fn command_inside(cmd: &str, root: &Path) -> bool {
 /// Whether a builder's tool call stays inside its worktree. When unsure, no.
 pub fn inside_worktree(tool: &str, input: &Value, root: &Path) -> bool {
     match tool {
-        "Edit" | "Write" | "Read" | "MultiEdit" => input
+        "Read" => input
             .get("file_path")
             .and_then(Value::as_str)
             .is_some_and(|p| path_inside(p, root, root)),
+        "Edit" | "Write" | "MultiEdit" => input
+            .get("file_path")
+            .and_then(Value::as_str)
+            .is_some_and(|p| path_writable(p, root, root)),
         "Bash" => input
             .get("command")
             .and_then(Value::as_str)
@@ -803,6 +884,105 @@ mod tests {
             (bash("cat ${HOME}/x"), false),
             (bash("cat $HOME/x"), false),
             (bash("cargo test 2>/dev/null"), false),
+            (
+                bash("cargo build --config \"build.target-dir='/tmp/pwn'\""),
+                false,
+            ),
+            (
+                bash("cargo build --config 'build.target-dir=\"/tmp/pwn\"'"),
+                false,
+            ),
+            (bash("cargo run --config \"env.HOME='/Users'\""), false),
+            (
+                bash("cargo test --config \"target.aarch64-apple-darwin.runner='osascript'\""),
+                false,
+            ),
+            (
+                bash("cargo build --config \"build.rustc-wrapper='/usr/bin/env'\""),
+                false,
+            ),
+            (
+                bash("cargo build --config \"build.target-dir='..'\""),
+                false,
+            ),
+            (bash("cargo build --config pwn.toml"), false),
+            (bash("cargo build --config=pwn.toml"), false),
+            (bash("cargo build --conf pwn.toml"), false),
+            (bash("cargo --config pwn.toml build"), false),
+            (bash("cargo test -Zbuild-std"), false),
+            (bash("cargo test -Z build-std"), false),
+            (bash("cargo test -vZbuild-std"), false),
+            (bash("cargo +nightly test"), false),
+            (bash("cargo install ripgrep"), false),
+            (bash("cargo test --color=always"), false),
+            (bash("cargo test -p \"drovr-core\""), false),
+            (bash("cargo test --package=drovr=x"), false),
+            (bash("cargo test --target-dir /tmp/t"), false),
+            (bash("cargo test --manifest-path .git/Cargo.toml"), false),
+            (bash("cargo test --package=drovr-core"), true),
+            (bash("cargo test -p drovr-core -- self_improve"), true),
+            (
+                bash("cargo clippy --workspace --all-targets -- -D warnings"),
+                true,
+            ),
+            (bash("cargo fmt --all"), true),
+            (bash("cargo fmt --all -- --check"), true),
+            (bash("pnpm add left-pad"), false),
+            (bash("pnpm install -g x"), false),
+            (bash("pnpm install --global x"), false),
+            (bash("pnpm install left-pad"), false),
+            (bash("pnpm install --config.x=y"), false),
+            (bash("pnpm check --dir /tmp"), false),
+            (bash("pnpm build --script-shell python3"), false),
+            (bash("pnpm \"check\""), false),
+            (bash("pnpm run tauri:build:signed"), false),
+            (bash("pnpm tauri build"), false),
+            (bash("pnpm dlx x"), false),
+            (bash("cd app && pnpm install"), true),
+            (bash("cd app && pnpm install --frozen-lockfile"), true),
+            (bash("cd app && pnpm build"), true),
+            (bash("cd app && pnpm run check"), true),
+            (bash("cp a .git/config"), false),
+            (bash("rm .git"), false),
+            (bash("mv y .git"), false),
+            (bash("touch .git/hooks/x"), false),
+            (bash("cat .git"), false),
+            (bash("mkdir .GIT"), false),
+            (bash("touch sub/.git"), false),
+            (bash("cp a ./.git"), false),
+            (bash("cd .git && touch config"), false),
+            (bash("rm -rf ."), false),
+            (bash("rm -rf ./"), false),
+            (bash("rm -r -- ."), false),
+            (bash("rm -rf src"), true),
+            (bash("git diff --output=.git/config"), false),
+            (bash("git log --output=sub/.git"), false),
+            (bash("git add .git"), false),
+            (bash("git -c core.fsmonitor=x status"), false),
+            (bash("GIT_DIR=.git git status"), false),
+            (bash("RUSTC_WRAPPER=x cargo build"), false),
+            (bash("cd app && git status"), false),
+            (bash("cd app && gh pr view"), false),
+            (bash("cd app && cd .. && git status"), false),
+            (file("Edit", "/w/.git"), false),
+            (file("Edit", "/w/.git/config"), false),
+            (file("Write", "/w/.git"), false),
+            (file("MultiEdit", "/w/.git/hooks/pre-commit"), false),
+            (file("Write", "/w/sub/.git"), false),
+            (file("Write", "/w/.Git/config"), false),
+            (file("Write", ".git"), false),
+            (file("Write", "/w/.gitignore"), true),
+            (file("Write", "/w/sub/.github/x.yml"), true),
+            (file("Read", "/w/.git"), true),
+            (file("Read", "/w/.git/config"), true),
+            (
+                ("NotebookEdit", json!({ "notebook_path": "/w/.git" })),
+                false,
+            ),
+            (
+                ("NotebookEdit", json!({ "notebook_path": "/w/a.ipynb" })),
+                false,
+            ),
             (("Bash", json!({})), false),
             (("WebFetch", json!({ "url": "https://x" })), false),
             (("Glob", json!({})), false),
@@ -832,5 +1012,25 @@ mod tests {
         assert!(!inside_worktree("Bash", &bash("cat link/x"), &root.0));
         assert!(!inside_worktree("Bash", &bash("cd link"), &root.0));
         assert!(inside_worktree("Bash", &bash("cd real && ls"), &root.0));
+    }
+
+    #[test]
+    fn the_gitfile_is_read_only() {
+        let root = Tmp::new();
+        std::fs::write(root.0.join(".git"), "gitdir: /elsewhere\n").unwrap();
+        std::os::unix::fs::symlink(root.0.join(".git"), root.0.join("g")).unwrap();
+        let file = |p: &str| json!({ "file_path": format!("{}/{p}", root.s()) });
+        let bash = |c: &str| json!({ "command": c });
+
+        for tool in ["Edit", "Write", "MultiEdit"] {
+            for p in [".git", ".git/config", ".GIT", "g", "./.git"] {
+                assert!(!inside_worktree(tool, &file(p), &root.0), "{tool} {p}");
+            }
+        }
+        assert!(inside_worktree("Read", &file(".git"), &root.0));
+        assert!(inside_worktree("Edit", &file("a.rs"), &root.0));
+        for c in ["rm .git", "cp a g", "mv y .Git", "rm -rf ."] {
+            assert!(!inside_worktree("Bash", &bash(c), &root.0), "{c}");
+        }
     }
 }
