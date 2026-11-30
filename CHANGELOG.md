@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.18.1](https://github.com/izz-linux/drovr/compare/v0.18.0...v0.18.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* wake the agent that pushed a PR, not only the ticket's agent ([#113](https://github.com/izz-linux/drovr/issues/113)) ([b270e9a](https://github.com/izz-linux/drovr/commit/b270e9a283ed126ab717e9bd9490f331edbadce4))
+
 ## [0.18.0](https://github.com/izz-linux/drovr/compare/v0.17.1...v0.18.0) (2026-11-29)
 
 
