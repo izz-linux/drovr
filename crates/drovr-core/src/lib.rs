@@ -25,6 +25,7 @@ pub mod review;
 pub mod rules;
 pub mod sessions;
 pub mod shell;
+pub mod skills;
 pub mod sources;
 pub mod spend;
 pub mod stages;

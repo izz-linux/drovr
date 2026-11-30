@@ -272,20 +272,6 @@ fn folder_line(r: &ledger::Record, since: &BTreeMap<String, f64>) -> String {
     }
 }
 
-/// The skills you have, by name.
-fn skills(cfg: &crate::config::Config) -> Vec<String> {
-    let mut names: Vec<String> =
-        std::fs::read_dir(crate::config::expand_tilde(&cfg.retro.skills_dir))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|e| e.path().join("SKILL.md").is_file())
-            .map(|e| e.file_name().to_string_lossy().to_string())
-            .collect();
-    names.sort();
-    names
-}
-
 impl Engine {
     /// Start a retro on `tickets`: work out the evidence, then start the
     /// retro agent on it.
@@ -368,10 +354,10 @@ Then publish a short report with `publish_report` (title "Retro: {tickets}"): wh
             dir = dir.display(),
             setup = setup,
             skills_dir = self.cfg.retro.skills_dir,
-            skills = if skills(&self.cfg).is_empty() {
+            skills = if crate::skills::names(&self.cfg).is_empty() {
                 "none".to_string()
             } else {
-                skills(&self.cfg).join(", ")
+                crate::skills::names(&self.cfg).join(", ")
             },
             note = if note.trim().is_empty() {
                 String::new()
