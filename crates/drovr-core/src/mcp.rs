@@ -5,7 +5,7 @@
 //! the permission prompt for headless runs.
 
 use crate::engine::{answer_text, Engine};
-use crate::store::{now, Item};
+use crate::store::{now, Agent, Item};
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
@@ -33,6 +33,7 @@ fn tools(cfg: &crate::config::Config, staged: bool) -> Value {
     let Some(list) = all.as_array_mut() else {
         return all;
     };
+    list.retain(|t| t["name"] != "report_ready");
     // Only once you've set up how drovr reads and writes Confluence pages.
     if cfg.confluence.page_get_cmd.trim().is_empty() {
         list.retain(|t| t["name"] != "publish_confluence");
@@ -111,11 +112,11 @@ fn base_tools() -> Value {
         { "name": "submit_proposals", "description": "Retro agents only: submit what you'd change, each with its evidence. The human approves them one by one in drovr.",
           "inputSchema": s(json!({
               "proposals": { "type": "array", "items": { "type": "object", "properties": {
-                  "kind": { "type": "string", "enum": ["model", "threshold", "wake_rule", "process", "skill_edit", "new_skill"] },
+                  "kind": { "type": "string", "enum": ["model", "threshold", "wake_rule", "process", "skill_edit", "new_skill", "skill_link", "skill_unlink", "drovr_change"] },
                   "title": { "type": "string" },
                   "why": { "type": "string" },
                   "evidence": { "type": "array", "items": { "type": "string" } },
-                  "change": { "type": "object", "description": "{\"config\": {\"key\", \"value\"}}, {\"skill\": {\"name\", \"content\"}}, or {} for a change the human makes." } },
+                  "change": { "type": "object", "description": "{\"config\": {\"key\", \"value\"}}, {\"skill\": {\"name\", \"content\"}}, {\"link\": {\"skill\", \"from\"}} for skill_link and skill_unlink, {\"code\": {\"title\", \"spec\"}} for drovr_change, or {} for a change the human makes." } },
                   "required": ["kind", "title", "evidence", "change"] } } }), &["proposals"]) },
         { "name": "check_answer", "description": "Check (or wait for) the answer to an earlier ask_human or propose_command.",
           "inputSchema": s(json!({ "id": { "type": "integer" }, "wait_seconds": { "type": "integer" } }), &["id"]) },
@@ -155,11 +156,41 @@ fn base_tools() -> Value {
               "html": { "type": "string" },
               "path": { "type": "string", "description": "Absolute, or relative to your working directory." },
               "keep_versions": { "type": "boolean", "description": "Add a new copy instead of replacing the report with this title. Only when the human explicitly asked to keep earlier versions." } }), &["title"]) },
+        { "name": "report_ready", "description": "Self-improvement builders only: your work is committed. drovr checks your commits (at least one, each a one-line message, no merges), signs them, pushes your branch and opens the pull request with this title and description. If it returns an error, fix what it says and call it again.",
+          "inputSchema": s(json!({
+              "title": { "type": "string", "description": "The PR's title, a Conventional Commit: `feat: …`, `fix: …`." },
+              "body": { "type": "string", "description": "The PR's description, in markdown." } }), &["title", "body"]) },
         { "name": "report_done", "description": "Report that your task is finished, with a summary of what changed and what's left.",
           "inputSchema": s(json!({ "summary": { "type": "string" } }), &["summary"]) },
         { "name": "approve", "description": "Permission prompt used by drovr for headless runs.",
           "inputSchema": s(json!({ "tool_name": { "type": "string" }, "input": { "type": "object" }, "tool_use_id": { "type": "string" } }), &["tool_name"]) }
     ])
+}
+
+/// A self-improvement builder's tools: `BUILDER_TOOLS`, less `approve`,
+/// which is its permission prompt.
+fn builder_tools(cfg: &crate::config::Config) -> Value {
+    let list: Vec<Value> = base_tools()
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| {
+            let name = t["name"].as_str().unwrap_or("");
+            name != "approve" && crate::self_improve::BUILDER_TOOLS.contains(&name)
+        })
+        .cloned()
+        .collect();
+    let all = Value::Array(list);
+    serde_json::from_str(&crate::config::personalize(
+        &all.to_string(),
+        &cfg.your_name(),
+    ))
+    .unwrap_or(all)
+}
+
+/// Whether a builder may call `tool`: `ask_human` under any name it's had.
+fn builder_may_call(tool: &str) -> bool {
+    tool.starts_with("ask_") || crate::self_improve::BUILDER_TOOLS.contains(&tool)
 }
 
 fn approve_only() -> Value {
@@ -404,6 +435,26 @@ impl Server {
         Ok(())
     }
 
+    /// Whether this agent is a self-improvement builder.
+    fn builder(&self) -> bool {
+        self.engine
+            .store
+            .agent(&self.me)
+            .ok()
+            .flatten()
+            .is_some_and(|a| a.stage == crate::self_improve::STAGE)
+    }
+
+    fn tool_list(&self) -> Value {
+        if self.lookup {
+            approve_only()
+        } else if self.builder() {
+            builder_tools(&self.engine.cfg)
+        } else {
+            tools(&self.engine.cfg, self.staged())
+        }
+    }
+
     /// Whether this agent's group works its ticket in stages.
     fn staged(&self) -> bool {
         self.engine
@@ -424,9 +475,7 @@ impl Server {
                 "serverInfo": { "name": "drovr", "version": env!("CARGO_PKG_VERSION") }
             })),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(
-                json!({ "tools": if self.lookup { approve_only() } else { tools(&self.engine.cfg, self.staged()) } }),
-            ),
+            "tools/list" => Ok(json!({ "tools": self.tool_list() })),
             "tools/call" => {
                 let name = req["params"]["name"].as_str().unwrap_or("");
                 let args = req["params"]["arguments"].clone();
@@ -495,9 +544,21 @@ impl Server {
             };
         }
         let me = self.engine.agent(&self.me)?;
+        let builder = me.stage == crate::self_improve::STAGE;
+        if builder && !builder_may_call(tool) {
+            bail!(
+                "{tool} isn't one of a self-improvement builder's tools ({})",
+                crate::self_improve::BUILDER_TOOLS.join(", ")
+            );
+        }
         let s = |k: &str| a[k].as_str().unwrap_or("").to_string();
         let wait = |default: u64| a["wait_seconds"].as_u64().unwrap_or(default);
         match tool {
+            "report_ready" => {
+                let url =
+                    crate::self_improve::report_ready(&self.engine, &me, &s("title"), &s("body"))?;
+                Ok(json!(format!("opened {url}; now call report_done")))
+            }
             "whoami" => Ok(json!({
                 "name": me.name, "role": me.role, "group": me.group_name, "cwd": me.cwd, "ticket": me.ticket, "task": me.task
             })),
@@ -535,18 +596,27 @@ impl Server {
                         .map(|x| x.name)
                         .ok_or_else(|| anyhow!("your group has no orchestrator"))?;
                 }
+                // Builders hear only from you and drovr: never from an agent,
+                // a group or a broadcast (see `Store::unread`).
+                let builder = |x: &Agent| x.stage == crate::self_improve::STAGE;
                 let targets: Vec<String> = match to.as_str() {
                     "@group" => st
                         .agents(Some(&me.group_name))?
                         .into_iter()
+                        .filter(|x| x.name != me.name && !builder(x))
                         .map(|x| x.name)
-                        .filter(|n| *n != me.name)
                         .collect(),
                     "human" | "*" => vec![],
                     name => {
-                        st.agent(name)?.ok_or_else(|| {
+                        let to = st.agent(name)?.ok_or_else(|| {
                             anyhow!("no agent named {name}; call list_agents, or use `human` to message {}", self.engine.cfg.your_name())
                         })?;
+                        if builder(&to) {
+                            bail!(
+                                "{name} is a self-improvement builder; only {} can message it",
+                                self.engine.cfg.your_name()
+                            );
+                        }
                         vec![name.to_string()]
                     }
                 };
@@ -752,6 +822,7 @@ impl Server {
                     &json!({}),
                 )?;
                 self.engine.record_item(id);
+                crate::self_improve::on_report_done(&self.engine, &me);
                 if me.role == "worker" {
                     if let Some(lead) = st
                         .agents(Some(&me.group_name))?
@@ -894,19 +965,34 @@ impl Server {
         let tool = a["tool_name"].as_str().unwrap_or("");
         let input = a["input"].clone();
         let allow = json!({ "behavior": "allow", "updatedInput": input });
-        let cwd = self.engine.agent(me).map(|a| a.cwd).unwrap_or_default();
-        if self
-            .engine
-            .cfg
-            .permissions
-            .auto_allow
-            .iter()
-            .any(|p| allows(p, tool, &input, &cwd))
+        let agent = self.engine.agent(me).ok();
+        let cwd = agent.as_ref().map(|a| a.cwd.clone()).unwrap_or_default();
+        // A builder works unattended inside its worktree; anything else comes
+        // to you, whatever `permissions.auto_allow` says.
+        if agent
+            .as_ref()
+            .is_some_and(|a| a.stage == crate::self_improve::STAGE)
         {
-            return Ok(allow);
-        }
-        if let Some(answer) = crate::datadog::approve(&self.engine.cfg, tool, &input) {
-            return Ok(answer);
+            let inside = std::path::Path::new(&cwd)
+                .canonicalize()
+                .is_ok_and(|root| crate::self_improve::inside_worktree(tool, &input, &root));
+            if inside {
+                return Ok(allow);
+            }
+        } else {
+            if self
+                .engine
+                .cfg
+                .permissions
+                .auto_allow
+                .iter()
+                .any(|p| allows(p, tool, &input, &cwd))
+            {
+                return Ok(allow);
+            }
+            if let Some(answer) = crate::datadog::approve(&self.engine.cfg, tool, &input) {
+                return Ok(answer);
+            }
         }
         let summary = ["command", "file_path", "url", "pattern"]
             .iter()
@@ -1302,6 +1388,225 @@ mod tests {
         assert_eq!(ask("/scratch/a.txt"), "allow");
         // Anywhere else still asks you (and times out here).
         assert_eq!(ask("/etc/a.txt"), "deny");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A builder (`self-b`) and a solo agent (`api`), both in `wt`.
+    fn builder_server(case: &str, cfg: Config) -> (std::path::PathBuf, Store, Engine) {
+        let dir = std::env::temp_dir().join(format!("drovr-mcp-{case}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("wt")).unwrap();
+        let wt = dir.join("wt").display().to_string();
+        let store = Store::open(&dir.join("t.db")).unwrap();
+        for (name, stage) in [("self-b", crate::self_improve::STAGE), ("api", "")] {
+            store
+                .add_agent(&Agent {
+                    name: name.into(),
+                    role: "solo".into(),
+                    stage: stage.into(),
+                    cwd: wt.clone(),
+                    ..Agent::default()
+                })
+                .unwrap();
+        }
+        let engine = Engine::with(Store::open(&dir.join("t.db")).unwrap(), cfg, "drovr".into());
+        (dir, store, engine)
+    }
+
+    #[test]
+    fn builder_sees_only_its_tools() {
+        let mut cfg = Config::default();
+        cfg.workflow.enabled = true;
+        let (dir, _store, engine) = builder_server("btools", cfg.clone());
+        let names = |me: &str| -> Vec<String> {
+            let e = Engine::with(
+                Store::open(&dir.join("t.db")).unwrap(),
+                cfg.clone(),
+                "drovr".into(),
+            );
+            let r = Server::new(e, me.into())
+                .handle(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+                .unwrap();
+            r["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let mut want: Vec<&str> = crate::self_improve::BUILDER_TOOLS
+            .iter()
+            .copied()
+            .filter(|t| *t != "approve")
+            .collect();
+        want.sort();
+        let mut got = names("self-b");
+        got.sort();
+        assert_eq!(got, want);
+        let others = names("api");
+        assert!(!others.iter().any(|t| t == "report_ready"), "{others:?}");
+        assert!(others.iter().any(|t| t == "spawn_worker"), "{others:?}");
+
+        let builder = Server::new(engine, "self-b".into());
+        let err = builder
+            .call("report_ready", &json!({ "title": "feat: x", "body": "" }))
+            .unwrap_err();
+        assert!(!err.to_string().contains("isn't one of"), "{err}");
+        for tool in ["send_message", "spawn_worker", "propose_command", "whoami"] {
+            let err = builder.call(tool, &json!({})).unwrap_err();
+            assert!(err.to_string().contains("isn't one of"), "{tool}: {err}");
+        }
+        builder
+            .call("set_status", &json!({ "status": "building" }))
+            .unwrap();
+        let api = Server::new(
+            Engine::with(Store::open(&dir.join("t.db")).unwrap(), cfg, "drovr".into()),
+            "api".into(),
+        );
+        assert!(api
+            .call("report_ready", &json!({ "title": "feat: x", "body": "" }))
+            .is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn report_ready_reaches_the_builder() {
+        use crate::self_improve::testing::Build;
+        let server = |b: &Build, me: &str| {
+            let e = Engine::with(
+                Store::open(&b.scratch.0.join("t.db")).unwrap(),
+                b.engine.cfg.clone(),
+                "drovr".into(),
+            );
+            Server::new(e, me.into())
+        };
+        let b = Build::new("mcp-pr");
+        let builder = server(&b, &b.agent.name);
+        let err = builder
+            .call("report_ready", &json!({ "title": "no type", "body": "b" }))
+            .unwrap_err();
+        assert!(err.to_string().contains("Conventional Commit"), "{err}");
+        assert_eq!(b.last().0, "building");
+        let resp = builder
+            .handle(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "report_ready", "arguments": { "title": "x", "body": "" } } }))
+            .unwrap();
+        assert_eq!(resp["result"]["isError"], true, "{resp}");
+        assert!(server(&b, "api-mcp-pr")
+            .call("report_ready", &json!({ "title": "feat: x", "body": "" }))
+            .is_err());
+
+        // `report_done` without a PR fails the build.
+        let b = Build::new("mcp-nopr");
+        server(&b, &b.agent.name)
+            .call("report_done", &json!({ "summary": "gave up" }))
+            .unwrap();
+        assert_eq!(b.last(), ("failed".into(), "finished without a PR".into()));
+    }
+
+    #[test]
+    fn agents_cannot_message_or_wake_a_builder() {
+        let mut cfg = Config::default();
+        cfg.defaults.auto_wake = false;
+        let (dir, store, engine) = builder_server("bmsg", cfg.clone());
+        for (name, group, stage) in [
+            ("lead", "g", ""),
+            ("api2", "g", ""),
+            ("self-g", "g", crate::self_improve::STAGE),
+        ] {
+            store
+                .add_agent(&Agent {
+                    name: name.into(),
+                    role: "worker".into(),
+                    group_name: group.into(),
+                    stage: stage.into(),
+                    ..Agent::default()
+                })
+                .unwrap();
+        }
+        let server = |me: &str| {
+            Server::new(
+                Engine::with(
+                    Store::open(&dir.join("t.db")).unwrap(),
+                    cfg.clone(),
+                    "drovr".into(),
+                ),
+                me.into(),
+            )
+        };
+        let unread = |name: &str, group: &str| store.unread(name, group).unwrap().len();
+
+        for (to, me) in [("self-b", "api"), ("self-g", "lead")] {
+            let err = server(me)
+                .call("send_message", &json!({ "to": to, "body": "do x" }))
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("self-improvement builder"),
+                "{err}"
+            );
+        }
+        server("api")
+            .call("send_message", &json!({ "to": "*", "body": "all" }))
+            .unwrap();
+        server("lead")
+            .call("send_message", &json!({ "to": "@group", "body": "group" }))
+            .unwrap();
+        assert_eq!(unread("self-b", ""), 0);
+        assert_eq!(unread("self-g", "g"), 0);
+        assert_eq!(unread("api2", "g"), 2);
+
+        // You and drovr still reach it.
+        engine.send_from_you("self-b", "", "carry on").unwrap();
+        store.send("drovr", "self-b", "approved", "").unwrap();
+        store.send("api", "self-b", "sneaky", "").unwrap();
+        let bodies: Vec<String> = store
+            .unread("self-b", "")
+            .unwrap()
+            .into_iter()
+            .map(|m| m.body)
+            .collect();
+        assert_eq!(bodies, ["carry on", "approved"]);
+        engine.send_from_you("*", "", "everyone").unwrap();
+        assert_eq!(unread("self-b", ""), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn approve_allows_inside_the_worktree() {
+        let mut cfg = Config::default();
+        cfg.permissions.wait_seconds = 0;
+        cfg.permissions.auto_allow = vec!["Bash".into()];
+        let (dir, store, engine) = builder_server("bapprove", cfg);
+        let server = |me: &str| {
+            Server::new(
+                Engine::with(
+                    Store::open(&dir.join("t.db")).unwrap(),
+                    engine.cfg.clone(),
+                    "drovr".into(),
+                ),
+                me.into(),
+            )
+        };
+        let items = || store.items(None, 100).unwrap().len();
+        let ask = |me: &str, command: &str| {
+            server(me)
+                .call(
+                    "approve",
+                    &json!({ "tool_name": "Bash", "input": { "command": command } }),
+                )
+                .unwrap()["behavior"]
+                .clone()
+        };
+        let cases = [
+            ("self-b", "cargo test", "allow", 0),
+            ("self-b", "cd .. && ls", "deny", 1),
+            ("api", "cd .. && ls", "allow", 0),
+        ];
+        for (me, command, want, asked) in cases {
+            let before = items();
+            assert_eq!(ask(me, command), want, "{me}: {command}");
+            assert_eq!(items() - before, asked, "{me}: {command}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -98,6 +98,15 @@ hide_decided = true           # hide a ticket from the picker once its retros ar
 [insights]
 weekly_target_usd = 0         # what you mean to spend in a week, shown beside the average in Insights; 0 = none
 
+# [self_improve]               # retros that open PRs against drovr itself, under a personal profile
+# source_dir = ""             # your drovr checkout; empty disables drovr_change
+# model = ""
+# max_budget_usd = 10
+# git_email = ""
+# signing_key = ""            # path to an SSH key or a GPG key id
+# signing_format = "ssh"      # "ssh" or "openpgp"
+# claude_config_dir = "~/.local/share/drovr/self-improve/claude"
+
 [stages.models]               # the model each stage runs on; unset = the default
 # triage = "claude-haiku-5-5"
 # blueprint = "claude-opus-5-5"

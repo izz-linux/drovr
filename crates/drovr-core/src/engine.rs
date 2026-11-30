@@ -70,7 +70,56 @@ pub struct Engine {
     pub store: Store,
     pub cfg: Config,
     cli: PathBuf,
+    /// Where a self-improvement builder's personal key is read from.
+    pub keychain: Arc<dyn crate::self_improve::Keychain>,
 }
+
+type EnvVars = Vec<(String, String)>;
+
+/// The real Keychain, except in unit tests, which never reach it.
+fn default_keychain() -> Arc<dyn crate::self_improve::Keychain> {
+    #[cfg(test)]
+    return Arc::new(crate::self_improve::testing::FakeKeychain(None));
+    #[cfg(not(test))]
+    Arc::new(crate::self_improve::MacKeychain)
+}
+
+/// The CLI a run starts. Unit tests never start a real agent CLI.
+fn launchable(command: String) -> String {
+    if cfg!(test) && matches!(command.as_str(), "claude" | "codex" | "opencode") {
+        return "true".into();
+    }
+    command
+}
+
+/// What drovr's MCP server runs with, on top of the run's environment. A
+/// builder's commands never see your SSH agent, but its MCP server, which
+/// signs and pushes its commits as you, does.
+fn mcp_env(agent: &Agent, ssh_auth_sock: Option<String>) -> Value {
+    let mut env = json!({ "DROVR_HOME": home().display().to_string() });
+    if let Some(sock) = ssh_auth_sock.filter(|_| agent.stage == crate::self_improve::STAGE) {
+        env["SSH_AUTH_SOCK"] = json!(sock);
+    }
+    env
+}
+
+/// The only inherited variables a builder's run keeps; it starts from an
+/// empty environment. `DROVR_CONFIG` and `XDG_CONFIG_HOME` let its MCP
+/// server and hooks read the config the app does.
+const BUILDER_PASS_THROUGH: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TMPDIR",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "DROVR_CONFIG",
+    "XDG_CONFIG_HOME",
+];
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -485,6 +534,83 @@ pub(crate) fn clip(v: &Value, max: usize) -> Value {
     }
 }
 
+/// The most the standing instructions and the skills they link may take.
+pub const STANDING_CAP: usize = 60_000;
+const STANDING_FILE_CAP: usize = 20_000;
+
+/// One file in the standing instructions: an instruction file, or a skill it links.
+struct StandingItem {
+    name: String,
+    path: String,
+    /// The file name a skill is linked from; None for an instruction file.
+    from: Option<String>,
+    /// False for a link that can't name a skill.
+    valid: bool,
+}
+
+impl StandingItem {
+    fn read(&self) -> std::io::Result<String> {
+        if !self.valid {
+            return Err(std::io::ErrorKind::NotFound.into());
+        }
+        std::fs::read_to_string(&self.path)
+    }
+}
+
+fn standing_items(cfg: &Config) -> Vec<StandingItem> {
+    let linked = crate::skills::linked(cfg);
+    let dir = crate::skills::skills_dir(cfg);
+    let mut items = vec![];
+    for file in &cfg.defaults.instructions {
+        let path = crate::config::expand_tilde(file);
+        let raw_name = std::path::Path::new(&path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.clone());
+        // A skill's file is SKILL.md; its folder is the name that means something.
+        let name = if raw_name == "SKILL.md" {
+            std::path::Path::new(&path)
+                .parent()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| raw_name.clone())
+        } else {
+            raw_name.clone()
+        };
+        items.push(StandingItem {
+            name,
+            path,
+            from: None,
+            valid: true,
+        });
+        for (_, skill) in linked.iter().filter(|(from, _)| from == file) {
+            let valid = crate::skills::valid_name(skill);
+            items.push(StandingItem {
+                name: skill.clone(),
+                path: dir.join(skill).join("SKILL.md").display().to_string(),
+                from: Some(raw_name.clone()),
+                valid,
+            });
+        }
+    }
+    items
+}
+
+/// The characters the instruction files and linked skills would take, each
+/// capped as in the prompt.
+pub fn standing_size(cfg: &Config) -> usize {
+    standing_items(cfg)
+        .iter()
+        .filter_map(|i| i.read().ok())
+        .map(|raw| {
+            prompts::instruction_text(&raw)
+                .chars()
+                .count()
+                .min(STANDING_FILE_CAP)
+        })
+        .sum()
+}
+
 pub(crate) fn truncate(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         s.to_string()
@@ -503,11 +629,21 @@ impl Engine {
             store: Store::open_default()?,
             cfg: Config::load()?,
             cli: locate_cli(),
+            keychain: default_keychain(),
         })
     }
 
     pub fn with(store: Store, cfg: Config, cli: PathBuf) -> Engine {
-        Engine { store, cfg, cli }
+        Engine {
+            store,
+            cfg,
+            cli,
+            keychain: default_keychain(),
+        }
+    }
+
+    pub fn with_keychain(self, keychain: Arc<dyn crate::self_improve::Keychain>) -> Engine {
+        Engine { keychain, ..self }
     }
 
     pub fn agent(&self, name: &str) -> Result<Agent> {
@@ -600,7 +736,8 @@ impl Engine {
         dir
     }
 
-    fn mcp_config(&self, name: &str) -> Result<PathBuf> {
+    fn mcp_config(&self, agent: &Agent) -> Result<PathBuf> {
+        let name = agent.name.as_str();
         let path = self.agent_dir(name).join("mcp.json");
         let cfg = json!({
             "mcpServers": {
@@ -608,7 +745,7 @@ impl Engine {
                     "type": "stdio",
                     "command": self.cli.display().to_string(),
                     "args": ["mcp", "--agent", name],
-                    "env": { "DROVR_HOME": home().display().to_string() }
+                    "env": mcp_env(agent, std::env::var("SSH_AUTH_SOCK").ok()),
                 }
             }
         });
@@ -679,26 +816,36 @@ impl Engine {
                 &self.cfg.your_name(),
             );
         }
-        if self.cfg.datadog.pup {
+        // A builder hears nothing of your work setup.
+        let builder = agent.stage == crate::self_improve::STAGE;
+        if self.cfg.datadog.pup && !builder {
             text += &crate::config::personalize(crate::datadog::PROMPT, &self.cfg.your_name());
         }
         // Only Claude Code has auto memory.
-        if harness::of(agent).name() == "claude" {
+        if harness::of(agent).name() == "claude" && !builder {
             text += &crate::config::personalize(
                 &crate::memory::prompt(&self.cfg, agent),
                 &self.cfg.your_name(),
             );
         }
-        text += &self.standing_instructions();
+        if !builder {
+            text += &self.standing_instructions();
+            let index = crate::skills::index(&self.cfg, 4_000);
+            if !index.is_empty() {
+                text += "\n";
+                text += &index;
+            }
+        }
         let path = self.agent_dir(&agent.name).join("system.md");
         std::fs::write(&path, text)?;
         Ok(path)
     }
 
-    /// `defaults.instructions` as a prompt section, read fresh on every run.
+    /// `defaults.instructions` as a prompt section, read fresh on every run,
+    /// each file followed by the skills it links.
     fn standing_instructions(&self) -> String {
-        let files = &self.cfg.defaults.instructions;
-        if files.is_empty() {
+        let items = standing_items(&self.cfg);
+        if items.is_empty() {
             return String::new();
         }
         let you = self.cfg.your_name();
@@ -709,37 +856,31 @@ impl Engine {
             &you,
         );
         let mut used = 0;
-        for file in files {
-            let path = crate::config::expand_tilde(file);
-            let name = std::path::Path::new(&path)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.clone());
-            // A skill's file is SKILL.md; its folder is the name that means something.
-            let name = if name == "SKILL.md" {
-                std::path::Path::new(&path)
-                    .parent()
-                    .and_then(|p| p.file_name())
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or(name)
-            } else {
-                name
-            };
-            match std::fs::read_to_string(&path) {
+        for item in items {
+            let name = &item.name;
+            match item.read() {
                 Ok(raw) => {
-                    let body = truncate(&prompts::instruction_text(&raw), 20_000);
+                    let body = truncate(&prompts::instruction_text(&raw), STANDING_FILE_CAP);
                     used += body.chars().count();
-                    if used > 60_000 {
+                    if used > STANDING_CAP {
                         out += "\n- drovr left out the rest: standing instructions are capped at 60,000 characters.\n";
                         break;
                     }
                     out += &format!("\n### {name}\n\n{body}\n");
                 }
-                Err(e) => {
-                    out += &format!(
-                        "\n### {name}\n\n- drovr couldn't read {path} ({e}). Tell {you}.\n"
-                    );
-                }
+                Err(e) => match &item.from {
+                    Some(from) => {
+                        out += &format!(
+                            "\n### {name}\n\n- drovr couldn't find skill {name} (linked from {from}). Tell {you}.\n"
+                        );
+                    }
+                    None => {
+                        out += &format!(
+                            "\n### {name}\n\n- drovr couldn't read {} ({e}). Tell {you}.\n",
+                            item.path
+                        );
+                    }
+                },
             }
         }
         out
@@ -796,6 +937,7 @@ impl Engine {
         if self.cfg.defaults.worktrees
             && resumed.is_none()
             && spec.stage != "retro"
+            && spec.stage != crate::self_improve::STAGE
             && spec.stage != crate::config::REVIEW
             && spec.role != "pr-reviewer"
         {
@@ -1269,7 +1411,7 @@ impl Engine {
             agent,
             cli: self.cli.clone(),
             home: home(),
-            mcp_config: self.mcp_config(&agent.name)?,
+            mcp_config: self.mcp_config(agent)?,
             dir: self.agent_dir(&agent.name),
             system_prompt: self.system_prompt_file(agent)?,
             settings_file: self.agent_dir(&agent.name).join("herdr-settings.json"),
@@ -1292,8 +1434,9 @@ impl Engine {
             self.session(agent)
         };
         let start = self.run_for(agent, session)?;
+        let command = launchable(harness.headless_command(&start));
         let args = harness.headless_args(&start)?;
-        let env = harness.headless_env(&start)?;
+        let (env, clear_env) = self.child_env(agent, harness.headless_env(&start)?)?;
         self.record(
             &agent.name,
             "run_start",
@@ -1306,38 +1449,99 @@ impl Engine {
             }),
         );
 
-        let f = |ext: &str| quote(&dir.join(format!("{run}.{ext}")).display().to_string());
-        let script = format!(
-            "\"$0\" \"$@\" < {} > {} 2> {}; echo $? > {}; exec {} hook finished {}",
-            f("prompt"),
-            f("jsonl"),
-            f("err"),
-            f("exit"),
-            quote(&self.cli.display().to_string()),
-            quote(&agent.name)
-        );
-        let mut child = Command::new("sh")
+        let script = self.run_script(agent, &dir, run);
+        let mut cmd = Command::new("sh");
+        if clear_env {
+            cmd.env_clear();
+        }
+        let mut child = cmd
             .arg("-c")
             .arg(script)
-            .arg(harness.command(&self.cfg))
+            .arg(&command)
             .args(&args)
             .current_dir(&agent.cwd)
-            .env("DROVR_AGENT", &agent.name)
-            .env("DROVR_HOME", home())
-            .envs(crate::datadog::env(&self.cfg))
             .envs(env)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .process_group(0)
             .spawn()
-            .with_context(|| format!("starting {}", harness.command(&self.cfg)))?;
+            .with_context(|| format!("starting {command}"))?;
         self.store.set_pid(&agent.name, child.id() as i64)?;
         // Reap the wrapper so it doesn't linger as a zombie while we're alive.
         std::thread::spawn(move || {
             let _ = child.wait();
         });
         Ok(())
+    }
+
+    /// The `sh -c` script a headless run goes through: the CLI with its
+    /// prompt and logs, then `drovr hook finished`. A builder's also starts
+    /// `drovr hook guard` in the run's process group, so its billing is
+    /// checked however long the process that started it lives.
+    fn run_script(&self, agent: &Agent, dir: &Path, run: i64) -> String {
+        let f = |ext: &str| quote(&dir.join(format!("{run}.{ext}")).display().to_string());
+        let cli = quote(&self.cli.display().to_string());
+        let name = quote(&agent.name);
+        let guard = if agent.stage == crate::self_improve::STAGE {
+            format!("{cli} hook guard {name} $$ {} & ", f("jsonl"))
+        } else {
+            String::new()
+        };
+        format!(
+            "{guard}\"$0\" \"$@\" < {} > {} 2> {}; echo $? > {}; exec {cli} hook finished {name}",
+            f("prompt"),
+            f("jsonl"),
+            f("err"),
+            f("exit"),
+        )
+    }
+
+    /// A headless run's environment, and whether it starts from an empty one
+    /// rather than on top of what drovr inherited.
+    fn child_env(&self, agent: &Agent, harness_env: EnvVars) -> Result<(EnvVars, bool)> {
+        let inherited = std::env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+            .collect();
+        self.child_env_from(agent, harness_env, inherited)
+    }
+
+    /// A builder starts from an empty environment: a few basics from
+    /// `inherited`, drovr's own `DROVR_HOME` (where `drovr hook finished`
+    /// finds its state) and `DROVR_AGENT`, and its own Claude config folder,
+    /// whose key helper gives Claude Code the personal key. None of your work
+    /// setup, and not the key, reaches it.
+    fn child_env_from(
+        &self,
+        agent: &Agent,
+        harness_env: EnvVars,
+        inherited: EnvVars,
+    ) -> Result<(EnvVars, bool)> {
+        let mut env = vec![
+            ("DROVR_AGENT".to_string(), agent.name.clone()),
+            ("DROVR_HOME".to_string(), home().display().to_string()),
+        ];
+        if agent.stage != crate::self_improve::STAGE {
+            env.extend(
+                crate::datadog::env(&self.cfg)
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), v)),
+            );
+            env.extend(harness_env);
+            return Ok((env, false));
+        }
+        env.extend(
+            inherited
+                .into_iter()
+                .filter(|(k, _)| BUILDER_PASS_THROUGH.contains(&k.as_str())),
+        );
+        env.extend(crate::self_improve::builder_env(
+            &self.cfg,
+            self.keychain.as_ref(),
+            Path::new(&agent.cwd),
+            &agent.name,
+        )?);
+        Ok((env, true))
     }
 
     /// Called by the run wrapper when a headless run exits.
@@ -1425,6 +1629,18 @@ impl Engine {
         });
         self.log_spend(&agent, agent.runs, priced, &event);
         self.record(name, "run_end", event);
+        // A stopped run is yours or the billing guard's to explain, and an
+        // interrupted one may be resumed.
+        let failed = next == "error" || (next == "interrupted" && !self.cfg.defaults.auto_resume);
+        let mut builder_end = end.clone();
+        builder_end["is_error"] = json!(failed);
+        if failed && end["error"].as_str().unwrap_or("").is_empty() {
+            builder_end["error"] = json!(match exit {
+                Some(code) => format!("the run exited with {code}"),
+                None => "the run was interrupted".into(),
+            });
+        }
+        crate::self_improve::on_run_end(self, &agent, &builder_end);
         // A stage agent may be asked for a checkpoint, or continued fresh.
         if (next == "idle" || next == "done")
             && self.after_stage_run(&agent, &end, log.as_deref().unwrap_or(""))?
@@ -1601,6 +1817,7 @@ impl Engine {
     pub fn stop_by_you(&self, name: &str) -> Result<()> {
         self.stop(name)?;
         self.record(name, "stopped", json!({ "by": "you" }));
+        crate::self_improve::on_stopped(self, &self.agent(name)?);
         self.stop_reviewer(name);
         Ok(())
     }
@@ -1688,6 +1905,10 @@ impl Engine {
         let agent = self.store.agent(name)?;
         self.record(name, "agent_removed", json!({}));
         let _ = self.stop(name);
+        // A builder's build ends while its `self_improve.json` is still there.
+        if let Some(a) = &agent {
+            crate::self_improve::on_removed(self, a);
+        }
         // Its reviewer works in its folder, which may be about to go.
         self.stop_reviewer(name);
         self.store.remove_agent(name)?;
@@ -3213,6 +3434,372 @@ mod tests {
         let agent = engine.agent(name).unwrap();
         let path = engine.system_prompt_file(&agent).unwrap();
         std::fs::read_to_string(path).unwrap()
+    }
+
+    /// A temporary folder, removed when it's dropped.
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A standing file that links `links`, with skills under `skills/`.
+    fn skills_engine(case: &str, standing: &str, skills: &[(&str, &str)]) -> (TempDir, Engine) {
+        let dir = std::env::temp_dir().join(format!("drovr-skl-{}-{case}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (name, body) in skills {
+            std::fs::create_dir_all(dir.join("skills").join(name)).unwrap();
+            std::fs::write(dir.join("skills").join(name).join("SKILL.md"), body).unwrap();
+        }
+        let file = dir.join("skills/drovr-sre-standing-rules/SKILL.md");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, standing).unwrap();
+        let mut cfg = Config::default();
+        cfg.defaults.auto_wake = false;
+        cfg.defaults.instructions = vec![file.display().to_string()];
+        cfg.retro.skills_dir = dir.join("skills").display().to_string();
+        let engine = Engine::with(
+            Store::open(&dir.join("t.db")).unwrap(),
+            cfg,
+            PathBuf::from("drovr"),
+        );
+        for (name, stage) in [
+            (format!("{case}-solo"), ""),
+            (format!("{case}-builder"), "self_improve"),
+        ] {
+            engine
+                .store
+                .add_agent(&Agent {
+                    name,
+                    role: "solo".into(),
+                    stage: stage.into(),
+                    ..Agent::default()
+                })
+                .unwrap();
+        }
+        (TempDir(dir), engine)
+    }
+
+    #[test]
+    fn linked_skills_follow_their_file() {
+        let (_d, engine) = skills_engine(
+            "follow",
+            "Use pnpm.\n\n## Always load\n\n- terraform-plans\n",
+            &[(
+                "terraform-plans",
+                "---\nname: tp\n---\n\nAlways plan first.\n",
+            )],
+        );
+        let p = prompt_of(&engine, "follow-solo");
+        let a = p.find("### drovr-sre-standing-rules").expect(&p);
+        let b = p.find("### terraform-plans").expect(&p);
+        assert!(a < b, "{p}");
+        assert!(p[b..].contains("Always plan first."), "{p}");
+    }
+
+    #[test]
+    fn a_missing_link_is_reported() {
+        for name in [
+            "nope",
+            "../etc/passwd",
+            "Has-Caps",
+            "-lead",
+            &"a".repeat(65),
+        ] {
+            let (_d, engine) = skills_engine(
+                "missing-link",
+                &format!("Rules.\n\n## Always load\n\n- {name}\n"),
+                &[],
+            );
+            let p = prompt_of(&engine, "missing-link-solo");
+            let want = format!("drovr couldn't find skill {name} (linked from SKILL.md). Tell");
+            assert!(p.contains(&want), "{name}\n{p}");
+        }
+    }
+
+    #[test]
+    fn linked_skills_share_the_cap() {
+        let (_d, engine) = skills_engine(
+            "linkcap",
+            &format!(
+                "{}\n\n## Always load\n\n- big-a\n- big-b\n- big-c\n",
+                "x".repeat(50_000)
+            ),
+            &[
+                ("big-a", &"a".repeat(15_000)),
+                ("big-b", &"b".repeat(15_000)),
+                ("big-c", &"c".repeat(15_000)),
+            ],
+        );
+        let p = prompt_of(&engine, "linkcap-solo");
+        assert!(
+            p.contains("drovr left out the rest"),
+            "{}",
+            &p[p.len() - 500..]
+        );
+    }
+
+    #[test]
+    fn unlinked_skills_are_indexed() {
+        let (_d, engine) = skills_engine(
+            "index",
+            "Rules.\n",
+            &[(
+                "helm-upgrades",
+                "---\ndescription: Upgrade charts\n---\nbody\n",
+            )],
+        );
+        let p = prompt_of(&engine, "index-solo");
+        assert!(p.contains("## Skills"), "{p}");
+        assert!(p.contains("- helm-upgrades: Upgrade charts"), "{p}");
+    }
+
+    #[test]
+    fn the_builder_gets_no_standing_rules_or_index() {
+        let (_d, engine) = skills_engine(
+            "builder",
+            "Rules.\n",
+            &[("helm-upgrades", "---\ndescription: d\n---\nbody\n")],
+        );
+        let p = prompt_of(&engine, "builder-builder");
+        assert!(!p.contains("## Standing instructions"), "{p}");
+        assert!(!p.contains("## Skills"), "{p}");
+    }
+
+    #[test]
+    fn the_builder_hears_nothing_of_your_work_setup() {
+        let (_d, mut engine) = skills_engine("worksetup", "Rules.\n", &[]);
+        engine.cfg.memory.dir = "/work/memory".into();
+        engine.cfg.datadog.pup = true;
+        engine.cfg.datadog.site = "datadoghq.com".into();
+        let p = prompt_of(&engine, "worksetup-solo");
+        assert!(p.contains("## Memory") && p.contains("## Datadog"), "{p}");
+        let p = prompt_of(&engine, "worksetup-builder");
+        assert!(!p.contains("## Memory") && !p.contains("## Datadog"), "{p}");
+        assert!(!p.contains("/work/memory"), "{p}");
+    }
+
+    #[test]
+    fn only_a_builders_mcp_server_gets_your_ssh_agent() {
+        let agent = |stage: &str| Agent {
+            name: "a".into(),
+            stage: stage.into(),
+            ..Agent::default()
+        };
+        let sock = || Some("/tmp/agent.sock".to_string());
+        let cases = [
+            (crate::self_improve::STAGE, sock(), Some("/tmp/agent.sock")),
+            (crate::self_improve::STAGE, None, None),
+            ("", sock(), None),
+            ("build", sock(), None),
+        ];
+        for (stage, given, want) in cases {
+            let env = mcp_env(&agent(stage), given);
+            assert_eq!(env["SSH_AUTH_SOCK"].as_str(), want, "{stage:?}");
+            assert_eq!(env["DROVR_HOME"], home().display().to_string(), "{stage:?}");
+        }
+    }
+
+    #[test]
+    fn a_builders_run_starts_its_own_guard() {
+        let tmp = TempDir(
+            std::env::temp_dir().join(format!("drovr-guard-script-{}", std::process::id())),
+        );
+        std::fs::create_dir_all(&tmp.0).unwrap();
+        let engine = Engine::with(
+            Store::open(&tmp.0.join("t.db")).unwrap(),
+            Config::default(),
+            "/opt/drovr".into(),
+        );
+        let dir = Path::new("/d/runs");
+        let agent = |stage: &str| Agent {
+            name: "self-x".into(),
+            stage: stage.into(),
+            ..Agent::default()
+        };
+        let builder = engine.run_script(&agent(crate::self_improve::STAGE), dir, 3);
+        assert!(
+            builder.starts_with("/opt/drovr hook guard self-x $$ /d/runs/3.jsonl & "),
+            "{builder}"
+        );
+        assert!(
+            builder.ends_with("exec /opt/drovr hook finished self-x"),
+            "{builder}"
+        );
+        let other = engine.run_script(&agent(""), dir, 3);
+        assert!(!other.contains("hook guard"), "{other}");
+        assert!(
+            other.starts_with("\"$0\" \"$@\" < /d/runs/3.prompt"),
+            "{other}"
+        );
+    }
+
+    #[test]
+    fn how_a_builders_runs_end_its_build() {
+        use crate::self_improve::testing::Build;
+        let b = Build::new("eng-stop");
+        b.engine.stop_by_you(&b.agent.name).unwrap();
+        assert_eq!(b.last(), ("failed".into(), "stopped".into()));
+
+        // (case, log, exit, run_state before, state, result)
+        let budget = r#"{"type":"result","subtype":"error_max_budget_usd","is_error":true}"#;
+        let fine = r#"{"type":"result","subtype":"success","is_error":false,"result":"asked"}"#;
+        let cases = [
+            (
+                "eng-budget",
+                budget,
+                Some("1"),
+                "working",
+                "failed",
+                "error_max_budget_usd",
+            ),
+            (
+                "eng-crash",
+                "",
+                Some("2"),
+                "working",
+                "failed",
+                "the run exited with 2",
+            ),
+            ("eng-fine", fine, Some("0"), "working", "building", ""),
+            // `send_now` stops a run to start the next one.
+            ("eng-killed", "", None, "stopped", "building", ""),
+        ];
+        for (case, log, exit, run_state, state, result) in cases {
+            let b = Build::new(case);
+            let name = &b.agent.name;
+            b.engine
+                .store
+                .set_agent(name, "run_state", run_state)
+                .unwrap();
+            let runs = b.engine.agent_dir(name).join("runs");
+            std::fs::write(runs.join("0.jsonl"), format!("{log}\n")).unwrap();
+            let _ = std::fs::remove_file(runs.join("0.exit"));
+            if let Some(code) = exit {
+                std::fs::write(runs.join("0.exit"), code).unwrap();
+            }
+            b.engine.finished(name).unwrap();
+            assert_eq!(b.last(), (state.into(), result.into()), "{case}");
+        }
+    }
+
+    #[test]
+    fn spawn_drops_work_env() {
+        use crate::self_improve::testing::FakeKeychain;
+        let dir = std::env::temp_dir().join(format!("drovr-child-env-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = Config::default();
+        cfg.datadog.pup = true;
+        cfg.datadog.site = "datadoghq.com".into();
+        cfg.self_improve.claude_config_dir = dir.join("claude").display().to_string();
+        let engine = Engine::with(Store::open(&dir.join("t.db")).unwrap(), cfg, "drovr".into())
+            .with_keychain(std::sync::Arc::new(FakeKeychain(Some(
+                "sk-ant-test".into(),
+            ))));
+        let agent = |stage: &str| Agent {
+            name: "b".into(),
+            stage: stage.into(),
+            ..Agent::default()
+        };
+        let inherited: EnvVars = [
+            ("PATH", "/usr/bin"),
+            ("HOME", "/Users/me"),
+            ("TERM", "xterm"),
+            ("GITHUB_TOKEN", "ghp_x"),
+            ("AWS_SECRET_ACCESS_KEY", "aws"),
+            ("DD_API_KEY", "dd"),
+            ("ANTHROPIC_BASE_URL", "https://work"),
+            ("ANTHROPIC_API_KEY", "sk-ant-work"),
+            ("CLAUDE_CONFIG_DIR", "/Users/me/.claude-work"),
+            ("SSH_AUTH_SOCK", "/tmp/agent.sock"),
+            ("DROVR_CONFIG", "/Users/me/drovr.toml"),
+            ("XDG_CONFIG_HOME", "/Users/me/.xdg"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .to_vec();
+        let harness_env = vec![("FROM_HARNESS".to_string(), "1".to_string())];
+        let value = |env: &EnvVars, k: &str| {
+            env.iter()
+                .find(|(name, _)| name == k)
+                .map(|(_, v)| v.clone())
+        };
+
+        let (env, clear) = engine
+            .child_env_from(
+                &agent(crate::self_improve::STAGE),
+                harness_env.clone(),
+                inherited.clone(),
+            )
+            .unwrap();
+        assert!(clear);
+        let config_dir = dir.join("claude/b").display().to_string();
+        let cache = crate::self_improve::cache_dir("b");
+        let at = |p: &str| cache.join(p).display().to_string();
+        let (cache_cargo, cache_target, cache_store) =
+            (at("cargo"), at("target"), at("pnpm/store"));
+        let cases = [
+            ("PATH", Some("/usr/bin")),
+            ("HOME", Some("/Users/me")),
+            ("TERM", Some("xterm")),
+            ("DROVR_CONFIG", Some("/Users/me/drovr.toml")),
+            ("XDG_CONFIG_HOME", Some("/Users/me/.xdg")),
+            // Claude Code gets the key from its helper; no process sees it.
+            ("ANTHROPIC_API_KEY", None),
+            ("CLAUDE_CONFIG_DIR", Some(config_dir.as_str())),
+            ("CARGO_HOME", Some(cache_cargo.as_str())),
+            ("CARGO_TARGET_DIR", Some(cache_target.as_str())),
+            ("pnpm_config_store_dir", Some(cache_store.as_str())),
+            ("DROVR_AGENT", Some("b")),
+            ("GITHUB_TOKEN", None),
+            ("AWS_SECRET_ACCESS_KEY", None),
+            ("DD_API_KEY", None),
+            ("DD_SITE", None),
+            ("ANTHROPIC_BASE_URL", None),
+            ("FROM_HARNESS", None),
+            ("SSH_AUTH_SOCK", None),
+        ];
+        for (k, want) in cases {
+            assert_eq!(value(&env, k).as_deref(), want, "{k}");
+        }
+        assert!(value(&env, "DROVR_HOME").is_some());
+
+        let (env, clear) = engine
+            .child_env_from(&agent(""), harness_env, inherited)
+            .unwrap();
+        assert!(!clear);
+        assert_eq!(value(&env, "DD_SITE").as_deref(), Some("datadoghq.com"));
+        assert_eq!(value(&env, "FROM_HARNESS").as_deref(), Some("1"));
+        assert_eq!(value(&env, "PATH"), None);
+
+        let no_key = Engine::with(
+            Store::open(&dir.join("t.db")).unwrap(),
+            engine.cfg.clone(),
+            "drovr".into(),
+        )
+        .with_keychain(std::sync::Arc::new(FakeKeychain(None)));
+        assert!(no_key
+            .child_env(&agent(crate::self_improve::STAGE), vec![])
+            .is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn standing_size_counts_files_and_links_each_capped() {
+        let (_d, engine) = skills_engine(
+            "size",
+            &format!(
+                "{}\n\n## Always load\n\n- big\n- nope\n",
+                "x".repeat(30_000)
+            ),
+            &[("big", &"y".repeat(5_000))],
+        );
+        let n = standing_size(&engine.cfg);
+        assert!((24_900..=25_100).contains(&n), "{n}");
+        let (_d, engine) = skills_engine("size2", "short", &[]);
+        assert!(standing_size(&engine.cfg) < 100);
     }
 
     #[test]

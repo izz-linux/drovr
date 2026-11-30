@@ -31,6 +31,42 @@ pub struct Config {
     pub retro: RetroConfig,
     pub insights: InsightsConfig,
     pub inbox: Inbox,
+    pub self_improve: SelfImprove,
+}
+
+/// Retros that turn into pull requests against drovr itself, built under a
+/// separate personal profile.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SelfImprove {
+    /// Your drovr checkout; empty turns `drovr_change` off.
+    pub source_dir: String,
+    /// The builder's model; empty for the harness default.
+    pub model: String,
+    /// The most one builder run may spend, in US dollars.
+    pub max_budget_usd: f64,
+    /// The commit author email for the builder.
+    pub git_email: String,
+    /// A path to an SSH key or a GPG key id.
+    pub signing_key: String,
+    /// `ssh` or `openpgp`.
+    pub signing_format: String,
+    /// The builder's own Claude config folder, apart from your work login.
+    pub claude_config_dir: String,
+}
+
+impl Default for SelfImprove {
+    fn default() -> Self {
+        SelfImprove {
+            source_dir: String::new(),
+            model: String::new(),
+            max_budget_usd: 10.0,
+            git_email: String::new(),
+            signing_key: String::new(),
+            signing_format: "ssh".into(),
+            claude_config_dir: "~/.local/share/drovr/self-improve/claude".into(),
+        }
+    }
 }
 
 /// The Insights view.
@@ -712,6 +748,7 @@ impl Default for Config {
             retro: RetroConfig::default(),
             insights: InsightsConfig::default(),
             inbox: Inbox::default(),
+            self_improve: SelfImprove::default(),
         }
     }
 }
@@ -1033,6 +1070,32 @@ mod tests {
         assert_eq!(cfg.display_name("human"), "Izz");
         assert_eq!(cfg.display_name("pay-api-lead"), "pay-api-lead");
         assert!(cfg.is_you("izz"));
+    }
+
+    #[test]
+    fn self_improve_defaults() {
+        let c = super::parse("").unwrap().self_improve;
+        assert_eq!(c.source_dir, "");
+        assert_eq!(c.model, "");
+        assert_eq!(c.max_budget_usd, 10.0);
+        assert_eq!(c.git_email, "");
+        assert_eq!(c.signing_key, "");
+        assert_eq!(c.signing_format, "ssh");
+        assert_eq!(
+            c.claude_config_dir,
+            "~/.local/share/drovr/self-improve/claude"
+        );
+    }
+
+    #[test]
+    fn self_improve_parses() {
+        let c =
+            super::parse("[self_improve]\nsource_dir = \"~/src/drovr\"\nmax_budget_usd = 2.5\n")
+                .unwrap()
+                .self_improve;
+        assert_eq!(c.source_dir, "~/src/drovr");
+        assert_eq!(c.max_budget_usd, 2.5);
+        assert_eq!(c.signing_format, "ssh");
     }
 
     #[test]

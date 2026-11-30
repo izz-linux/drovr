@@ -18,11 +18,13 @@ export type ReleaseWait = { agent: string; repo: string; version: string; asked:
 /** Runs and what they cost; `cost` leaves out the `unpriced` ones. */
 export type InsightsTotal = { cost: number; runs: number; unpriced: number };
 export type InsightsPart = InsightsTotal & { name: string };
-export type InsightsWeek = InsightsTotal & { start: number; by_harness: InsightsPart[]; retros: number[] };
+export type InsightsWeek = InsightsTotal & { start: number; by_harness: InsightsPart[]; personal_usd: number; retros: number[] };
 export type Insights = {
   weeks: InsightsWeek[]; total: InsightsTotal;
   by_stage: InsightsPart[]; by_harness: InsightsPart[]; by_model: InsightsPart[]; by_ticket: InsightsPart[];
   week_average: number | null; retro_average: number | null; weekly_target_usd: number;
+  /** What drovr builds spent on the personal key; every other figure leaves it out. */
+  personal: InsightsPart;
 };
 /** How PRs of one size, built by one model, turned out. */
 export type ModelRow = {
@@ -105,8 +107,19 @@ export type WatchState = {
 /** One thing a retro proposes, with its evidence and what you decided. */
 export type Proposal = {
   id: string; kind: string; title: string; why: string; evidence: string[]; change: any;
-  status: "pending" | "approved" | "dismissed"; result: string;
+  /** A `drovr_change` moves on to `building`, then `pr_opened` (`result` is
+   *  the PR's URL) or `failed` (`result` is why). */
+  status: "pending" | "approved" | "dismissed" | "building" | "pr_opened" | "failed"; result: string;
 };
+/** What's still missing before a `drovr_change` can be approved. */
+export type SelfImproveSetup = { ok: boolean; has_key: boolean; missing: string[] };
+export type SelfImproveConfig = {
+  source_dir: string; model: string; max_budget_usd: number; git_email: string;
+  signing_key: string; signing_format: string; claude_config_dir: string;
+};
+export type SkillRow = { name: string; description: string; linked: boolean; chars: number };
+/** Every skill, and what the standing instructions take against the cap. */
+export type SkillsOverview = { skills: SkillRow[]; standing: number; cap: number };
 /** A ticket a retro can be run on; `runs`, `cost` and `merged` are since its last retro. */
 export type RetroTicket = {
   ticket: string; list: "not_covered" | "new_work" | "covered" | "hidden"; retros: number[]; last_work: number;
@@ -218,7 +231,7 @@ export const api = {
   loginPathInfo: () => invoke<LoginPathInfo>("login_path_info"),
   installCli: () => invoke<string>("install_cli"),
   cleanupNow: () => invoke<{ archived: [string, string][]; inbox_deleted: number; errors: string[] }>("cleanup_now"),
-  configInfo: () => invoke<{ path: string; home: string; text: string; effective: string }>("config_info"),
+  configInfo: () => invoke<{ path: string; home: string; text: string; effective: string; self_improve: SelfImproveConfig }>("config_info"),
   saveConfig: (text: string) => invoke<void>("save_config", { text }),
   remoteInfo: () => invoke<RemoteInfo>("remote_info"),
   reports: () => invoke<{ dir: string; files: ReportFile[] }>("reports"),
@@ -237,6 +250,10 @@ export const api = {
   retroTickets: () => invoke<RetroTicket[]>("retro_tickets"),
   setRetroHidden: (ticket: string, hidden: boolean) => invoke<void>("set_retro_hidden", { ticket, hidden }),
   retros: () => invoke<Retro[]>("retros"),
+  selfImproveStatus: () => invoke<SelfImproveSetup>("self_improve_status"),
+  /** Saves the key to the Keychain; nothing reads it back. */
+  setPersonalKey: (key: string) => invoke<void>("set_personal_key", { key }),
+  skillsOverview: () => invoke<SkillsOverview>("skills_overview"),
   insightsModels: (from: number, to: number) => invoke<InsightsModels>("insights_models", { from, to }),
   /** `bounds`: the starts of the weeks, and the end of the last. */
   insights: (bounds: number[]) => invoke<Insights>("insights", { bounds }),

@@ -125,7 +125,8 @@ CREATE TABLE IF NOT EXISTS spend (
     cache_write INTEGER,
     duration_ms INTEGER,
     state TEXT NOT NULL DEFAULT '',
-    source TEXT NOT NULL DEFAULT 'run'
+    source TEXT NOT NULL DEFAULT 'run',
+    billing TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS spend_ts ON spend (ts);
 CREATE TABLE IF NOT EXISTS pr_outcomes (
@@ -422,6 +423,7 @@ fn spend_row(r: &Row) -> rusqlite::Result<crate::spend::Row> {
         duration_ms: r.get("duration_ms")?,
         state: r.get("state")?,
         source: r.get("source")?,
+        billing: r.get("billing")?,
     })
 }
 
@@ -470,6 +472,13 @@ impl Store {
                     "ALTER TABLE agents ADD COLUMN {column} TEXT NOT NULL DEFAULT ''"
                 ))?;
             }
+        }
+        // Databases from before builders' spend was kept apart.
+        let has_billing = db
+            .prepare("SELECT 1 FROM pragma_table_info('spend') WHERE name = 'billing'")?
+            .exists([])?;
+        if !has_billing {
+            db.execute_batch("ALTER TABLE spend ADD COLUMN billing TEXT NOT NULL DEFAULT ''")?;
         }
         // Databases from before republishing a report replaced it.
         let has_title = db
@@ -668,9 +677,9 @@ impl Store {
         let mut stmt = self.db.prepare(
             "INSERT OR IGNORE INTO spend (key, ts, agent, role, group_name, tickets, stage, \
              harness, started_as, model, run, main, cost_usd, tokens_in, tokens_out, \
-             cache_read, cache_write, duration_ms, state, source) VALUES \
+             cache_read, cache_write, duration_ms, state, source, billing) VALUES \
              (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-             ?18, ?19, ?20)",
+             ?18, ?19, ?20, ?21)",
         )?;
         let mut n = 0;
         for r in rows {
@@ -695,6 +704,7 @@ impl Store {
                 r.duration_ms,
                 r.state,
                 r.source,
+                r.billing,
             ])?;
         }
         Ok(n)
@@ -928,7 +938,8 @@ impl Store {
     }
 
     /// Messages addressed to `agent` (directly, to its group, or to everyone)
-    /// that it hasn't read yet.
+    /// that it hasn't read yet. A self-improvement builder gets only what
+    /// you or drovr sent it directly.
     pub fn unread(&self, agent: &str, group: &str) -> Result<Vec<Message>> {
         let last: i64 = self
             .db
@@ -941,10 +952,15 @@ impl Store {
             .unwrap_or(0);
         let mut stmt = self.db.prepare(
             "SELECT * FROM messages WHERE id > ?1 AND sender != ?2 AND \
-             (recipient = ?2 OR recipient = '*' OR (recipient = '@group' AND group_name = ?3 AND ?3 != '')) \
+             (recipient = ?2 OR recipient = '*' OR (recipient = '@group' AND group_name = ?3 AND ?3 != '')) AND \
+             (NOT EXISTS (SELECT 1 FROM agents WHERE name = ?2 AND stage = ?4) \
+              OR (recipient = ?2 AND sender IN ('human', 'drovr'))) \
              ORDER BY id",
         )?;
-        let rows = stmt.query_map(params![last, agent, group], message_row)?;
+        let rows = stmt.query_map(
+            params![last, agent, group, crate::self_improve::STAGE],
+            message_row,
+        )?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 

@@ -43,6 +43,19 @@ pub struct Row {
     pub source: String,
     /// Keeps the same run from being added twice.
     pub key: String,
+    /// `personal` for a run on the human's own key, empty for work.
+    #[serde(default)]
+    pub billing: String,
+}
+
+pub const PERSONAL: &str = "personal";
+
+fn billing_of(stage: &str) -> String {
+    if stage == crate::self_improve::STAGE {
+        PERSONAL.into()
+    } else {
+        String::new()
+    }
 }
 
 /// A row per model for a run that ended with `end` (a `run_end` event's
@@ -91,6 +104,7 @@ impl Engine {
             group_name: agent.group_name.clone(),
             tickets: tickets.join(","),
             stage: agent.stage.clone(),
+            billing: billing_of(&agent.stage),
             harness: harness.name().into(),
             started_as: harness::model_of(harness, agent, &self.cfg),
             run,
@@ -282,6 +296,25 @@ mod tests {
             (3, Some(900), "run")
         );
         assert!(!serde_json::to_string(&rows).unwrap().contains("secret"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn builder_runs_are_personal() {
+        let (e, dir) = engine("personal", false);
+        let mut builder = agent("p", 1.0);
+        builder.stage = crate::self_improve::STAGE.into();
+        e.log_spend(&builder, 1, true, &end());
+        e.log_spend(&agent("w", 1.0), 1, true, &end());
+        let got: Vec<_> = e
+            .store
+            .spend_since(0.0)
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.agent, r.billing))
+            .collect();
+        assert!(got.contains(&("p".into(), "personal".into())), "{got:?}");
+        assert!(got.contains(&("w".into(), String::new())), "{got:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -106,6 +106,12 @@
   </section>
 {/snippet}
 
+{#snippet personal(d: Insights)}
+  {#if d.personal.cost > 0}
+    <p class="personal">Personal (drovr builds): <b>{usd(d.personal.cost)}</b> <span class="muted">· {runs(d.personal.runs)} on your personal key, left out of every other figure here</span></p>
+  {/if}
+{/snippet}
+
 <div class="wrap">
   <header class="row">
     <h2>Insights</h2>
@@ -126,6 +132,7 @@
       {#if prs}<Models data={prs} />{/if}
     {:else if data && !data.total.runs}
       <div class="empty">No runs in these weeks. drovr logs what each run costs as it ends.</div>
+      {@render personal(data)}
     {:else if data}
       <div class="tiles">
         <div class="tile"><span class="muted">Spent</span><b>{usd(data.total.cost)}</b><span class="muted small">{runs(data.total.runs)}</span></div>
@@ -139,6 +146,7 @@
         {/if}
         {#if data.total.unpriced}<div class="tile"><span class="muted">Cost not reported</span><b>{data.total.unpriced.toLocaleString()}</b><span class="muted small">runs the totals leave out</span></div>{/if}
       </div>
+      {@render personal(data)}
 
       <section>
         <div class="row">
@@ -208,6 +216,7 @@
   .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 24px; }
   .tile { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; display: flex; flex-direction: column; }
   .tile b { font-size: 22px; font-weight: 600; }
+  .personal { margin: 0 0 24px; font-size: 13px; }
   .key { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; }
   .key i:not(.flag) { width: 10px; height: 10px; border-radius: 2px; }
   .flag { font-style: normal; color: var(--text); font-size: 10px; }

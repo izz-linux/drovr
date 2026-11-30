@@ -60,6 +60,17 @@ pub fn read_only(agent: &Agent) -> bool {
     agent.stage == crate::config::REVIEW
 }
 
+/// drovr's own source, which a retro agent may read but not change: set
+/// when the agent is a retro and `self_improve.source_dir` is. Symlinks are
+/// resolved when the folder exists, so deny rules match the real path.
+pub fn retro_source(cfg: &Config, agent: &Agent) -> Option<PathBuf> {
+    let dir = cfg.self_improve.source_dir.trim();
+    (agent.stage == "retro" && !dir.is_empty()).then(|| {
+        let path = PathBuf::from(crate::config::expand_tilde(dir));
+        path.canonicalize().unwrap_or(path)
+    })
+}
+
 /// The tools an agent can't use: `defaults.disallowed_tools`, and for a
 /// reviewer, the ones that change files.
 pub fn disallowed(cfg: &Config, agent: &Agent) -> Vec<String> {
@@ -106,6 +117,11 @@ pub trait Harness: Sync {
     fn picks_session_id(&self) -> bool;
 
     // -- building the command -------------------------------------------------
+
+    /// The CLI a headless run starts.
+    fn headless_command(&self, run: &Run) -> String {
+        self.command(run.cfg).to_string()
+    }
 
     /// Arguments for a headless run, which reads its prompt from stdin and
     /// writes JSON lines to stdout.
@@ -427,6 +443,172 @@ mod tests {
             serde_json::json!([{ "action": "edit", "resource": "*", "effect": "deny" }])
         );
         assert!(opencode(&builder).get("permissions").is_none());
+    }
+
+    #[test]
+    fn a_retro_reads_but_cant_write_the_source_in_any_harness() {
+        use crate::harness::testing::with_config;
+        let mut cfg = Config::default();
+        cfg.self_improve.source_dir = "/src/drovr".into();
+        let retro = Agent {
+            stage: "retro".into(),
+            ..agent("s1")
+        };
+        let other = agent("s1");
+        let flag = |args: &[String], name: &str| {
+            args.iter()
+                .position(|a| a == name)
+                .map(|i| args[i + 1].clone())
+        };
+        let claude = |a: &Agent| {
+            with_config(a, Session::New, cfg.clone(), |r| {
+                named("claude").unwrap().headless_args(r).unwrap()
+            })
+        };
+        let args = claude(&retro);
+        assert_eq!(flag(&args, "--add-dir").as_deref(), Some("/src/drovr"));
+        let settings: Value = serde_json::from_str(&flag(&args, "--settings").unwrap()).unwrap();
+        assert_eq!(
+            settings["permissions"]["deny"],
+            serde_json::json!(["Edit(//src/drovr/**)"])
+        );
+        let args = claude(&other);
+        assert_eq!(flag(&args, "--add-dir"), None);
+        assert_eq!(flag(&args, "--settings"), None);
+
+        let codex = |a: &Agent, sandbox: &str| {
+            let mut cfg = cfg.clone();
+            cfg.codex.sandbox = sandbox.into();
+            with_config(a, Session::New, cfg, |r| {
+                named("codex").unwrap().headless_args(r).unwrap()
+            })
+        };
+        for sandbox in ["workspace-write", "danger-full-access"] {
+            let args = codex(&retro, sandbox);
+            assert_eq!(flag(&args, "-s").as_deref(), Some("workspace-write"));
+            assert!(!args.iter().any(|a| a == "danger-full-access"), "{args:?}");
+            assert!(!args.iter().any(|a| a == "--add-dir"), "{args:?}");
+            assert!(
+                !args
+                    .iter()
+                    .any(|a| a.contains("writable_roots") && a.contains("/src/drovr")),
+                "{args:?}"
+            );
+        }
+        assert_eq!(
+            flag(&codex(&other, "danger-full-access"), "-s").as_deref(),
+            Some("danger-full-access")
+        );
+
+        let opencode = |a: &Agent| {
+            with_config(a, Session::New, cfg.clone(), |r| {
+                let env = named("opencode").unwrap().headless_env(r).unwrap();
+                let text = std::fs::read_to_string(&env[0].1).unwrap();
+                serde_json::from_str::<Value>(&text).unwrap()
+            })
+        };
+        assert_eq!(
+            opencode(&retro)["permissions"],
+            serde_json::json!([{ "action": "edit", "resource": "/src/drovr/**", "effect": "deny" }])
+        );
+        assert!(opencode(&other).get("permissions").is_none());
+    }
+
+    #[test]
+    fn a_retros_source_is_resolved_through_symlinks() {
+        use crate::harness::testing::with_config;
+        let base = std::env::temp_dir().join(format!("drovr-retro-src-{}", std::process::id()));
+        let real = base.join("real");
+        let link = base.join("link");
+        std::fs::create_dir_all(&real).unwrap();
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let real = real.canonicalize().unwrap();
+        let mut cfg = Config::default();
+        cfg.self_improve.source_dir = link.display().to_string();
+        let retro = Agent {
+            stage: "retro".into(),
+            ..agent("s1")
+        };
+        assert_eq!(retro_source(&cfg, &retro), Some(real.clone()));
+        let args = with_config(&retro, Session::New, cfg, |r| {
+            named("claude").unwrap().headless_args(r).unwrap()
+        });
+        let at = |name: &str| args.iter().position(|a| a == name).unwrap();
+        assert_eq!(args[at("--add-dir") + 1], real.display().to_string());
+        let settings: Value = serde_json::from_str(&args[at("--settings") + 1]).unwrap();
+        assert_eq!(
+            settings["permissions"]["deny"],
+            serde_json::json!([format!("Edit(/{}/**)", real.display())])
+        );
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn the_builder_runs_clean() {
+        use crate::harness::testing::with_config;
+        let mut cfg = Config::default();
+        cfg.claude.command = "wrapper.sh".into();
+        cfg.claude.extra_args = vec!["--work-flag".into()];
+        cfg.defaults.permission_mode = "acceptEdits".into();
+        cfg.defaults.max_budget_usd = 50.0;
+        cfg.defaults.model = "work-model".into();
+        cfg.memory.dir = "/work/memory".into();
+        cfg.stages
+            .models
+            .insert(crate::self_improve::STAGE.into(), "retro-picked".into());
+        let builder = Agent {
+            stage: crate::self_improve::STAGE.into(),
+            role: "pr-reviewer".into(),
+            model: "retro-picked".into(),
+            ..agent("s1")
+        };
+        let flag = |args: &[String], name: &str| {
+            args.iter()
+                .position(|a| a == name)
+                .map(|i| args[i + 1].clone())
+        };
+        let run = |cfg: Config| {
+            with_config(&builder, Session::New, cfg, |r| {
+                (
+                    CLAUDE.headless_command(r),
+                    CLAUDE.headless_args(r).unwrap(),
+                    CLAUDE.attach_command(r).is_err(),
+                )
+            })
+        };
+        let (command, args, no_attach) = run(cfg.clone());
+        assert_eq!(command, "claude");
+        assert!(no_attach);
+        assert_eq!(flag(&args, "--max-budget-usd").as_deref(), Some("10"));
+        assert_eq!(flag(&args, "--permission-mode").as_deref(), Some("default"));
+        assert_eq!(
+            flag(&args, "--permission-prompt-tool").as_deref(),
+            Some("mcp__drovr__approve")
+        );
+        assert_eq!(flag(&args, "--model"), None);
+        for absent in ["--work-flag", "--settings"] {
+            assert!(!args.iter().any(|a| a == absent), "{absent}: {args:?}");
+        }
+        // Only $CLAUDE_CONFIG_DIR/settings.json: not the worktree's own.
+        assert_eq!(
+            args.iter().filter(|a| *a == "--setting-sources").count(),
+            1,
+            "{args:?}"
+        );
+        assert_eq!(flag(&args, "--setting-sources").as_deref(), Some("user"));
+        assert_eq!(flag(&args, "--session-id").as_deref(), Some("s1"));
+        assert!(args.iter().any(|a| a == "--mcp-config"), "{args:?}");
+        assert!(args.iter().any(|a| a == "--strict-mcp-config"), "{args:?}");
+
+        cfg.self_improve.model = "claude-personal".into();
+        let (_, args, _) = run(cfg);
+        assert_eq!(flag(&args, "--model").as_deref(), Some("claude-personal"));
+
+        let other = with_config(&agent("s1"), Session::New, Config::default(), |r| {
+            CLAUDE.headless_command(r)
+        });
+        assert_eq!(other, Config::default().claude.command);
     }
 
     #[test]

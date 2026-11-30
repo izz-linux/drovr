@@ -34,21 +34,21 @@ impl Harness for Claude {
         true
     }
 
+    /// A self-improvement builder runs the plain `claude` on `PATH`.
+    fn headless_command(&self, run: &Run) -> String {
+        if builder(run) {
+            return "claude".into();
+        }
+        self.command(run.cfg).to_string()
+    }
+
     fn headless_args(&self, run: &Run) -> Result<Vec<String>> {
         let cfg = run.cfg;
-        let id = run.agent.session_id.clone();
-        let mut args: Vec<String> = ["-p", "--output-format", "stream-json", "--verbose"]
-            .map(String::from)
-            .to_vec();
-        match run.session {
-            Session::New => args.extend(["--session-id".into(), id]),
-            Session::Resume => args.extend(["--resume".into(), id]),
-            Session::Fork => args.extend(["--resume".into(), id, "--fork-session".into()]),
+        let mut args = headless_start(run);
+        if builder(run) {
+            args.extend(builder_args(run));
+            return Ok(args);
         }
-        args.extend([
-            "--permission-prompt-tool".into(),
-            "mcp__drovr__approve".into(),
-        ]);
         if cfg.defaults.max_budget_usd > 0.0 {
             args.extend([
                 "--max-budget-usd".into(),
@@ -166,6 +166,11 @@ impl Harness for Claude {
 
     fn attach_command(&self, run: &Run) -> Result<String> {
         use crate::shell::quote;
+        if builder(run) {
+            return Err(anyhow!(
+                "a self-improvement builder's session is in its own Claude config, on the personal key, so drovr doesn't open it in your terminal"
+            ));
+        }
         let mut args = vec![
             self.command(run.cfg).to_string(),
             "--resume".into(),
@@ -174,6 +179,61 @@ impl Harness for Claude {
         args.extend(claude_common(run));
         Ok(args.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" "))
     }
+}
+
+fn builder(run: &Run) -> bool {
+    run.agent.stage == crate::self_improve::STAGE
+}
+
+/// How every headless run starts: stream JSON, the session, and drovr's
+/// permission prompt.
+fn headless_start(run: &Run) -> Vec<String> {
+    let id = run.agent.session_id.clone();
+    let mut args: Vec<String> = ["-p", "--output-format", "stream-json", "--verbose"]
+        .map(String::from)
+        .to_vec();
+    match run.session {
+        Session::New => args.extend(["--session-id".into(), id]),
+        Session::Resume => args.extend(["--resume".into(), id]),
+        Session::Fork => args.extend(["--resume".into(), id, "--fork-session".into()]),
+    }
+    args.extend([
+        "--permission-prompt-tool".into(),
+        "mcp__drovr__approve".into(),
+    ]);
+    args
+}
+
+/// A builder's own flags, apart from your usual Claude Code setup: no
+/// `claude.extra_args` or memory settings, only user settings, its own budget
+/// and model, and every permission through drovr.
+fn builder_args(run: &Run) -> Vec<String> {
+    let si = &run.cfg.self_improve;
+    let mut args = vec![
+        "--mcp-config".to_string(),
+        run.mcp_config.display().to_string(),
+        "--strict-mcp-config".into(),
+        "--append-system-prompt-file".into(),
+        run.system_prompt.display().to_string(),
+        "--permission-mode".into(),
+        "default".into(),
+        // Only $CLAUDE_CONFIG_DIR/settings.json, drovr's: never the
+        // worktree's own project or local settings.
+        "--setting-sources".into(),
+        "user".into(),
+    ];
+    if si.max_budget_usd > 0.0 {
+        args.extend(["--max-budget-usd".into(), si.max_budget_usd.to_string()]);
+    }
+    if !si.model.trim().is_empty() {
+        args.extend(["--model".into(), si.model.trim().to_string()]);
+    }
+    let disallowed = super::disallowed(run.cfg, run.agent);
+    if !disallowed.is_empty() {
+        args.push("--disallowedTools".into());
+        args.push(disallowed.join(","));
+    }
+    args
 }
 
 /// The flags every Claude Code start shares: drovr's MCP server and system
@@ -200,8 +260,11 @@ fn claude_common(run: &Run) -> Vec<String> {
     if super::untrusted_workspace(run.agent) {
         args.extend(["--setting-sources".into(), "user".into()]);
     }
+    if let Some(source) = super::retro_source(cfg, run.agent) {
+        args.extend(["--add-dir".into(), source.display().to_string()]);
+    }
     if let Some(settings) = crate::memory::settings(cfg, run.agent) {
-        args.extend(["--settings".into(), settings]);
+        args.extend(["--settings".into(), settings.to_string()]);
     }
     args.extend(cfg.claude.extra_args.iter().cloned());
     args
@@ -252,6 +315,25 @@ fn typed_prompt(content: &Value) -> Option<String> {
     let t = text.trim();
     (!t.is_empty() && !t.starts_with("<command-") && !t.starts_with("<local-command"))
         .then(|| t.to_string())
+}
+
+/// What a failed run's `result` line says went wrong: its result text, its
+/// errors, or else its subtype (`error_max_budget_usd`, …).
+fn error_text(v: &Value) -> String {
+    let errors: Vec<&str> = v["errors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    [
+        v["result"].as_str().unwrap_or("").trim().to_string(),
+        errors.join("; "),
+        v["subtype"].as_str().unwrap_or("").to_string(),
+    ]
+    .into_iter()
+    .find(|s| !s.is_empty())
+    .unwrap_or_default()
 }
 
 /// Claude Code's `--output-format stream-json`.
@@ -322,6 +404,7 @@ fn claude_event(v: &Value) -> Event {
         }
         Some("result") => Event::End(json!({
             "is_error": v["is_error"] == true,
+            "error": (v["is_error"] == true).then(|| error_text(v)),
             "session_id": v["session_id"],
             "total_cost_usd": v["total_cost_usd"],
             "duration_ms": v["duration_ms"],
@@ -500,6 +583,36 @@ mod tests {
         assert_eq!(end["models"], json!(["claude-sonnet-5-5"]));
         // The run's last line still shows the cost, not tokens.
         assert!(end["input_tokens"].is_null());
+    }
+
+    #[test]
+    fn an_error_end_says_what_went_wrong() {
+        let cases = [
+            (
+                json!({ "type": "result", "subtype": "error_max_budget_usd", "is_error": true }),
+                json!("error_max_budget_usd"),
+            ),
+            (
+                json!({ "type": "result", "subtype": "error_during_execution", "is_error": true,
+                        "errors": ["one", "two"] }),
+                json!("one; two"),
+            ),
+            (
+                json!({ "type": "result", "subtype": "success", "is_error": true,
+                        "result": "API Error: 401" }),
+                json!("API Error: 401"),
+            ),
+            (
+                json!({ "type": "result", "subtype": "success", "is_error": false, "result": "done" }),
+                Value::Null,
+            ),
+        ];
+        for (v, want) in cases {
+            let Event::End(end) = claude_event(&v) else {
+                panic!("not an end")
+            };
+            assert_eq!(end["error"], want, "{v}");
+        }
     }
 
     #[test]
