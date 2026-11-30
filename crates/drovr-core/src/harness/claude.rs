@@ -34,21 +34,21 @@ impl Harness for Claude {
         true
     }
 
+    /// A self-improvement builder runs the plain `claude` on `PATH`.
+    fn headless_command(&self, run: &Run) -> String {
+        if builder(run) {
+            return "claude".into();
+        }
+        self.command(run.cfg).to_string()
+    }
+
     fn headless_args(&self, run: &Run) -> Result<Vec<String>> {
         let cfg = run.cfg;
-        let id = run.agent.session_id.clone();
-        let mut args: Vec<String> = ["-p", "--output-format", "stream-json", "--verbose"]
-            .map(String::from)
-            .to_vec();
-        match run.session {
-            Session::New => args.extend(["--session-id".into(), id]),
-            Session::Resume => args.extend(["--resume".into(), id]),
-            Session::Fork => args.extend(["--resume".into(), id, "--fork-session".into()]),
+        let mut args = headless_start(run);
+        if builder(run) {
+            args.extend(builder_args(run));
+            return Ok(args);
         }
-        args.extend([
-            "--permission-prompt-tool".into(),
-            "mcp__drovr__approve".into(),
-        ]);
         if cfg.defaults.max_budget_usd > 0.0 {
             args.extend([
                 "--max-budget-usd".into(),
@@ -166,6 +166,11 @@ impl Harness for Claude {
 
     fn attach_command(&self, run: &Run) -> Result<String> {
         use crate::shell::quote;
+        if builder(run) {
+            return Err(anyhow!(
+                "a self-improvement builder's session is in its own Claude config, on the personal key, so drovr doesn't open it in your terminal"
+            ));
+        }
         let mut args = vec![
             self.command(run.cfg).to_string(),
             "--resume".into(),
@@ -174,6 +179,56 @@ impl Harness for Claude {
         args.extend(claude_common(run));
         Ok(args.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" "))
     }
+}
+
+fn builder(run: &Run) -> bool {
+    run.agent.stage == crate::self_improve::STAGE
+}
+
+/// How every headless run starts: stream JSON, the session, and drovr's
+/// permission prompt.
+fn headless_start(run: &Run) -> Vec<String> {
+    let id = run.agent.session_id.clone();
+    let mut args: Vec<String> = ["-p", "--output-format", "stream-json", "--verbose"]
+        .map(String::from)
+        .to_vec();
+    match run.session {
+        Session::New => args.extend(["--session-id".into(), id]),
+        Session::Resume => args.extend(["--resume".into(), id]),
+        Session::Fork => args.extend(["--resume".into(), id, "--fork-session".into()]),
+    }
+    args.extend([
+        "--permission-prompt-tool".into(),
+        "mcp__drovr__approve".into(),
+    ]);
+    args
+}
+
+/// A builder's own flags, apart from your usual Claude Code setup: no
+/// `claude.extra_args`, memory settings or setting sources, its own budget
+/// and model, and every permission through drovr.
+fn builder_args(run: &Run) -> Vec<String> {
+    let si = &run.cfg.self_improve;
+    let mut args = vec![
+        "--mcp-config".to_string(),
+        run.mcp_config.display().to_string(),
+        "--append-system-prompt-file".into(),
+        run.system_prompt.display().to_string(),
+        "--permission-mode".into(),
+        "default".into(),
+    ];
+    if si.max_budget_usd > 0.0 {
+        args.extend(["--max-budget-usd".into(), si.max_budget_usd.to_string()]);
+    }
+    if !si.model.trim().is_empty() {
+        args.extend(["--model".into(), si.model.trim().to_string()]);
+    }
+    let disallowed = super::disallowed(run.cfg, run.agent);
+    if !disallowed.is_empty() {
+        args.push("--disallowedTools".into());
+        args.push(disallowed.join(","));
+    }
+    args
 }
 
 /// The flags every Claude Code start shares: drovr's MCP server and system

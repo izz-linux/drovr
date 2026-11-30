@@ -33,6 +33,7 @@ fn tools(cfg: &crate::config::Config, staged: bool) -> Value {
     let Some(list) = all.as_array_mut() else {
         return all;
     };
+    list.retain(|t| t["name"] != "report_pr");
     // Only once you've set up how drovr reads and writes Confluence pages.
     if cfg.confluence.page_get_cmd.trim().is_empty() {
         list.retain(|t| t["name"] != "publish_confluence");
@@ -155,11 +156,39 @@ fn base_tools() -> Value {
               "html": { "type": "string" },
               "path": { "type": "string", "description": "Absolute, or relative to your working directory." },
               "keep_versions": { "type": "boolean", "description": "Add a new copy instead of replacing the report with this title. Only when the human explicitly asked to keep earlier versions." } }), &["title"]) },
+        { "name": "report_pr", "description": "Self-improvement builders only: report the pull request you opened, by its URL.",
+          "inputSchema": s(json!({ "url": { "type": "string" } }), &["url"]) },
         { "name": "report_done", "description": "Report that your task is finished, with a summary of what changed and what's left.",
           "inputSchema": s(json!({ "summary": { "type": "string" } }), &["summary"]) },
         { "name": "approve", "description": "Permission prompt used by drovr for headless runs.",
           "inputSchema": s(json!({ "tool_name": { "type": "string" }, "input": { "type": "object" }, "tool_use_id": { "type": "string" } }), &["tool_name"]) }
     ])
+}
+
+/// A self-improvement builder's tools: `BUILDER_TOOLS`, less `approve`,
+/// which is its permission prompt.
+fn builder_tools(cfg: &crate::config::Config) -> Value {
+    let list: Vec<Value> = base_tools()
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| {
+            let name = t["name"].as_str().unwrap_or("");
+            name != "approve" && crate::self_improve::BUILDER_TOOLS.contains(&name)
+        })
+        .cloned()
+        .collect();
+    let all = Value::Array(list);
+    serde_json::from_str(&crate::config::personalize(
+        &all.to_string(),
+        &cfg.your_name(),
+    ))
+    .unwrap_or(all)
+}
+
+/// Whether a builder may call `tool`: `ask_human` under any name it's had.
+fn builder_may_call(tool: &str) -> bool {
+    tool.starts_with("ask_") || crate::self_improve::BUILDER_TOOLS.contains(&tool)
 }
 
 fn approve_only() -> Value {
@@ -404,6 +433,26 @@ impl Server {
         Ok(())
     }
 
+    /// Whether this agent is a self-improvement builder.
+    fn builder(&self) -> bool {
+        self.engine
+            .store
+            .agent(&self.me)
+            .ok()
+            .flatten()
+            .is_some_and(|a| a.stage == crate::self_improve::STAGE)
+    }
+
+    fn tool_list(&self) -> Value {
+        if self.lookup {
+            approve_only()
+        } else if self.builder() {
+            builder_tools(&self.engine.cfg)
+        } else {
+            tools(&self.engine.cfg, self.staged())
+        }
+    }
+
     /// Whether this agent's group works its ticket in stages.
     fn staged(&self) -> bool {
         self.engine
@@ -424,9 +473,7 @@ impl Server {
                 "serverInfo": { "name": "drovr", "version": env!("CARGO_PKG_VERSION") }
             })),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(
-                json!({ "tools": if self.lookup { approve_only() } else { tools(&self.engine.cfg, self.staged()) } }),
-            ),
+            "tools/list" => Ok(json!({ "tools": self.tool_list() })),
             "tools/call" => {
                 let name = req["params"]["name"].as_str().unwrap_or("");
                 let args = req["params"]["arguments"].clone();
@@ -495,9 +542,18 @@ impl Server {
             };
         }
         let me = self.engine.agent(&self.me)?;
+        let builder = me.stage == crate::self_improve::STAGE;
+        if builder && !builder_may_call(tool) {
+            bail!(
+                "{tool} isn't one of a self-improvement builder's tools ({})",
+                crate::self_improve::BUILDER_TOOLS.join(", ")
+            );
+        }
         let s = |k: &str| a[k].as_str().unwrap_or("").to_string();
         let wait = |default: u64| a["wait_seconds"].as_u64().unwrap_or(default);
         match tool {
+            "report_pr" if builder => bail!("report_pr is not yet available"),
+            "report_pr" => bail!("only a self-improvement builder reports a PR"),
             "whoami" => Ok(json!({
                 "name": me.name, "role": me.role, "group": me.group_name, "cwd": me.cwd, "ticket": me.ticket, "task": me.task
             })),
@@ -894,19 +950,34 @@ impl Server {
         let tool = a["tool_name"].as_str().unwrap_or("");
         let input = a["input"].clone();
         let allow = json!({ "behavior": "allow", "updatedInput": input });
-        let cwd = self.engine.agent(me).map(|a| a.cwd).unwrap_or_default();
-        if self
-            .engine
-            .cfg
-            .permissions
-            .auto_allow
-            .iter()
-            .any(|p| allows(p, tool, &input, &cwd))
+        let agent = self.engine.agent(me).ok();
+        let cwd = agent.as_ref().map(|a| a.cwd.clone()).unwrap_or_default();
+        // A builder works unattended inside its worktree; anything else comes
+        // to you, whatever `permissions.auto_allow` says.
+        if agent
+            .as_ref()
+            .is_some_and(|a| a.stage == crate::self_improve::STAGE)
         {
-            return Ok(allow);
-        }
-        if let Some(answer) = crate::datadog::approve(&self.engine.cfg, tool, &input) {
-            return Ok(answer);
+            let inside = std::path::Path::new(&cwd)
+                .canonicalize()
+                .is_ok_and(|root| crate::self_improve::inside_worktree(tool, &input, &root));
+            if inside {
+                return Ok(allow);
+            }
+        } else {
+            if self
+                .engine
+                .cfg
+                .permissions
+                .auto_allow
+                .iter()
+                .any(|p| allows(p, tool, &input, &cwd))
+            {
+                return Ok(allow);
+            }
+            if let Some(answer) = crate::datadog::approve(&self.engine.cfg, tool, &input) {
+                return Ok(answer);
+            }
         }
         let summary = ["command", "file_path", "url", "pattern"]
             .iter()
@@ -1302,6 +1373,121 @@ mod tests {
         assert_eq!(ask("/scratch/a.txt"), "allow");
         // Anywhere else still asks you (and times out here).
         assert_eq!(ask("/etc/a.txt"), "deny");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A builder (`self-b`) and a solo agent (`api`), both in `wt`.
+    fn builder_server(case: &str, cfg: Config) -> (std::path::PathBuf, Store, Engine) {
+        let dir = std::env::temp_dir().join(format!("drovr-mcp-{case}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("wt")).unwrap();
+        let wt = dir.join("wt").display().to_string();
+        let store = Store::open(&dir.join("t.db")).unwrap();
+        for (name, stage) in [("self-b", crate::self_improve::STAGE), ("api", "")] {
+            store
+                .add_agent(&Agent {
+                    name: name.into(),
+                    role: "solo".into(),
+                    stage: stage.into(),
+                    cwd: wt.clone(),
+                    ..Agent::default()
+                })
+                .unwrap();
+        }
+        let engine = Engine::with(Store::open(&dir.join("t.db")).unwrap(), cfg, "drovr".into());
+        (dir, store, engine)
+    }
+
+    #[test]
+    fn builder_sees_only_its_tools() {
+        let mut cfg = Config::default();
+        cfg.workflow.enabled = true;
+        let (dir, _store, engine) = builder_server("btools", cfg.clone());
+        let names = |me: &str| -> Vec<String> {
+            let e = Engine::with(
+                Store::open(&dir.join("t.db")).unwrap(),
+                cfg.clone(),
+                "drovr".into(),
+            );
+            let r = Server::new(e, me.into())
+                .handle(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+                .unwrap();
+            r["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let mut want: Vec<&str> = crate::self_improve::BUILDER_TOOLS
+            .iter()
+            .copied()
+            .filter(|t| *t != "approve")
+            .collect();
+        want.sort();
+        let mut got = names("self-b");
+        got.sort();
+        assert_eq!(got, want);
+        let others = names("api");
+        assert!(!others.iter().any(|t| t == "report_pr"), "{others:?}");
+        assert!(others.iter().any(|t| t == "spawn_worker"), "{others:?}");
+
+        let builder = Server::new(engine, "self-b".into());
+        let err = builder
+            .call("report_pr", &json!({ "url": "x" }))
+            .unwrap_err();
+        assert!(err.to_string().contains("not yet"), "{err}");
+        for tool in ["send_message", "spawn_worker", "propose_command", "whoami"] {
+            let err = builder.call(tool, &json!({})).unwrap_err();
+            assert!(err.to_string().contains("isn't one of"), "{tool}: {err}");
+        }
+        builder
+            .call("set_status", &json!({ "status": "building" }))
+            .unwrap();
+        let api = Server::new(
+            Engine::with(Store::open(&dir.join("t.db")).unwrap(), cfg, "drovr".into()),
+            "api".into(),
+        );
+        assert!(api.call("report_pr", &json!({ "url": "x" })).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn approve_allows_inside_the_worktree() {
+        let mut cfg = Config::default();
+        cfg.permissions.wait_seconds = 0;
+        cfg.permissions.auto_allow = vec!["Bash".into()];
+        let (dir, store, engine) = builder_server("bapprove", cfg);
+        let server = |me: &str| {
+            Server::new(
+                Engine::with(
+                    Store::open(&dir.join("t.db")).unwrap(),
+                    engine.cfg.clone(),
+                    "drovr".into(),
+                ),
+                me.into(),
+            )
+        };
+        let items = || store.items(None, 100).unwrap().len();
+        let ask = |me: &str, command: &str| {
+            server(me)
+                .call(
+                    "approve",
+                    &json!({ "tool_name": "Bash", "input": { "command": command } }),
+                )
+                .unwrap()["behavior"]
+                .clone()
+        };
+        let cases = [
+            ("self-b", "cargo test", "allow", 0),
+            ("self-b", "cd .. && ls", "deny", 1),
+            ("api", "cd .. && ls", "allow", 0),
+        ];
+        for (me, command, want, asked) in cases {
+            let before = items();
+            assert_eq!(ask(me, command), want, "{me}: {command}");
+            assert_eq!(items() - before, asked, "{me}: {command}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

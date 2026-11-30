@@ -118,6 +118,11 @@ pub trait Harness: Sync {
 
     // -- building the command -------------------------------------------------
 
+    /// The CLI a headless run starts.
+    fn headless_command(&self, run: &Run) -> String {
+        self.command(run.cfg).to_string()
+    }
+
     /// Arguments for a headless run, which reads its prompt from stdin and
     /// writes JSON lines to stdout.
     fn headless_args(&self, run: &Run) -> Result<Vec<String>>;
@@ -537,6 +542,65 @@ mod tests {
             serde_json::json!([format!("Edit(/{}/**)", real.display())])
         );
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn the_builder_runs_clean() {
+        use crate::harness::testing::with_config;
+        let mut cfg = Config::default();
+        cfg.claude.command = "wrapper.sh".into();
+        cfg.claude.extra_args = vec!["--work-flag".into()];
+        cfg.defaults.permission_mode = "acceptEdits".into();
+        cfg.defaults.max_budget_usd = 50.0;
+        cfg.defaults.model = "work-model".into();
+        cfg.memory.dir = "/work/memory".into();
+        cfg.stages
+            .models
+            .insert(crate::self_improve::STAGE.into(), "retro-picked".into());
+        let builder = Agent {
+            stage: crate::self_improve::STAGE.into(),
+            role: "pr-reviewer".into(),
+            model: "retro-picked".into(),
+            ..agent("s1")
+        };
+        let flag = |args: &[String], name: &str| {
+            args.iter()
+                .position(|a| a == name)
+                .map(|i| args[i + 1].clone())
+        };
+        let run = |cfg: Config| {
+            with_config(&builder, Session::New, cfg, |r| {
+                (
+                    CLAUDE.headless_command(r),
+                    CLAUDE.headless_args(r).unwrap(),
+                    CLAUDE.attach_command(r).is_err(),
+                )
+            })
+        };
+        let (command, args, no_attach) = run(cfg.clone());
+        assert_eq!(command, "claude");
+        assert!(no_attach);
+        assert_eq!(flag(&args, "--max-budget-usd").as_deref(), Some("10"));
+        assert_eq!(flag(&args, "--permission-mode").as_deref(), Some("default"));
+        assert_eq!(
+            flag(&args, "--permission-prompt-tool").as_deref(),
+            Some("mcp__drovr__approve")
+        );
+        assert_eq!(flag(&args, "--model"), None);
+        for absent in ["--work-flag", "--settings", "--setting-sources"] {
+            assert!(!args.iter().any(|a| a == absent), "{absent}: {args:?}");
+        }
+        assert_eq!(flag(&args, "--session-id").as_deref(), Some("s1"));
+        assert!(args.iter().any(|a| a == "--mcp-config"), "{args:?}");
+
+        cfg.self_improve.model = "claude-personal".into();
+        let (_, args, _) = run(cfg);
+        assert_eq!(flag(&args, "--model").as_deref(), Some("claude-personal"));
+
+        let other = with_config(&agent("s1"), Session::New, Config::default(), |r| {
+            CLAUDE.headless_command(r)
+        });
+        assert_eq!(other, Config::default().claude.command);
     }
 
     #[test]

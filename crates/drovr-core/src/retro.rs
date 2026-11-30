@@ -63,7 +63,8 @@ pub struct Proposal {
     /// `{"code": {"title": …, "spec": …}}`, or `{}` for a change you make
     /// yourself.
     pub change: Value,
-    /// `pending`, `approved` or `dismissed`.
+    /// `pending`, `approved` or `dismissed`; a `drovr_change` then moves to
+    /// `building`, and on to `pr_opened` or `failed`.
     pub status: String,
     /// What approving it did.
     pub result: String,
@@ -548,24 +549,26 @@ Then publish a short report with `publish_report` (title "Retro: {tickets}"): wh
             .into_iter()
             .find(|p| p.id == id)
             .ok_or_else(|| anyhow!("no proposal {id}"))?;
-        if p.status != "pending" {
-            bail!("proposal {id} was already {}", p.status);
+        let code = p.kind == "drovr_change";
+        match p.status.as_str() {
+            "pending" => {}
+            // A failed build can be tried again, on a new branch.
+            "failed" if code => {}
+            "building" => bail!("proposal {id} is already building"),
+            other => bail!("proposal {id} was already {other}"),
         }
         let result = if approve {
             check_proposal(&self.cfg, &p)?;
-            self.apply(&p)?
+            self.apply(&dir, &p)?
         } else {
             String::new()
         };
+        // A builder writes its own states as it starts.
+        if approve && code {
+            return Ok(result);
+        }
         let status = if approve { "approved" } else { "dismissed" };
-        let line =
-            json!({ "id": id, "status": status, "result": result, "ts": crate::store::now() });
-        use std::io::Write;
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.join("decisions.jsonl"))?
-            .write_all(format!("{line}\n").as_bytes())?;
+        append_decision(&dir, id, status, &result)?;
         for t in &meta.tickets {
             self.record_ticket(
                 t,
@@ -576,7 +579,7 @@ Then publish a short report with `publish_report` (title "Retro: {tickets}"): wh
         Ok(result)
     }
 
-    fn apply(&self, p: &Proposal) -> Result<String> {
+    fn apply(&self, dir: &Path, p: &Proposal) -> Result<String> {
         let change = &p.change;
         match p.kind.as_str() {
             "skill_link" | "skill_unlink" => {
@@ -591,7 +594,11 @@ Then publish a short report with `publish_report` (title "Retro: {tickets}"): wh
                     s["content"].as_str().unwrap_or(""),
                 )
             }
-            "drovr_change" => bail!("drovr changes aren't built yet"),
+            "drovr_change" => {
+                let agent =
+                    crate::self_improve::start_builder(self, self.keychain.as_ref(), dir, p)?;
+                Ok(format!("Started {} in {}", agent.name, agent.cwd))
+            }
             _ => match change.get("config") {
                 Some(c) => set_config(c["key"].as_str().unwrap_or(""), &c["value"]),
                 None => Ok("Noted; this one is yours to carry out.".into()),
@@ -702,7 +709,20 @@ fn earlier_decisions(retros: &[Retro]) -> String {
     }
 }
 
-fn read_meta(dir: &Path) -> Result<Retro> {
+/// Adds a decision to a retro's `decisions.jsonl`; the last line about a
+/// proposal is its status.
+pub(crate) fn append_decision(dir: &Path, id: &str, status: &str, result: &str) -> Result<()> {
+    use std::io::Write;
+    let line = json!({ "id": id, "status": status, "result": result, "ts": crate::store::now() });
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("decisions.jsonl"))?
+        .write_all(format!("{}\n", ledger::redact(&line.to_string())).as_bytes())?;
+    Ok(())
+}
+
+pub(crate) fn read_meta(dir: &Path) -> Result<Retro> {
     let text = std::fs::read_to_string(dir.join("retro.json"))?;
     let mut r: Retro = serde_json::from_str(&text)?;
     r.dir = dir.display().to_string();
@@ -2057,5 +2077,91 @@ mod tests {
         let text = std::fs::read_to_string(&from).unwrap();
         assert_eq!(crate::skills::links(&text), ["a", "b", "c"]);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn decide_drovr_change_states() {
+        use crate::self_improve::testing::*;
+        use std::sync::Arc;
+        let (src, _origin) = Tmp::with_origin();
+        let scratch = Tmp::new();
+        let Some(cfg) = builder_config(&src, &scratch) else {
+            return;
+        };
+        let list = [
+            code_proposal("p1", "fix: decide states"),
+            code_proposal("p2", "fix: decide states missing"),
+        ];
+        let rdir = retro_with(&cfg, &list);
+        let d = rdir.display().to_string();
+        let db = scratch.0.join("t.db");
+        let engine = |key: Option<&str>| {
+            Engine::with(
+                crate::store::Store::open(&db).unwrap(),
+                cfg.clone(),
+                "drovr".into(),
+            )
+            .with_keychain(Arc::new(FakeKeychain(key.map(String::from))))
+        };
+        let e = engine(Some("sk-ant-test"));
+        let status = |id: &str| {
+            proposals(&rdir)
+                .into_iter()
+                .find(|p| p.id == id)
+                .unwrap()
+                .status
+        };
+
+        let err = engine(None)
+            .decide_proposal(&d, "p2", true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("personal key"), "{err}");
+        assert_eq!(status("p2"), "pending");
+
+        let started = e.decide_proposal(&d, "p1", true).unwrap();
+        assert!(started.contains("self-decide-states"), "{started}");
+        assert_eq!(states(&rdir), ["approved", "building"]);
+        let builders = |e: &Engine| -> Vec<crate::store::Agent> {
+            e.store
+                .agents(None)
+                .unwrap()
+                .into_iter()
+                .filter(|a| a.stage == crate::self_improve::STAGE)
+                .collect()
+        };
+        assert_eq!(builders(&e).len(), 1);
+
+        let err = e.decide_proposal(&d, "p1", true).unwrap_err().to_string();
+        assert!(err.contains("already building"), "{err}");
+
+        crate::self_improve::set_state(
+            &e,
+            &crate::self_improve::BuildMeta {
+                retro_dir: d.clone(),
+                proposal: "p1".into(),
+                ..Default::default()
+            },
+            "failed",
+            "the run stopped",
+        )
+        .unwrap();
+        assert_eq!(status("p1"), "failed");
+        e.decide_proposal(&d, "p1", true).unwrap();
+        assert_eq!(status("p1"), "building");
+        let mut branches: Vec<String> = builders(&e)
+            .iter()
+            .map(|a| run_git(Path::new(&a.cwd), &["branch", "--show-current"]))
+            .collect();
+        branches.sort();
+        assert_eq!(branches.len(), 2);
+        assert_eq!(branches[0], "fix/decide-states");
+        assert!(
+            branches[1].starts_with("fix/decide-states-"),
+            "{branches:?}"
+        );
+        for a in builders(&e) {
+            run_git(&src.0, &["worktree", "remove", "--force", &a.cwd]);
+        }
     }
 }

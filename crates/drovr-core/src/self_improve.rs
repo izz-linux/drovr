@@ -1,10 +1,14 @@
 //! The personal profile the self-improvement builder runs under: its Keychain
-//! entry, the setup check, PR branch names, and what it may touch.
+//! entry, the setup check, PR branch names, what it may touch, and starting
+//! it in its own worktree.
 
 use crate::config::{expand_tilde, Config};
+use crate::engine::{Engine, NewAgent};
+use crate::retro::Proposal;
+use crate::store::Agent;
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
@@ -72,12 +76,38 @@ pub struct Setup {
     pub missing: Vec<String>,
 }
 
+/// `git -C <dir>`. Unit tests run it with their own global config, never yours.
+fn git(dir: &Path) -> Command {
+    let mut c = Command::new("git");
+    c.arg("-C").arg(dir);
+    #[cfg(test)]
+    c.env("GIT_CONFIG_GLOBAL", testing::git_global())
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    c
+}
+
+/// Runs git in `dir`, failing with what it said.
+fn git_in(dir: &Path, args: &[&str]) -> Result<String> {
+    let out = git(dir)
+        .args(args)
+        .output()
+        .map_err(|e| anyhow!("couldn't run git: {e}"))?;
+    if !out.status.success() {
+        bail!(
+            "git {} failed: {}",
+            args.first().unwrap_or(&""),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
 fn is_git_repo(dir: &str) -> bool {
     if dir.trim().is_empty() {
         return false;
     }
-    Command::new("git")
-        .args(["-C", &expand_tilde(dir), "rev-parse", "--git-dir"])
+    git(Path::new(&expand_tilde(dir)))
+        .args(["rev-parse", "--git-dir"])
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)
@@ -147,6 +177,216 @@ pub fn branch_for(title: &str, _now: f64) -> Result<String> {
 /// `branch` with the unix time on the end, for when the name is taken.
 pub fn suffixed(branch: &str, now: f64) -> String {
     format!("{branch}-{}", now as u64)
+}
+
+/// The drovr MCP tools a builder has. `approve` is its permission prompt,
+/// so it isn't listed to the agent.
+pub const BUILDER_TOOLS: &[&str] = &[
+    "ask_human",
+    "set_status",
+    "report_pr",
+    "report_done",
+    "approve",
+];
+
+/// What drovr keeps about a builder, in `<agent_dir>/self_improve.json`.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
+#[serde(default)]
+pub struct BuildMeta {
+    pub retro_dir: String,
+    pub proposal: String,
+    pub worktree: String,
+    pub branch: String,
+    pub pr: String,
+}
+
+const META_FILE: &str = "self_improve.json";
+const NAME_MAX: usize = 40;
+
+/// The builder's environment: the personal key, read now, and its own
+/// Claude Code config folder.
+pub fn builder_env(cfg: &Config, kc: &dyn Keychain) -> Result<Vec<(String, String)>> {
+    let key = kc.get()?;
+    if key.trim().is_empty() {
+        bail!("the personal key in the Keychain is empty");
+    }
+    let dir = expand_tilde(cfg.self_improve.claude_config_dir.trim());
+    if dir.is_empty() {
+        bail!("self_improve.claude_config_dir is empty");
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| anyhow!("couldn't create {dir}: {e}"))?;
+    Ok(vec![
+        ("ANTHROPIC_API_KEY".into(), key),
+        ("CLAUDE_CONFIG_DIR".into(), dir),
+    ])
+}
+
+/// `self-<tail>`, cut to fit, with `-2`, `-3`… when it's taken.
+fn builder_name(engine: &Engine, tail: &str) -> Result<String> {
+    let base = format!("self-{tail}");
+    let fit = |max: usize| {
+        base[..base.len().min(max)]
+            .trim_end_matches('-')
+            .to_string()
+    };
+    let mut name = fit(NAME_MAX);
+    let mut n = 2;
+    while engine.store.agent(&name)?.is_some() {
+        let suffix = format!("-{n}");
+        name = format!("{}{suffix}", fit(NAME_MAX - suffix.len()));
+        n += 1;
+    }
+    Ok(name)
+}
+
+/// Moves a `drovr_change` proposal to `status`: a line in its retro's
+/// `decisions.jsonl`, and `proposal_<status>` in its tickets' records.
+pub fn set_state(engine: &Engine, meta: &BuildMeta, status: &str, result: &str) -> Result<()> {
+    let dir = Path::new(&meta.retro_dir);
+    let retro = crate::retro::read_meta(dir)?;
+    crate::retro::append_decision(dir, &meta.proposal, status, result)?;
+    for t in &retro.tickets {
+        engine.record_ticket(
+            t,
+            &format!("proposal_{status}"),
+            json!({
+                "id": meta.proposal,
+                "proposal_kind": "drovr_change",
+                "result": result,
+                "branch": meta.branch,
+                "by": "drovr",
+            }),
+        );
+    }
+    Ok(())
+}
+
+/// Starts a builder for an approved `drovr_change`: a worktree of drovr's
+/// source on a new branch, with signing set up there, and the agent in it.
+/// If any step fails, nothing is left behind and the proposal keeps its
+/// status.
+pub fn start_builder(
+    engine: &Engine,
+    kc: &dyn Keychain,
+    retro_dir: &Path,
+    p: &Proposal,
+) -> Result<Agent> {
+    let cfg = &engine.cfg;
+    let s = setup(cfg, kc);
+    if !s.ok {
+        bail!("self-improvement isn't set up: {}", s.missing.join("; "));
+    }
+    let title = p.change["code"]["title"].as_str().unwrap_or("").trim();
+    let src = PathBuf::from(expand_tilde(cfg.self_improve.source_dir.trim()));
+    let now = crate::store::now();
+    let mut branch = branch_for(title, now)?;
+    git_in(&src, &["fetch", "origin", "main"])?;
+    if branch_taken(&src, &branch) {
+        branch = suffixed(&branch, now);
+    }
+    let worktree = crate::config::home()
+        .join("self-improve")
+        .join("worktrees")
+        .join(branch.replace('/', "-"));
+    std::fs::create_dir_all(worktree.parent().unwrap_or(&worktree))?;
+    let wt = worktree.display().to_string();
+    git_in(
+        &src,
+        &["worktree", "add", &wt, "-b", &branch, "origin/main"],
+    )?;
+    let meta = BuildMeta {
+        retro_dir: retro_dir.display().to_string(),
+        proposal: p.id.clone(),
+        worktree: wt.clone(),
+        branch: branch.clone(),
+        pr: String::new(),
+    };
+    spawn_builder(engine, &src, &meta, p).inspect_err(|_| {
+        let _ = git_in(&src, &["worktree", "remove", "--force", &wt]);
+        let _ = git_in(&src, &["branch", "-D", &branch]);
+    })
+}
+
+fn branch_taken(src: &Path, branch: &str) -> bool {
+    [
+        format!("refs/heads/{branch}"),
+        format!("refs/remotes/origin/{branch}"),
+    ]
+    .iter()
+    .any(|r| git_in(src, &["rev-parse", "--verify", "--quiet", r]).is_ok())
+}
+
+/// The builder's git identity, set in its worktree only, and a test
+/// signature to show the key works.
+fn set_up_signing(cfg: &Config, src: &Path, wt: &Path) -> Result<()> {
+    let si = &cfg.self_improve;
+    let key = match si.signing_format.as_str() {
+        "ssh" => expand_tilde(si.signing_key.trim()),
+        _ => si.signing_key.trim().to_string(),
+    };
+    git_in(src, &["config", "extensions.worktreeConfig", "true"])?;
+    for (k, v) in [
+        ("user.email", si.git_email.trim()),
+        ("user.signingkey", key.as_str()),
+        ("commit.gpgsign", "true"),
+        ("gpg.format", si.signing_format.as_str()),
+    ] {
+        git_in(wt, &["config", "--worktree", k, v])?;
+    }
+    let out = git(wt)
+        .args(["commit-tree", "-S", "HEAD^{tree}", "-m", "probe"])
+        .output()
+        .map_err(|e| anyhow!("couldn't run git: {e}"))?;
+    if !out.status.success() {
+        bail!(
+            "the signing key can't sign: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+fn spawn_builder(engine: &Engine, src: &Path, meta: &BuildMeta, p: &Proposal) -> Result<Agent> {
+    set_up_signing(&engine.cfg, src, Path::new(&meta.worktree))?;
+    let tail = meta
+        .branch
+        .split_once('/')
+        .map_or(meta.branch.as_str(), |(_, t)| t);
+    let name = builder_name(engine, tail)?;
+    let started = (|| {
+        std::fs::write(
+            engine.agent_dir(&name).join(META_FILE),
+            serde_json::to_string_pretty(meta)?,
+        )?;
+        let agent = engine.start_agent(NewAgent {
+            name: name.clone(),
+            role: "solo".into(),
+            backend: "headless".into(),
+            harness: "claude".into(),
+            cwd: meta.worktree.clone(),
+            task: task_text(p, &meta.branch),
+            stage: STAGE.into(),
+            model: engine.cfg.self_improve.model.clone(),
+            ..NewAgent::default()
+        })?;
+        let result = format!("Started {} on {}", agent.name, meta.branch);
+        set_state(engine, meta, "approved", &result)?;
+        set_state(engine, meta, "building", "")?;
+        Ok(agent)
+    })();
+    started.inspect_err(|_| {
+        let _ = engine.remove(&name);
+    })
+}
+
+fn task_text(p: &Proposal, branch: &str) -> String {
+    let code = &p.change["code"];
+    let title = code["title"].as_str().unwrap_or("").trim();
+    let spec = code["spec"].as_str().unwrap_or("").trim();
+    format!(
+        "# {}\n\n{spec}\n\n## How to build it\n\nYou're on branch `{branch}`, in a worktree of drovr's source.\n\n- Follow this repo's CLAUDE.md.\n- Write tests first. Run `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cd app && pnpm check` until they pass.\n- Commit with the title as a one-line message, no trailers: `{title}`. Push the branch with `git push -u origin {branch}`. Open a PR with `gh pr create` titled the same. Call `report_pr` with its URL, then `report_done`.\n",
+        p.title.trim()
+    )
 }
 
 /// `path` with symlinks resolved as far as it exists. `..` is refused outright,
@@ -599,12 +839,11 @@ pub fn inside_worktree(tool: &str, input: &Value, root: &Path) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod testing {
     use super::*;
-    use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    struct FakeKeychain(Option<String>);
+    pub struct FakeKeychain(pub Option<String>);
 
     impl Keychain for FakeKeychain {
         fn get(&self) -> Result<String> {
@@ -618,33 +857,65 @@ mod tests {
         }
     }
 
-    struct Tmp(PathBuf);
+    /// The global git config unit tests run git with, never yours.
+    pub fn git_global() -> PathBuf {
+        static PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        PATH.get_or_init(|| {
+            let path = std::env::temp_dir()
+                .join(format!("drovr-test-gitconfig-{}", std::process::id()));
+            std::fs::write(
+                &path,
+                "[user]\n\tname = drovr test\n\temail = test@example.com\n[commit]\n\tgpgsign = false\n[init]\n\tdefaultBranch = main\n",
+            )
+            .unwrap();
+            path
+        })
+        .clone()
+    }
+
+    pub fn run_git(dir: &Path, args: &[&str]) -> String {
+        let out = git(dir).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    pub struct Tmp(pub PathBuf);
 
     impl Tmp {
-        fn new() -> Tmp {
+        pub fn new() -> Tmp {
             static N: AtomicUsize = AtomicUsize::new(0);
             let dir = std::env::temp_dir().join(format!(
                 "drovr-self-improve-{}-{}",
                 std::process::id(),
                 N.fetch_add(1, Ordering::Relaxed)
             ));
+            let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             Tmp(dir.canonicalize().unwrap())
         }
 
-        fn repo() -> Tmp {
+        pub fn repo() -> Tmp {
             let t = Tmp::new();
-            let ok = Command::new("git")
-                .args(["init", "-q"])
-                .arg(&t.0)
-                .status()
-                .unwrap()
-                .success();
-            assert!(ok);
+            run_git(&t.0, &["init", "-q"]);
             t
         }
 
-        fn s(&self) -> String {
+        /// A checkout with one commit, whose `origin` is a local bare repo.
+        pub fn with_origin() -> (Tmp, Tmp) {
+            let origin = Tmp::new();
+            run_git(&origin.0, &["init", "-q", "--bare"]);
+            let src = Tmp::repo();
+            run_git(&src.0, &["commit", "-q", "--allow-empty", "-m", "init"]);
+            run_git(&src.0, &["remote", "add", "origin", &origin.s()]);
+            run_git(&src.0, &["push", "-q", "origin", "HEAD:main"]);
+            (src, origin)
+        }
+
+        pub fn s(&self) -> String {
             self.0.to_string_lossy().into_owned()
         }
     }
@@ -654,6 +925,88 @@ mod tests {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
+
+    /// A throwaway SSH signing key, or None (with a note) without ssh-keygen.
+    pub fn ssh_key(dir: &Path) -> Option<String> {
+        let key = dir.join("id_ed25519");
+        let made = Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(&key)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !made {
+            println!("note: ssh-keygen isn't available, so the signing rows are skipped");
+            return None;
+        }
+        Some(key.display().to_string())
+    }
+
+    pub fn code_proposal(id: &str, title: &str) -> crate::retro::Proposal {
+        crate::retro::Proposal {
+            id: id.into(),
+            kind: "drovr_change".into(),
+            title: title.into(),
+            why: "w".into(),
+            evidence: vec!["e".into()],
+            change: serde_json::json!({ "code": { "title": title, "spec": "Do the thing." } }),
+            status: "pending".into(),
+            ..Default::default()
+        }
+    }
+
+    /// A retro's folder on SRE-1 under the plans in `cfg`, holding `list`.
+    pub fn retro_with(cfg: &Config, list: &[crate::retro::Proposal]) -> PathBuf {
+        let dir = cfg.reports.path().join("retros").join("20261130-0300");
+        std::fs::create_dir_all(&dir).unwrap();
+        let meta = crate::retro::Retro {
+            tickets: vec!["SRE-1".into()],
+            ..Default::default()
+        };
+        std::fs::write(
+            dir.join("retro.json"),
+            serde_json::to_string(&meta).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("proposals.json"),
+            serde_json::to_string(list).unwrap(),
+        )
+        .unwrap();
+        crate::ledger::append(cfg, "", "SRE-1", &serde_json::json!({ "kind": "status" })).unwrap();
+        dir
+    }
+
+    /// The statuses written to a retro's `decisions.jsonl`, in order.
+    pub fn states(dir: &Path) -> Vec<String> {
+        std::fs::read_to_string(dir.join("decisions.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| {
+                let v: Value = serde_json::from_str(l).unwrap();
+                v["status"].as_str().unwrap().to_string()
+            })
+            .collect()
+    }
+
+    /// Everything the builder needs, with a throwaway key and config folder.
+    pub fn builder_config(src: &Tmp, scratch: &Tmp) -> Option<Config> {
+        let mut cfg = Config::default();
+        cfg.defaults.auto_wake = false;
+        cfg.workflow.enabled = true;
+        cfg.reports.dir = scratch.0.join("plans").display().to_string();
+        cfg.self_improve.source_dir = src.s();
+        cfg.self_improve.git_email = "me@example.com".into();
+        cfg.self_improve.signing_key = ssh_key(&scratch.0)?;
+        cfg.self_improve.claude_config_dir = scratch.0.join("claude").display().to_string();
+        Some(cfg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::*;
+    use super::*;
+    use crate::store::Store;
 
     fn configured(source_dir: &str) -> Config {
         let mut cfg = Config::default();
@@ -1069,5 +1422,161 @@ mod tests {
         for c in ["rm .git", "cp a g", "mv y .Git", "rm -rf ."] {
             assert!(!inside_worktree("Bash", &bash(c), &root.0), "{c}");
         }
+    }
+
+    #[test]
+    fn start_builder_sets_up_the_worktree() {
+        let (src, _origin) = Tmp::with_origin();
+        let scratch = Tmp::new();
+        let Some(mut cfg) = builder_config(&src, &scratch) else {
+            return;
+        };
+        // An agent's usual worktree isn't made for a builder.
+        cfg.defaults.worktrees = true;
+        let global = std::fs::read_to_string(git_global()).unwrap();
+        let p = code_proposal("p1", "feat: worktree setup");
+        let rdir = retro_with(&cfg, std::slice::from_ref(&p));
+        let db = scratch.0.join("t.db");
+        let kc = FakeKeychain(Some("sk-ant-test".into()));
+        let wt = crate::config::home().join("self-improve/worktrees/feat-worktree-setup");
+
+        let mut bogus = cfg.clone();
+        bogus.self_improve.signing_key = scratch.0.join("nope").display().to_string();
+        let cant_sign = Engine::with(Store::open(&db).unwrap(), bogus, "drovr".into());
+        let err = start_builder(&cant_sign, &kc, &rdir, &p)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("the signing key can't sign"), "{err}");
+        assert!(!wt.exists());
+        assert_eq!(
+            run_git(&src.0, &["branch", "--list", "feat/worktree-setup"]),
+            ""
+        );
+        assert!(states(&rdir).is_empty());
+
+        // The run can't start without the key: the agent and worktree go too.
+        let no_key = Engine::with(Store::open(&db).unwrap(), cfg.clone(), "drovr".into());
+        assert!(start_builder(&no_key, &kc, &rdir, &p).is_err());
+        assert!(!wt.exists());
+        assert!(no_key.store.agents(None).unwrap().is_empty());
+        assert!(!no_key
+            .agent_dir("self-worktree-setup")
+            .join(META_FILE)
+            .exists());
+        assert_eq!(
+            run_git(&src.0, &["branch", "--list", "feat/worktree-setup"]),
+            ""
+        );
+        assert!(states(&rdir).is_empty());
+
+        let engine = Engine::with(Store::open(&db).unwrap(), cfg.clone(), "drovr".into())
+            .with_keychain(std::sync::Arc::new(FakeKeychain(Some(
+                "sk-ant-test".into(),
+            ))));
+        let agent = start_builder(&engine, &kc, &rdir, &p).unwrap();
+        assert_eq!(agent.name, "self-worktree-setup");
+        assert_eq!(agent.stage, STAGE);
+        assert_eq!(agent.backend, "headless");
+        assert_eq!(agent.cwd, wt.display().to_string());
+        let in_wt = |args: &[&str]| run_git(&wt, args);
+        assert_eq!(in_wt(&["branch", "--show-current"]), "feat/worktree-setup");
+        assert_eq!(in_wt(&["config", "user.email"]), "me@example.com");
+        assert_eq!(
+            in_wt(&["config", "user.signingkey"]),
+            cfg.self_improve.signing_key
+        );
+        assert_eq!(in_wt(&["config", "commit.gpgsign"]), "true");
+        assert_eq!(in_wt(&["config", "gpg.format"]), "ssh");
+        assert_eq!(
+            run_git(&src.0, &["config", "user.email"]),
+            "test@example.com"
+        );
+        assert_eq!(std::fs::read_to_string(git_global()).unwrap(), global);
+        assert!(agent.task.contains("Do the thing."), "{}", agent.task);
+        assert!(agent.task.contains("report_pr"), "{}", agent.task);
+
+        let meta: BuildMeta = serde_json::from_str(
+            &std::fs::read_to_string(engine.agent_dir(&agent.name).join("self_improve.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                meta.proposal.as_str(),
+                meta.branch.as_str(),
+                meta.pr.as_str()
+            ),
+            ("p1", "feat/worktree-setup", "")
+        );
+        assert_eq!(meta.worktree, wt.display().to_string());
+        assert_eq!(meta.retro_dir, rdir.display().to_string());
+        assert_eq!(states(&rdir), ["approved", "building"]);
+        let kinds: Vec<String> = crate::ledger::timeline(&cfg, "SRE-1")
+            .iter()
+            .map(|e| e["kind"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(kinds, ["status", "proposal_approved", "proposal_building"]);
+        run_git(
+            &src.0,
+            &["worktree", "remove", "--force", &wt.display().to_string()],
+        );
+    }
+
+    #[test]
+    fn builder_names_are_unique() {
+        let scratch = Tmp::new();
+        let engine = Engine::with(
+            Store::open(&scratch.0.join("t.db")).unwrap(),
+            Config::default(),
+            "drovr".into(),
+        );
+        for name in ["self-x", "self-x-2"] {
+            engine
+                .store
+                .add_agent(&crate::store::Agent {
+                    name: name.into(),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let long = "a".repeat(40);
+        let cases = [("y", "self-y"), ("x", "self-x-3"), (long.as_str(), "")];
+        for (tail, want) in cases {
+            let got = builder_name(&engine, tail).unwrap();
+            if want.is_empty() {
+                assert!(crate::engine::valid_name(&got), "{got}");
+            } else {
+                assert_eq!(got, want);
+            }
+        }
+    }
+
+    #[test]
+    fn builder_env_sets_the_key_or_fails() {
+        let scratch = Tmp::new();
+        let dir = scratch.0.join("cfg/claude");
+        let mut cfg = Config::default();
+        cfg.self_improve.claude_config_dir = dir.display().to_string();
+        let cases = [
+            ("a key", Some("sk-ant-test"), true),
+            ("no key", None, false),
+            ("an empty key", Some(""), false),
+        ];
+        for (name, key, ok) in cases {
+            let got = builder_env(&cfg, &FakeKeychain(key.map(String::from)));
+            if ok {
+                assert_eq!(
+                    got.unwrap(),
+                    [
+                        ("ANTHROPIC_API_KEY".to_string(), "sk-ant-test".to_string()),
+                        ("CLAUDE_CONFIG_DIR".to_string(), dir.display().to_string()),
+                    ],
+                    "{name}"
+                );
+            } else {
+                assert!(got.is_err(), "{name}");
+            }
+        }
+        assert!(dir.is_dir());
     }
 }
