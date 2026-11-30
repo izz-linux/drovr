@@ -372,7 +372,7 @@ Then publish a short report with `publish_report` (title "Retro: {tickets}"): wh
             source = if source.is_empty() {
                 String::new()
             } else {
-                format!("drovr's source (read only): {source}\n")
+                format!("drovr's source (read only): {source}\nYou may read it, to see which config keys, watch rules, MCP tools and prompts already exist.\n")
             },
             size = size_line(&self.cfg),
             process_code = if source.is_empty() {
@@ -552,7 +552,8 @@ Then publish a short report with `publish_report` (title "Retro: {tickets}"): wh
             bail!("proposal {id} was already {}", p.status);
         }
         let result = if approve {
-            self.apply(&p.kind, &p.change)?
+            check_proposal(&self.cfg, &p)?;
+            self.apply(&p)?
         } else {
             String::new()
         };
@@ -575,27 +576,27 @@ Then publish a short report with `publish_report` (title "Retro: {tickets}"): wh
         Ok(result)
     }
 
-    fn apply(&self, kind: &str, change: &Value) -> Result<String> {
-        let add = kind != "skill_unlink";
-        if let Some(c) = change.get("config") {
-            let key = c["key"].as_str().unwrap_or("");
-            return set_config(key, &c["value"]);
+    fn apply(&self, p: &Proposal) -> Result<String> {
+        let change = &p.change;
+        match p.kind.as_str() {
+            "skill_link" | "skill_unlink" => {
+                self.apply_link(&change["link"], p.kind == "skill_link")
+            }
+            "skill_edit" | "new_skill" => {
+                let s = &change["skill"];
+                let dir = crate::config::expand_tilde(&self.cfg.retro.skills_dir);
+                write_skill(
+                    Path::new(&dir),
+                    s["name"].as_str().unwrap_or(""),
+                    s["content"].as_str().unwrap_or(""),
+                )
+            }
+            "drovr_change" => bail!("drovr changes aren't built yet"),
+            _ => match change.get("config") {
+                Some(c) => set_config(c["key"].as_str().unwrap_or(""), &c["value"]),
+                None => Ok("Noted; this one is yours to carry out.".into()),
+            },
         }
-        if let Some(s) = change.get("skill") {
-            let dir = crate::config::expand_tilde(&self.cfg.retro.skills_dir);
-            return write_skill(
-                Path::new(&dir),
-                s["name"].as_str().unwrap_or(""),
-                s["content"].as_str().unwrap_or(""),
-            );
-        }
-        if let Some(l) = change.get("link") {
-            return self.apply_link(l, add);
-        }
-        if change.get("code").is_some() {
-            bail!("drovr changes aren't built yet");
-        }
-        Ok("Noted; this one is yours to carry out.".into())
     }
 
     fn apply_link(&self, link: &Value, add: bool) -> Result<String> {
@@ -779,6 +780,22 @@ fn has_always_load(text: &str) -> bool {
 
 /// The checks on a whole proposal, beyond its change being well formed.
 fn check_proposal(cfg: &crate::config::Config, p: &Proposal) -> Result<()> {
+    let keys: Vec<&str> = p
+        .change
+        .as_object()
+        .map(|o| o.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    let shape_ok = match p.kind.as_str() {
+        "model" | "threshold" | "wake_rule" => keys == ["config"],
+        "process" => keys == ["config"] || keys.is_empty(),
+        "skill_edit" | "new_skill" => keys == ["skill"],
+        "skill_link" | "skill_unlink" => keys == ["link"],
+        "drovr_change" => keys == ["code"],
+        _ => false,
+    };
+    if !shape_ok {
+        bail!("a {} proposal's change has the wrong shape", p.kind);
+    }
     check_change(&p.change)?;
     let empty = p.change.is_null() || p.change.as_object().is_some_and(|o| o.is_empty());
     match p.kind.as_str() {
@@ -1856,6 +1873,34 @@ mod tests {
                 None,
             ),
             (
+                "process with a link",
+                &e,
+                prop("process", long, link("c", "/etc/hosts")),
+                Some("wrong shape"),
+            ),
+            (
+                "skill_link with a skill too",
+                &e,
+                prop(
+                    "skill_link",
+                    "",
+                    json!({ "link": { "skill": "c", "from": from }, "skill": { "name": "standing", "content": "x" } }),
+                ),
+                Some("wrong shape"),
+            ),
+            (
+                "process with a skill",
+                &e,
+                prop("process", long, standing("Rules.\n")),
+                Some("wrong shape"),
+            ),
+            (
+                "model with code",
+                &with_src,
+                prop("model", "", code("feat: x", "do it")),
+                Some("wrong shape"),
+            ),
+            (
                 "code bad title",
                 &with_src,
                 prop("drovr_change", "", code("Add a thing", "do it")),
@@ -1952,6 +1997,7 @@ mod tests {
             "/ 60000",
             "drovr_change",
             "drovr's source (read only): /src/drovr",
+            "which config keys, watch rules, MCP tools and prompts already exist",
             "skill_link",
             "skill_unlink",
         ] {
@@ -1962,5 +2008,54 @@ mod tests {
         assert!(!t.contains("drovr's source"), "{t}");
         assert!(!t.contains("/src/drovr"), "{t}");
         assert!(!t.contains("propose drovr_change instead"), "{t}");
+    }
+
+    #[test]
+    fn approving_rechecks_the_proposal() {
+        let (dir, e) = skills_fixture("recheck", "");
+        let from = e.cfg.defaults.instructions[0].clone();
+        let rdir = retros_dir(&e.cfg).join("20261129-0300");
+        std::fs::create_dir_all(&rdir).unwrap();
+        let meta = Retro {
+            tickets: vec!["SRE-1".into()],
+            ..Retro::default()
+        };
+        std::fs::write(
+            rdir.join("retro.json"),
+            serde_json::to_string(&meta).unwrap(),
+        )
+        .unwrap();
+        let mk = |id: &str, kind: &str, change: Value| Proposal {
+            id: id.into(),
+            kind: kind.into(),
+            title: "t".into(),
+            status: "pending".into(),
+            change,
+            ..Proposal::default()
+        };
+        let list = [
+            mk(
+                "p1",
+                "skill_link",
+                json!({ "link": { "skill": "c", "from": from } }),
+            ),
+            mk(
+                "p2",
+                "skill_edit",
+                json!({ "skill": { "name": "standing", "content": STANDING } }),
+            ),
+        ];
+        std::fs::write(
+            rdir.join("proposals.json"),
+            serde_json::to_string(&list).unwrap(),
+        )
+        .unwrap();
+        let d = rdir.display().to_string();
+        e.decide_proposal(&d, "p1", true).unwrap();
+        let err = e.decide_proposal(&d, "p2", true).unwrap_err().to_string();
+        assert!(err.contains("skill_link"), "{err}");
+        let text = std::fs::read_to_string(&from).unwrap();
+        assert_eq!(crate::skills::links(&text), ["a", "b", "c"]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
