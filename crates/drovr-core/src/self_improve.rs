@@ -204,9 +204,6 @@ const GIT_SUBS: &[&str] = &[
     "add",
     "commit",
     "restore",
-    "checkout",
-    "switch",
-    "branch",
     "rev-parse",
     "fetch",
     "push",
@@ -296,56 +293,80 @@ fn bundle_ok(arg: &str) -> bool {
         || rest.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
-/// The flags whose next argument is free text, such as a commit message.
-fn message_flags(cmd: &str, args: &[String]) -> &'static [&'static str] {
-    match (
-        cmd,
-        args.first().map(String::as_str),
-        args.get(1).map(String::as_str),
-    ) {
-        ("git", Some("commit"), _) => &["-m", "--message"],
-        ("gh", Some("pr"), Some("create")) => &["--title", "--body"],
-        _ => &[],
-    }
-}
-
-/// The message in `--title=text`, or in a glued `-mtext` for `git commit`.
-fn glued_message<'a>(arg: &'a str, flags: &[&str]) -> Option<&'a str> {
-    for f in flags {
-        if let Some(v) = arg.strip_prefix(&format!("{f}=")) {
-            return Some(v);
-        }
-        if *f == "-m" && !arg.starts_with("--") && arg.len() > 2 {
-            if let Some(v) = arg.strip_prefix("-m") {
-                return Some(v);
-            }
-        }
-    }
-    None
-}
-
 fn text_ok(text: &str) -> bool {
-    !text.contains("://") && !text.contains('~')
+    !text.starts_with('-') && !text.contains("://") && !text.contains('~')
+}
+
+fn name_ok(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with(['-', '.', '/'])
+        && !name.contains("..")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._/-".contains(c))
 }
 
 fn args_ok(cmd: &str, args: &[String], cwd: &Path, root: &Path) -> bool {
     let git = cmd == "git";
-    let flags = message_flags(cmd, args);
-    let commit = git && args.first().is_some_and(|s| s == "commit");
-    args.iter().enumerate().all(|(i, a)| {
-        if let Some(v) = glued_message(a, flags) {
-            return text_ok(v);
+    args.iter().all(|a| arg_ok(a, git, cwd, root))
+}
+
+/// `git commit -m <msg>`, `-am <msg>`, `--message <msg>` or `--message=<msg>`.
+fn commit_ok(args: &[String]) -> bool {
+    match args {
+        [flag, msg] if matches!(flag.as_str(), "-m" | "-am" | "--message") => text_ok(msg),
+        [one] => one.strip_prefix("--message=").is_some_and(text_ok),
+        _ => false,
+    }
+}
+
+/// `gh pr create` with a fixed set of flags, each at most once.
+fn pr_create_ok(args: &[String]) -> bool {
+    let mut seen: Vec<&str> = Vec::new();
+    let mut it = args.iter();
+    while let Some(flag) = it.next() {
+        let flag = flag.as_str();
+        if seen.contains(&flag) {
+            return false;
         }
-        let prev = i.checked_sub(1).map(|j| args[j].as_str());
-        let after_flag = prev.is_some_and(|p| {
-            flags.contains(&p)
-                || (commit && p.starts_with('-') && !p.starts_with("--") && p.ends_with('m'))
-        });
-        if after_flag {
-            return text_ok(a);
+        seen.push(flag);
+        match flag {
+            "--draft" | "--fill" => {}
+            "--title" | "--body" => match it.next() {
+                Some(v) if text_ok(v) => {}
+                _ => return false,
+            },
+            "--base" | "--head" => match it.next() {
+                Some(v) if name_ok(v) => {}
+                _ => return false,
+            },
+            _ => return false,
         }
-        arg_ok(a, git, cwd, root)
-    })
+    }
+    true
+}
+
+/// `gh pr view [<number or branch>] [--json <fields>] [--web]`.
+fn pr_view_ok(args: &[String]) -> bool {
+    let mut positional = false;
+    let (mut json, mut web) = (false, false);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--web" if !web => web = true,
+            "--json" if !json => match it.next() {
+                Some(f)
+                    if !f.is_empty() && f.chars().all(|c| c.is_ascii_alphabetic() || c == ',') =>
+                {
+                    json = true
+                }
+                _ => return false,
+            },
+            other if !other.starts_with('-') && !positional && name_ok(other) => positional = true,
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// `HEAD~1`, `main~3`: a `~` after a revision, followed only by digits.
@@ -375,31 +396,47 @@ fn arg_ok(arg: &str, git: bool, cwd: &Path, root: &Path) -> bool {
     })
 }
 
+const PUSH_PREFIXES: &[&str] = &[
+    "feat", "fix", "docs", "chore", "refactor", "test", "ci", "perf", "build",
+];
+
+/// `origin <name>` where the name is a Conventional Commit type branch.
 fn push_ok(args: &[String]) -> bool {
     let rest = match args {
         [flag, rest @ ..] if flag == "-u" || flag == "--set-upstream" => rest,
         rest => rest,
     };
-    match rest {
-        [remote, name] => {
-            remote == "origin"
-                && !name.starts_with('-')
-                && !name.contains(['+', ':'])
-                && !matches!(name.as_str(), "main" | "master" | "HEAD")
-                && !name.starts_with("refs/")
-        }
-        _ => false,
-    }
+    let [remote, name] = rest else {
+        return false;
+    };
+    let Some((prefix, tail)) = name.split_once('/') else {
+        return false;
+    };
+    remote == "origin"
+        && PUSH_PREFIXES.contains(&prefix)
+        && !tail.is_empty()
+        && !name.contains("..")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._/-".contains(c))
 }
 
 fn fetch_ok(args: &[String]) -> bool {
     match args {
         [] => true,
         [remote] => remote == "origin",
-        [remote, name] => {
-            remote == "origin" && !name.starts_with('-') && !name.contains(['+', ':'])
-        }
+        [remote, name] => remote == "origin" && name_ok(name),
         _ => false,
+    }
+}
+
+fn git_ok(sub: &str, rest: &[String]) -> bool {
+    match sub {
+        "commit" => commit_ok(rest),
+        "push" => push_ok(rest),
+        "fetch" => fetch_ok(rest),
+        "branch" => rest.is_empty() || rest == ["--show-current"],
+        _ => GIT_SUBS.contains(&sub),
     }
 }
 
@@ -407,11 +444,24 @@ fn segment_ok(tokens: &[String], cwd: &mut PathBuf, root: &Path) -> bool {
     let Some((cmd, args)) = tokens.split_first() else {
         return false;
     };
-    if !args_ok(cmd, args, cwd, root) {
-        return false;
-    }
     let sub = args.first().map(String::as_str).unwrap_or("");
+    let rest = args.get(1..).unwrap_or(&[]);
     match cmd.as_str() {
+        "git" => {
+            !args.iter().any(|a| {
+                a.starts_with("-C") || a.starts_with("--git-dir") || a.starts_with("--work-tree")
+            }) && git_ok(sub, rest)
+                && (matches!(sub, "commit" | "push") || args_ok(cmd, args, cwd, root))
+        }
+        "gh" => {
+            sub == "pr"
+                && match rest {
+                    [action, flags @ ..] if action == "create" => pr_create_ok(flags),
+                    [action, flags @ ..] if action == "view" => pr_view_ok(flags),
+                    _ => false,
+                }
+        }
+        _ if !args_ok(cmd, args, cwd, root) => false,
         "cargo" => CARGO_SUBS.contains(&sub),
         "pnpm" => PNPM_SUBS.contains(&sub),
         "cd" => match args {
@@ -423,24 +473,7 @@ fn segment_ok(tokens: &[String], cwd: &mut PathBuf, root: &Path) -> bool {
         },
         "find" => !args.iter().any(|a| FIND_DANGEROUS.contains(&a.as_str())),
         "rg" => !args.iter().any(|a| a.starts_with("--pre")),
-        c if PLAIN_CMDS.contains(&c) => true,
-        "git" => {
-            GIT_SUBS.contains(&sub)
-                && !args.iter().any(|a| {
-                    a.starts_with("-C")
-                        || a.starts_with("--git-dir")
-                        || a.starts_with("--work-tree")
-                })
-                && (sub != "push" || push_ok(&args[1..]))
-                && (sub != "fetch" || fetch_ok(&args[1..]))
-        }
-        "gh" => {
-            matches!(args, [pr, action, ..] if pr == "pr" && (action == "create" || action == "view"))
-                && !args[2..]
-                    .iter()
-                    .any(|a| a.starts_with("-R") || a.starts_with("--repo"))
-        }
-        _ => false,
+        c => PLAIN_CMDS.contains(&c),
     }
 }
 
@@ -699,17 +732,59 @@ mod tests {
             (bash("grep -rf/etc/passwd ."), false),
             (bash("rg -if/etc/passwd ."), false),
             (bash("grep -r -e \"a b\" ."), false),
-            (bash("git commit -a -m"), true),
+            (bash("git commit -F -m --file=/etc/passwd"), false),
+            (bash("git commit -Fm --file=/etc/passwd"), false),
+            (bash("git commit -cm --file=/etc/passwd"), false),
+            (bash("git commit -Sm --file=/etc/passwd"), false),
+            (bash("git commit -tm --file=/etc/passwd"), false),
+            (
+                bash("gh pr create --title --body --body-file=/etc/passwd"),
+                false,
+            ),
+            (bash("gh pr create --title --body -F/etc/passwd"), false),
+            (bash("git commit -Fm x"), false),
+            (bash("git commit -m -F"), false),
+            (bash("git commit --amend -m x"), false),
+            (bash("git commit -a -m"), false),
+            (bash("gh pr create --title \"a b\" --body-file x"), false),
+            (bash("gh pr create --title a --title b"), false),
+            (bash("gh pr create -t a"), false),
+            (bash("gh pr view 1 --repo o/r"), false),
+            (bash("gh pr view 1 2"), false),
+            (bash("gh pr list"), false),
+            (bash("git push origin @"), false),
+            (bash("git push origin heads/main"), false),
+            (bash("git push -u origin heads/master"), false),
+            (bash("git push origin refs/heads/main"), false),
+            (bash("git push origin feat/../main"), false),
+            (bash("git push origin feat/X"), false),
+            (bash("git checkout main"), false),
+            (bash("git branch -m x"), false),
+            (bash("git switch main"), false),
+            (bash("git commit -m\"feat: a b\""), false),
+            (bash("git commit -m \"feat: add x\""), true),
+            (bash("git commit -am \"fix: y\""), true),
+            (bash("git commit --message=\"fix: y\""), true),
+            (bash("git commit --message \"fix: y\""), true),
+            (bash("git push origin fix/a-b"), true),
+            (
+                bash("gh pr create --title \"feat: x\" --body \"y\" --base main"),
+                true,
+            ),
+            (bash("gh pr create --fill --draft --head feat/x"), true),
+            (bash("gh pr view 12 --json url"), true),
+            (bash("gh pr view feat/x --web"), true),
+            (bash("gh pr view"), true),
+            (bash("git branch --show-current"), true),
+            (bash("git branch"), true),
+            (bash("git restore a.rs"), true),
             (bash("git push origin main"), false),
             (bash("git push -u origin HEAD"), false),
             (bash("git fetch --all"), false),
             (bash("git fetch origin main --upload-pack=x"), false),
             (bash("git fetch origin"), true),
             (bash("git fetch origin feat/x"), true),
-            (bash("git commit -m\"feat: a b\""), true),
-            (bash("git commit -am \"feat: a b\""), true),
-            (bash("gh pr create --title=\"a b\" --body \"c d\""), true),
-            (bash("git commit --message=\"a b\""), true),
+            (bash("gh pr create --title=\"a b\" --body \"c d\""), false),
             (bash("git log -1"), true),
             (bash("cargo test --workspace"), true),
             (bash("cd app && pnpm check"), true),
