@@ -893,6 +893,19 @@ pnpm tauri:build:signed              # signed + notarized
 - **Release PR** (`.github/workflows/release-please.yml`): every push to `main` updates a release PR kept by [release-please](https://github.com/googleapis/release-please). It holds the next version, worked out from Conventional Commit messages (`fix:` bumps the patch, `feat:` the minor, `feat!:` or `BREAKING CHANGE:` the major, or the minor before 1.0), the new `CHANGELOG.md` entry, and that version in `tauri.conf.json`, `package.json`, the three `Cargo.toml` files, `Cargo.lock` and this README. Commits of other types (`docs:`, `chore:`, `ci:`) don't make a release on their own. The built-in token's PRs don't trigger CI, so the workflow starts CI on the release PR itself, which skips `check` there: the PR only bumps versions and the changelog, and everything in it was tested when it merged. The release build still compiles and verifies the app after the release PR merges.
 - **Releases** (`.github/workflows/release.yml`): merging the release PR tags it and creates the GitHub Release, then this workflow builds a signed, notarized `drovr.app` and `.dmg`, verifies them, and attaches the `.dmg` to that release. The release is titled `drovr-<version>`. It's the only way to release: pushing a `v*` tag by hand builds nothing, and a ruleset stops anyone moving or deleting one. The secrets it needs are listed in [docs/signing.md](docs/signing.md#releasing-from-ci).
 
+### Experimental builds
+
+`.github/workflows/experimental.yml` builds a signed, notarized `.dmg` of any branch and publishes it as a GitHub prerelease, so you can try a change before it merges. It doesn't touch release-please, `CHANGELOG.md` or `v*` tags.
+
+```sh
+gh workflow run experimental.yml -f branch=<branch>
+```
+
+- **Where it runs:** always from `main`, because the `release` environment only allows `main`. The `branch` input is only what gets built, and the build uses the exact commit the branch pointed at when the run started.
+- **Version:** `<base>-experimental.<run number>`, where `<base>` is the version in the branch's `tauri.conf.json`. It's stamped into the runner's checkout at build time and never committed. The app's bundle version (`CFBundleVersion`) is the run number.
+- **Tag and title:** the tag is `experimental-<base>.<run number>` and the release is titled `drovr <version> (<branch> @ <sha7>)`. The notes list the changes since the last `v*` tag reachable from the branch.
+- **Prerelease:** it's marked as a prerelease and is never "Latest". Nothing deletes old ones: remove a release and its tag by hand when you're done with it.
+
 ## Development
 
 ```
