@@ -1,6 +1,7 @@
 <script lang="ts">
-  import { api, ago, type Proposal, type Retro, type RetroTicket } from "#lib/api.ts";
+  import { api, ago, type Proposal, type Retro, type RetroTicket, type SelfImproveSetup, type SkillsOverview } from "#lib/api.ts";
   import { app, act, select, toast } from "#lib/state.svelte.ts";
+  import { md } from "#lib/md.ts";
   import Modal from "./Modal.svelte";
 
   // Retros you started, with their proposals: approve one (which applies
@@ -13,12 +14,21 @@
   let note = $state("");
   let showFinished = $state(false);
   let open = $state<Record<string, boolean>>({});
+  let setup = $state<SelfImproveSetup | null>(null);
+  let skills = $state<SkillsOverview | null>(null);
 
   async function load() {
     try { retros = await api.retros(); } catch {}
   }
+  // The Keychain and the skills folder change rarely, so they're read on
+  // opening and after each decision, not every few seconds.
+  function loadSelfImprove() {
+    api.selfImproveStatus().then((s) => (setup = s)).catch(() => (setup = null));
+    api.skillsOverview().then((s) => (skills = s)).catch(() => {});
+  }
   $effect(() => {
     load();
+    loadSelfImprove();
     const t = setInterval(load, 5000);
     return () => clearInterval(t);
   });
@@ -40,20 +50,46 @@
     const res = await act(() => api.decideProposal(r.dir, p.id, approve));
     if (res !== undefined && approve) toast(res || "Approved");
     load();
+    loadSelfImprove();
   }
 
+  // Skill links and drovr changes are approved one at a time.
+  const ONE_AT_A_TIME = ["skill_link", "skill_unlink", "drovr_change"];
+  const bulk = (r: Retro) => r.proposals.filter((p) => p.status === "pending" && !ONE_AT_A_TIME.includes(p.kind));
+  const skipped = (r: Retro) => r.proposals.filter((p) => p.status === "pending" && ONE_AT_A_TIME.includes(p.kind)).length;
+
   async function approveAll(r: Retro) {
-    for (const p of r.proposals.filter((p) => p.status === "pending")) {
+    const left = skipped(r);
+    for (const p of bulk(r)) {
       const ok = await act(() => api.decideProposal(r.dir, p.id, true));
       if (ok === undefined) break;
     }
+    if (left) toast(`Skipped ${left}: skill links and drovr changes are approved one at a time.`);
     load();
+    loadSelfImprove();
   }
+
+  const WARN_AT = 48_000;
+  const chars = (n: number) => n.toLocaleString();
+  const skillOf = (p: Proposal) => skills?.skills.find((s) => s.name === p.change?.link?.skill);
+  /** The standing size once this link or unlink is approved. */
+  function standingAfter(p: Proposal): number | null {
+    if (!skills) return null;
+    const s = skillOf(p);
+    const add = p.kind === "skill_link";
+    if (!s || s.linked === add) return skills.standing;
+    return skills.standing + (add ? s.chars : -s.chars);
+  }
+  const isLink = (p: Proposal) => p.kind === "skill_link" || p.kind === "skill_unlink";
+  const isCode = (p: Proposal) => p.kind === "drovr_change";
+  const decidable = (p: Proposal) => p.status === "pending" || (isCode(p) && p.status === "failed");
 
   const agentState = (name: string) => app.snap.agents.find((a) => a.name === name)?.state ?? "finished";
   const change = (p: Proposal) =>
     p.change?.config ? `${p.change.config.key} = ${JSON.stringify(p.change.config.value)}`
-    : p.change?.skill ? `skill ${p.change.skill.name}` : "a change you make yourself";
+    : p.change?.skill ? `skill ${p.change.skill.name}`
+    : p.change?.link ? `${p.kind === "skill_link" ? "link" : "unlink"} ${p.change.link.skill} in ${p.change.link.from}`
+    : p.change?.code ? `a pull request to drovr: ${p.change.code.title}` : "a change you make yourself";
   const LISTS: [RetroTicket["list"], string, string][] = [
     ["not_covered", "Not covered", "No retro has read these."],
     ["new_work", "New work", "Agents, PRs or reviews moved since the last retro, which is where the next one starts. Jira status and cleanup don't count."],
@@ -79,12 +115,13 @@
   const covered = (t: RetroTicket) => (t.retros.length ? `Retro ${t.retros.map(day).join(", ")}` : "Never in a retro");
   // A retro is finished once its agent has stopped and you've decided every
   // proposal; finished ones fold away under a toggle.
-  const isActive = (r: Retro) => agentState(r.agent) === "working" || r.proposals.some((p) => p.status === "pending");
+  const isActive = (r: Retro) =>
+    agentState(r.agent) === "working" || r.proposals.some((p) => ["pending", "building", "failed"].includes(p.status));
   const active = $derived(retros.filter(isActive));
   const finished = $derived(retros.filter((r) => !isActive(r)));
   const summary = (r: Retro) => {
     const n = (st: string) => r.proposals.filter((p) => p.status === st).length;
-    return r.proposals.length ? `${n("approved")} approved · ${n("dismissed")} dismissed` : "no proposals";
+    return r.proposals.length ? `${n("approved") + n("pr_opened")} approved · ${n("dismissed")} dismissed` : "no proposals";
   };
 </script>
 
@@ -93,33 +130,63 @@
     <h3 class="grow">Retros</h3>
     <button onclick={startDialog} title="Look back at tickets and get proposals to improve the process, skills and models">Retro…</button>
   </div>
+  {#if skills && skills.standing > WARN_AT}
+    <div class="warn small">Standing instructions take {chars(skills.standing)} / {chars(skills.cap)} characters, linked skills included. Past the cap, drovr leaves the rest out; unlink skills or move narrow rules into scoped ones.</div>
+  {/if}
   {#snippet card(r: Retro, finished: boolean)}
     {@const pending = r.proposals.filter((p) => p.status === "pending")}
+    {@const many = bulk(r)}
     <div class="retro">
       <div class="row">
         <strong class="grow">{r.tickets.join(", ")}</strong>
         <span class="muted small">{ago(r.started)} ago · <button class="link" onclick={() => select(r.agent)}>{r.agent}</button> {agentState(r.agent)}</span>
         {#if finished}<button class="ghost small" onclick={() => (open[r.dir] = !open[r.dir])}>{open[r.dir] ? "▾" : "▸"} {summary(r)}</button>{/if}
-        {#if pending.length > 1}<button onclick={() => approveAll(r)}>Approve all ({pending.length})</button>{/if}
+        {#if pending.length > 1 && many.length}
+          <button onclick={() => approveAll(r)} title={skipped(r) ? "Skill links and drovr changes are approved one at a time" : ""}>Approve all ({many.length}){skipped(r) ? `, skips ${skipped(r)}` : ""}</button>
+        {/if}
       </div>
       {#if !finished || open[r.dir]}
       {#if !r.proposals.length}<div class="muted small">No proposals yet{agentState(r.agent) === "working" ? "; it's still looking" : ""}.</div>{/if}
       {#each r.proposals as p (p.id)}
-        <div class="prop" class:done={p.status !== "pending"}>
+        {@const blocked = isCode(p) && !setup?.ok}
+        <div class="prop" class:done={!decidable(p) && p.status !== "building"}>
           <div class="row">
             <span class="pill">{p.kind.replace("_", " ")}</span>
             <strong class="grow">{p.title}</strong>
-            {#if p.status === "pending"}
-              <button class="primary" onclick={() => decide(r, p, true)}>Approve</button>
+            {#if decidable(p)}
+              {#if p.status === "failed"}<span class="pill bad" title={p.result}>failed</span>{/if}
+              <button class="primary" disabled={blocked} title={blocked ? "Finish setting up self-improvement first" : ""} onclick={() => decide(r, p, true)}>{p.status === "failed" ? "Approve again" : "Approve"}</button>
               <button class="ghost" onclick={() => decide(r, p, false)}>Dismiss</button>
+            {:else if isCode(p) && p.status === "building"}<span class="pill busy">building</span>
+            {:else if isCode(p) && p.status === "pr_opened"}<span class="pill good">pr opened</span>
             {:else}<span class="muted small">{p.status}</span>{/if}
           </div>
           {#if p.why}<div class="why">{p.why}</div>{/if}
-          <div class="muted small">Changes: <code>{change(p)}</code>{#if p.result} · {p.result}{/if}</div>
-          <button class="ghost small" onclick={() => (open[r.dir + p.id] = !open[r.dir + p.id])}>{open[r.dir + p.id] ? "▾" : "▸"} Evidence ({p.evidence.length}){p.change?.skill ? " and the skill" : ""}</button>
+          <div class="muted small">Changes: <code>{change(p)}</code>{#if p.result && !isCode(p)} · {p.result}{/if}</div>
+          {#if isLink(p)}
+            {@const s = skillOf(p)}
+            {@const after = standingAfter(p)}
+            <div class="muted small">
+              {#if s}{s.description || "No description"} · {chars(s.chars)} characters{:else}drovr has no skill {p.change?.link?.skill}{/if}
+              {#if p.status === "pending" && after !== null && skills} · <span class:over={after > WARN_AT}>standing after: {chars(after)} / {chars(skills.cap)}</span>{/if}
+            </div>
+          {/if}
+          {#if isCode(p) && p.status === "pr_opened" && p.result}
+            <div class="small">PR: <button class="link" onclick={() => api.openUrl(p.result)}>{p.result}</button></div>
+          {/if}
+          {#if isCode(p) && p.status === "failed" && p.result}<div class="small bad-text">Failed: {p.result}</div>{/if}
+          {#if blocked && decidable(p)}
+            <div class="small">
+              {#if setup}Before approving, set up self-improvement (Settings → Self-improvement):
+                <ul class="ev">{#each setup.missing as m}<li>{m}</li>{/each}</ul>
+              {:else}<span class="muted">drovr couldn't check the self-improvement setup.</span>{/if}
+            </div>
+          {/if}
+          <button class="ghost small" onclick={() => (open[r.dir + p.id] = !open[r.dir + p.id])}>{open[r.dir + p.id] ? "▾" : "▸"} Evidence ({p.evidence.length}){p.change?.skill ? " and the skill" : p.change?.code ? " and the spec" : ""}</button>
           {#if open[r.dir + p.id]}
             <ul class="ev">{#each p.evidence as e}<li>{e}</li>{/each}</ul>
             {#if p.change?.skill}<pre>{p.change.skill.content}</pre>{/if}
+            {#if p.change?.code}<div class="md spec">{@html md(p.change.code.spec ?? "")}</div>{/if}
           {/if}
         </div>
       {/each}
@@ -172,6 +239,12 @@
   .small { font-size: 11px; }
   .link { background: none; border: none; padding: 0; color: var(--accent); font-size: 11px; }
   .ev { margin: 4px 0 4px 18px; font-size: 12px; }
+  .warn { color: var(--yellow); border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; margin: 6px 0; background: color-mix(in srgb, var(--yellow) 10%, transparent); }
+  .over { color: var(--yellow); }
+  .pill.good { color: var(--green); }
+  .pill.busy { color: var(--accent); }
+  .pill.bad, .bad-text { color: var(--red); }
+  .spec { font-size: 13px; max-height: 360px; overflow: auto; background: var(--bg); padding: 6px 8px; border-radius: 4px; }
   pre { font-family: var(--mono); font-size: 12px; white-space: pre-wrap; max-height: 260px; overflow: auto; background: var(--bg); padding: 6px; border-radius: 4px; }
   .picks { max-height: 260px; overflow: auto; margin: 8px 0; }
   .lists { flex-wrap: wrap; gap: 6px; margin: 8px 0 4px; }

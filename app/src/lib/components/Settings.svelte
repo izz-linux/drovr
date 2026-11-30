@@ -1,12 +1,38 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
-  import { api, type CliStatus, type LoginPathInfo, type RemoteInfo } from "#lib/api.ts";
+  import { api, type CliStatus, type LoginPathInfo, type RemoteInfo, type SelfImproveConfig, type SelfImproveSetup, type SkillsOverview } from "#lib/api.ts";
   import { app, act, toast } from "#lib/state.svelte.ts";
   import { theme, setTheme } from "#lib/theme.svelte.ts";
   import { THEME_SETTINGS, isThemeSetting } from "#lib/themes.ts";
 
-  let info = $state<{ path: string; home: string; text: string; effective: string } | null>(null);
+  let info = $state<{ path: string; home: string; text: string; effective: string; self_improve: SelfImproveConfig } | null>(null);
   let text = $state("");
+
+  // The personal key goes to the Keychain; drovr only ever says whether one is set.
+  let setup = $state<SelfImproveSetup | null>(null);
+  let skills = $state<SkillsOverview | null>(null);
+  let key = $state("");
+  let savingKey = $state(false);
+  // `setup` names a missing key with these words; a test in lib.rs holds it to that.
+  const keySet = $derived(setup ? !setup.missing.some((m) => m.includes("personal key")) : null);
+  function loadSelfImprove() {
+    api.selfImproveStatus().then((s) => (setup = s)).catch(() => (setup = null));
+    api.skillsOverview().then((s) => (skills = s)).catch(() => {});
+  }
+  async function saveKey() {
+    savingKey = true;
+    try {
+      await act(() => api.setPersonalKey(key), "Saved to the Keychain.");
+    } finally {
+      key = "";
+      savingKey = false;
+      loadSelfImprove();
+    }
+  }
+  const SELF_IMPROVE_KEYS: (keyof SelfImproveConfig)[] = [
+    "source_dir", "model", "max_budget_usd", "git_email", "signing_key", "signing_format", "claude_config_dir",
+  ];
+  const shown = (v: string | number) => (v === "" ? "(empty)" : String(v));
 
   let remote = $state<RemoteInfo | null>(null);
   let showQr = $state(false);
@@ -52,6 +78,7 @@
   async function load() {
     loadCli();
     loadPath();
+    loadSelfImprove();
     api.remoteInfo().then((r) => (remote = r)).catch(() => {});
     try {
       info = await api.configInfo();
@@ -138,6 +165,39 @@
     </div>
     <p class="muted">Archives plans whose newest file is older than <code>reports.archive_after_days</code> and removes resolved Inbox items older than <code>inbox.keep_days</code> (0 = off). Also runs daily.</p>
   </div>
+  <div class="self-improve">
+    <label for="personal-key">Self-improvement</label>
+    <p class="muted">An approved <code>drovr_change</code> is built on your personal key, apart from your work login. Set these under <code>[self_improve]</code> in your config.toml below.</p>
+    {#if info}
+      <dl class="kv">
+        {#each SELF_IMPROVE_KEYS as k}<dt><code>{k}</code></dt><dd class:muted={info.self_improve[k] === ""}>{shown(info.self_improve[k])}</dd>{/each}
+      </dl>
+    {/if}
+    <div class="row">
+      <input id="personal-key" type="password" autocomplete="off" spellcheck="false" placeholder="Personal Anthropic API key" bind:value={key}
+        onkeydown={(e) => e.key === "Enter" && key.trim() && !savingKey && saveKey()} />
+      <button onclick={saveKey} disabled={!key.trim() || savingKey}>{savingKey ? "Saving…" : "Save key"}</button>
+      <span class="muted">{keySet === null ? "" : keySet ? "A key is set" : "No key set"}</span>
+    </div>
+    {#if setup && !setup.ok}
+      <p class="muted">Still missing:</p>
+      <ul class="missing">{#each setup.missing as m}<li>{m}</li>{/each}</ul>
+    {/if}
+    {#if skills}
+      <h4>Skills</h4>
+      <p class="muted">Standing instructions take {skills.standing.toLocaleString()} / {skills.cap.toLocaleString()} characters, linked skills included.</p>
+      {#if skills.skills.length}
+        <table class="skills">
+          <thead><tr><th>Skill</th><th></th><th class="num">Size</th></tr></thead>
+          <tbody>
+            {#each skills.skills as s (s.name)}
+              <tr title={s.description}><td>{s.name}</td><td class:muted={!s.linked}>{s.linked ? "linked" : "not linked"}</td><td class="num">{s.chars.toLocaleString()}</td></tr>
+            {/each}
+          </tbody>
+        </table>
+      {:else}<p class="muted">No skills in <code>retro.skills_dir</code>.</p>{/if}
+    {/if}
+  </div>
   {#if pathInfo && pathLine(pathInfo)}
     <p class="muted" title={pathInfo.error ?? pathInfo.path}>{pathLine(pathInfo)}</p>
   {/if}
@@ -171,6 +231,17 @@
   .phone input { flex: 1; font-family: var(--mono); font-size: 12px; }
   .cli { margin: 0 0 14px; max-width: 900px; }
   .cleanup { margin: 0 0 14px; max-width: 900px; }
+  .self-improve { margin: 0 0 14px; max-width: 900px; }
+  .self-improve input { flex: 1; font-family: var(--mono); font-size: 12px; }
+  .self-improve h4 { margin: 12px 0 4px; font-size: 13px; }
+  .kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 2px 12px; margin: 6px 0 10px; font-size: 12px; }
+  .kv dd { margin: 0; font-family: var(--mono); overflow-wrap: anywhere; }
+  .missing { margin: 0 0 6px 18px; font-size: 12px; }
+  .skills { border-collapse: collapse; font-size: 12px; min-width: 360px; }
+  .skills th { color: var(--muted); font-weight: 400; text-align: left; }
+  .skills th, .skills td { padding: 3px 12px 3px 0; border-top: 1px solid var(--border); }
+  .skills thead th { border-top: none; }
+  .num { text-align: right; font-variant-numeric: tabular-nums; }
   .qr { background: #fff; padding: 12px; border-radius: 8px; width: fit-content; }
   .cols { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; }
   .eff { background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 10px; max-height: 620px; overflow: auto; margin: 0; }
