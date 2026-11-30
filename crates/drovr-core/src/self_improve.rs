@@ -58,7 +58,11 @@ impl Keychain for MacKeychain {
     }
 
     fn exists(&self) -> bool {
-        self.get().is_ok()
+        Command::new("security")
+            .args(["find-generic-password", "-s", KEYCHAIN_SERVICE])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
     }
 }
 
@@ -145,59 +149,242 @@ pub fn suffixed(branch: &str, now: f64) -> String {
     format!("{branch}-{}", now as u64)
 }
 
-fn normalize(path: &Path) -> Option<PathBuf> {
-    let mut out = PathBuf::new();
+/// `path` with symlinks resolved as far as it exists. `..` is refused outright,
+/// since lexical folding is wrong once a symlink is involved.
+fn resolve(path: &Path) -> Option<PathBuf> {
+    let mut cur = PathBuf::new();
     for c in path.components() {
         match c {
-            Component::ParentDir => {
-                if !out.pop() {
+            Component::ParentDir => return None,
+            Component::CurDir => {}
+            other => cur.push(other),
+        }
+    }
+    let mut rest = Vec::new();
+    loop {
+        match cur.canonicalize() {
+            Ok(mut done) => {
+                done.extend(rest.iter().rev());
+                return Some(done);
+            }
+            Err(_) => {
+                if cur.symlink_metadata().is_ok() {
+                    return None;
+                }
+                rest.push(cur.file_name()?.to_owned());
+                if !cur.pop() {
                     return None;
                 }
             }
-            Component::CurDir => {}
-            other => out.push(other),
         }
     }
-    Some(out)
 }
 
-fn path_inside(path: &str, root: &Path) -> bool {
-    let p = Path::new(path);
-    let full = if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        root.join(p)
-    };
-    match (normalize(&full), normalize(root)) {
-        (Some(f), Some(r)) => f.starts_with(r),
+fn path_inside(path: &str, base: &Path, root: &Path) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    match (resolve(&base.join(path)), resolve(root)) {
+        (Some(full), Some(root)) => full.starts_with(root),
         _ => false,
     }
 }
 
-fn command_inside(cmd: &str, root: &Path) -> bool {
-    let bytes = cmd.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
-        if b == b'`' {
-            return false;
-        }
-        if b == b'$' {
-            if let Some(n) = bytes.get(i + 1) {
-                if *n == b'(' || *n == b'{' || *n == b'_' || n.is_ascii_alphabetic() {
-                    return false;
-                }
-            }
-        }
+const CARGO_SUBS: &[&str] = &["build", "test", "check", "clippy", "fmt", "run"];
+const PNPM_SUBS: &[&str] = &["install", "check", "build", "test", "exec", "cli", "run"];
+const PLAIN_CMDS: &[&str] = &[
+    "ls", "cat", "head", "tail", "wc", "grep", "rg", "find", "diff", "mkdir", "touch", "mv", "cp",
+    "rm", "true",
+];
+const GIT_SUBS: &[&str] = &[
+    "status",
+    "diff",
+    "log",
+    "show",
+    "add",
+    "commit",
+    "restore",
+    "checkout",
+    "switch",
+    "branch",
+    "rev-parse",
+    "fetch",
+    "push",
+];
+const FIND_DANGEROUS: &[&str] = &[
+    "-exec", "-execdir", "-delete", "-ok", "-okdir", "-fprint", "-fprintf", "-fls",
+];
+
+fn charset_ok(cmd: &str) -> bool {
+    if cmd.chars().any(|c| "\\$`{}*?[];|><()!\n\r".contains(c)) {
+        return false;
     }
-    let seps = |c: char| c.is_whitespace() || ";|&<>()=\"'".contains(c);
-    for token in cmd.split(seps).filter(|t| !t.is_empty()) {
-        if token.contains('~') || token.split('/').any(|seg| seg == "..") {
-            return false;
-        }
-        if token.starts_with('/') && token != "/dev/null" && !path_inside(token, root) {
-            return false;
+    let mut run = 0;
+    for c in cmd.chars().chain(std::iter::once(' ')) {
+        if c == '&' {
+            run += 1;
+        } else {
+            if run != 0 && run != 2 {
+                return false;
+            }
+            run = 0;
         }
     }
     true
+}
+
+/// Splits on `&&`. Quoted spans are literal parts of a token. `None` for
+/// anything unbalanced or empty.
+fn tokenize(cmd: &str) -> Option<Vec<Vec<String>>> {
+    fn flush(tok: &mut String, in_tok: &mut bool, seg: &mut Vec<String>) {
+        if *in_tok {
+            seg.push(std::mem::take(tok));
+            *in_tok = false;
+        }
+    }
+    let mut segs = Vec::new();
+    let mut seg = Vec::new();
+    let mut tok = String::new();
+    let mut in_tok = false;
+    let mut chars = cmd.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' | '\'' => {
+                in_tok = true;
+                loop {
+                    match chars.next()? {
+                        q if q == c => break,
+                        other => tok.push(other),
+                    }
+                }
+            }
+            '&' => {
+                chars.next();
+                flush(&mut tok, &mut in_tok, &mut seg);
+                if seg.is_empty() {
+                    return None;
+                }
+                segs.push(std::mem::take(&mut seg));
+            }
+            c if c.is_whitespace() => flush(&mut tok, &mut in_tok, &mut seg),
+            other => {
+                tok.push(other);
+                in_tok = true;
+            }
+        }
+    }
+    flush(&mut tok, &mut in_tok, &mut seg);
+    if seg.is_empty() {
+        return None;
+    }
+    segs.push(seg);
+    Some(segs)
+}
+
+/// The value part of `--name=value` or a glued `-Xvalue`.
+fn glued_value(arg: &str) -> Option<&str> {
+    if let Some(rest) = arg.strip_prefix("--") {
+        return rest.split_once('=').map(|(_, v)| v);
+    }
+    if arg.starts_with('-') && arg.chars().count() > 2 {
+        let (i, _) = arg.char_indices().nth(2)?;
+        return Some(&arg[i..]);
+    }
+    None
+}
+
+/// `HEAD~1`, `main~3`: a `~` after a revision, followed only by digits.
+fn rev_tilde(arg: &str) -> bool {
+    let mut parts = arg.split('~');
+    let first = parts.next().unwrap_or("");
+    !first.is_empty() && parts.all(|p| p.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn arg_ok(arg: &str, git: bool, cwd: &Path, root: &Path) -> bool {
+    if arg.contains("://") {
+        return false;
+    }
+    if arg.contains('~') && !(git && rev_tilde(arg)) {
+        return false;
+    }
+    let mut paths = Vec::new();
+    if !arg.starts_with('-') || arg.contains('/') {
+        paths.push(arg);
+    }
+    paths.extend(glued_value(arg));
+    paths.into_iter().all(|p| {
+        p == "/dev/null"
+            || (!p.starts_with('~')
+                && !p.split('/').any(|s| s == "..")
+                && path_inside(p, cwd, root))
+    })
+}
+
+fn push_ok(args: &[String]) -> bool {
+    let rest = match args {
+        [flag, rest @ ..] if flag == "-u" || flag == "--set-upstream" => rest,
+        rest => rest,
+    };
+    match rest {
+        [remote, name] => {
+            remote == "origin" && !name.starts_with('-') && !name.contains(['+', ':'])
+        }
+        _ => false,
+    }
+}
+
+fn segment_ok(tokens: &[String], cwd: &mut PathBuf, root: &Path) -> bool {
+    let Some((cmd, args)) = tokens.split_first() else {
+        return false;
+    };
+    let git = cmd == "git";
+    if !args.iter().all(|a| arg_ok(a, git, cwd, root)) {
+        return false;
+    }
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    match cmd.as_str() {
+        "cargo" => CARGO_SUBS.contains(&sub),
+        "pnpm" => PNPM_SUBS.contains(&sub),
+        "cd" => match args {
+            [dir] if !dir.starts_with(['-', '/', '~']) => {
+                *cwd = cwd.join(dir);
+                true
+            }
+            _ => false,
+        },
+        "find" => !args.iter().any(|a| FIND_DANGEROUS.contains(&a.as_str())),
+        "rg" => !args.iter().any(|a| a.starts_with("--pre")),
+        c if PLAIN_CMDS.contains(&c) => true,
+        "git" => {
+            GIT_SUBS.contains(&sub)
+                && !args.iter().any(|a| {
+                    a.starts_with("-C")
+                        || a.starts_with("--git-dir")
+                        || a.starts_with("--work-tree")
+                })
+                && (sub != "push" || push_ok(&args[1..]))
+        }
+        "gh" => {
+            matches!(args, [pr, action, ..] if pr == "pr" && (action == "create" || action == "view"))
+                && !args[2..]
+                    .iter()
+                    .any(|a| a.starts_with("-R") || a.starts_with("--repo"))
+        }
+        _ => false,
+    }
+}
+
+/// An allowlist: only known commands, joined by `&&`, with no shell syntax
+/// and every path inside the worktree.
+fn command_inside(cmd: &str, root: &Path) -> bool {
+    if !charset_ok(cmd) {
+        return false;
+    }
+    let Some(segments) = tokenize(cmd) else {
+        return false;
+    };
+    let mut cwd = root.to_path_buf();
+    segments.iter().all(|seg| segment_ok(seg, &mut cwd, root))
 }
 
 /// Whether a builder's tool call stays inside its worktree. When unsure, no.
@@ -206,7 +393,7 @@ pub fn inside_worktree(tool: &str, input: &Value, root: &Path) -> bool {
         "Edit" | "Write" | "Read" | "MultiEdit" => input
             .get("file_path")
             .and_then(Value::as_str)
-            .is_some_and(|p| path_inside(p, root)),
+            .is_some_and(|p| path_inside(p, root, root)),
         "Bash" => input
             .get("command")
             .and_then(Value::as_str)
@@ -219,6 +406,7 @@ pub fn inside_worktree(tool: &str, input: &Value, root: &Path) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct FakeKeychain(Option<String>);
 
@@ -234,21 +422,41 @@ mod tests {
         }
     }
 
-    fn repo() -> String {
-        let dir = std::env::temp_dir().join(format!(
-            "drovr-self-improve-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let ok = Command::new("git")
-            .args(["init", "-q"])
-            .arg(&dir)
-            .status()
-            .unwrap()
-            .success();
-        assert!(ok);
-        dir.to_string_lossy().into_owned()
+    struct Tmp(PathBuf);
+
+    impl Tmp {
+        fn new() -> Tmp {
+            static N: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "drovr-self-improve-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Tmp(dir.canonicalize().unwrap())
+        }
+
+        fn repo() -> Tmp {
+            let t = Tmp::new();
+            let ok = Command::new("git")
+                .args(["init", "-q"])
+                .arg(&t.0)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok);
+            t
+        }
+
+        fn s(&self) -> String {
+            self.0.to_string_lossy().into_owned()
+        }
+    }
+
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     fn configured(source_dir: &str) -> Config {
@@ -261,7 +469,9 @@ mod tests {
 
     #[test]
     fn setup_names_whats_missing() {
-        let good = repo();
+        let good_dir = Tmp::repo();
+        let good = good_dir.s();
+        let plain_dir = Tmp::new();
         let mut no_email = configured(&good);
         no_email.self_improve.git_email.clear();
         let mut no_signing_key = configured(&good);
@@ -281,6 +491,12 @@ mod tests {
             (
                 "not a repo",
                 configured("/definitely/not/here"),
+                key(),
+                Some("not a git repo"),
+            ),
+            (
+                "dir exists but isn't a repo",
+                configured(&plain_dir.s()),
                 key(),
                 Some("not a git repo"),
             ),
@@ -363,7 +579,8 @@ mod tests {
             (file("Edit", "/w/a.rs"), true),
             (file("Edit", "/etc/x"), false),
             (file("Write", "/w/../etc/x"), false),
-            (file("MultiEdit", "/w/a/../b.rs"), true),
+            (file("MultiEdit", "/w/a/../b.rs"), false),
+            (file("Edit", ""), false),
             (file("Edit", "/wx/a.rs"), false),
             (file("Edit", "a.rs"), true),
             (file("Edit", "../a.rs"), false),
@@ -373,8 +590,42 @@ mod tests {
             (bash("cd .. && ls"), false),
             (bash("cat ~/.ssh/id"), false),
             (bash("rm -rf /tmp/x"), false),
-            (bash("git -C /w status"), true),
+            (bash("git -C /w status"), false),
             (bash("git -C /w2 status"), false),
+            (bash("cd && cat .ssh/id_ed25519"), false),
+            (bash("cd; rm -rf Documents"), false),
+            (bash("cd - && ls"), false),
+            (bash("git -C/etc status"), false),
+            (bash("git -C.. status"), false),
+            (bash("cat \\/etc/passwd"), false),
+            (bash("cat \\.\\./x"), false),
+            (bash("ln -s \\/ up"), false),
+            (bash("cd .\"\"."), false),
+            (bash("cat {/,}etc/passwd"), false),
+            (bash("cat $'\\057etc\\057passwd'"), false),
+            (bash("curl file:///etc/passwd"), false),
+            (bash("gh repo delete me/x --yes"), false),
+            (bash("gh pr create -R other/repo --fill"), false),
+            (bash("gh pr create --repo=other/repo --fill"), false),
+            (bash("git push --force origin main"), false),
+            (bash("git push origin +main"), false),
+            (bash("git push origin main:other"), false),
+            (bash("git push origin"), false),
+            (bash("find . -exec rm {} +"), false),
+            (bash("find . -delete"), false),
+            (bash("cargo test && && ls"), false),
+            (bash("cargo test &"), false),
+            (bash("git commit -m \"unbalanced"), false),
+            (bash("git show ~/x"), false),
+            (bash("sh -c ls"), false),
+            (bash("cargo test --workspace"), true),
+            (bash("cd app && pnpm check"), true),
+            (bash("git commit -m \"feat: add x\""), true),
+            (bash("git push -u origin feat/x"), true),
+            (bash("git log HEAD~1"), true),
+            (bash("gh pr create --title \"feat: x\" --body \"y\""), true),
+            (bash("gh pr view 12"), true),
+            (bash("ls /dev/null"), true),
             (bash("gh pr create --fill"), true),
             (bash("cat --file=/etc/passwd"), false),
             (bash("cat \"/etc/passwd\""), false),
@@ -383,7 +634,7 @@ mod tests {
             (bash("echo `id`"), false),
             (bash("cat ${HOME}/x"), false),
             (bash("cat $HOME/x"), false),
-            (bash("cargo test 2>/dev/null"), true),
+            (bash("cargo test 2>/dev/null"), false),
             (("Bash", json!({})), false),
             (("WebFetch", json!({ "url": "https://x" })), false),
             (("Glob", json!({})), false),
@@ -391,5 +642,27 @@ mod tests {
         for ((tool, input), want) in cases {
             assert_eq!(inside_worktree(tool, &input, root), want, "{tool} {input}");
         }
+    }
+
+    #[test]
+    fn symlinks_out_of_the_worktree_are_outside() {
+        let root = Tmp::new();
+        let other = Tmp::new();
+        std::os::unix::fs::symlink(&other.0, root.0.join("link")).unwrap();
+        std::os::unix::fs::symlink(root.0.join("nowhere"), root.0.join("dangling")).unwrap();
+        std::os::unix::fs::symlink(other.0.join("nowhere"), root.0.join("dangling-out")).unwrap();
+        std::fs::create_dir(root.0.join("real")).unwrap();
+        let edit = |p: String| json!({ "file_path": p });
+        let bash = |c: &str| json!({ "command": c });
+
+        let through = edit(format!("{}/link/x", root.s()));
+        assert!(!inside_worktree("Edit", &through, &root.0));
+        let dangling = edit(format!("{}/dangling-out", root.s()));
+        assert!(!inside_worktree("Write", &dangling, &root.0));
+        let real = edit(format!("{}/real/x", root.s()));
+        assert!(inside_worktree("Edit", &real, &root.0));
+        assert!(!inside_worktree("Bash", &bash("cat link/x"), &root.0));
+        assert!(!inside_worktree("Bash", &bash("cd link"), &root.0));
+        assert!(inside_worktree("Bash", &bash("cd real && ls"), &root.0));
     }
 }
