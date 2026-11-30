@@ -275,6 +275,9 @@ pub struct BuildMeta {
     pub branch: String,
     /// The commit the branch started from: `origin/main` when it started.
     pub base: String,
+    /// What drovr last pushed of `branch`, while no PR has it: a retry may
+    /// replace only this.
+    pub pushed: String,
     pub pr: String,
 }
 
@@ -791,7 +794,7 @@ pub fn report_ready(engine: &Engine, agent: &Agent, title: &str, body: &str) -> 
     if agent.stage != STAGE {
         bail!("only a self-improvement builder reports it's ready");
     }
-    let meta = read_build(engine, &agent.name)?;
+    let mut meta = read_build(engine, &agent.name)?;
     let status = crate::retro::status_of(Path::new(&meta.retro_dir), &meta.proposal);
     if status != "building" {
         bail!("proposal {} is {status}, not building", meta.proposal);
@@ -801,9 +804,27 @@ pub fn report_ready(engine: &Engine, agent: &Agent, title: &str, body: &str) -> 
         bail!("the title must be a Conventional Commit (`type: what changed`), not {title:?}");
     }
     let (repo, origin) = source_origin(&engine.cfg)?;
-    let url = publish(&engine.cfg, &meta, &origin, title, &strip_attribution(body))?;
+    let save = |m: &BuildMeta| write_build(engine, &agent.name, m);
+    let url = publish(
+        &engine.cfg,
+        &mut meta,
+        &save,
+        &origin,
+        &repo,
+        title,
+        &strip_attribution(body),
+    )?;
     record_pr(engine, agent, &repo, &url)?;
     Ok(url)
+}
+
+/// Writes a builder's `self_improve.json`.
+fn write_build(engine: &Engine, name: &str, meta: &BuildMeta) -> Result<()> {
+    std::fs::write(
+        engine.agent_dir(name).join(META_FILE),
+        serde_json::to_string_pretty(meta)?,
+    )?;
+    Ok(())
 }
 
 /// `body` without `Co-Authored-By:` trailers or a "Generated with Claude
@@ -857,7 +878,7 @@ fn publish_clone(cfg: &Config, origin: &str) -> Result<PathBuf> {
         let _ = std::fs::remove_dir_all(&dir);
         let parent = dir.parent().unwrap_or(&dir);
         std::fs::create_dir_all(parent)?;
-        untrusted_git_in(parent, &["clone", "-q", "--", origin, &d])?;
+        untrusted_git_in(parent, &["clone", "-q", "--no-checkout", "--", origin, &d])?;
     }
     untrusted_git_in(&dir, &["remote", "set-url", "origin", origin])?;
     let si = &cfg.self_improve;
@@ -928,34 +949,190 @@ fn gh() -> Command {
     Command::new("gh")
 }
 
-/// In the publish clone, as you: fetches the builder's branch, checks it,
-/// signs its commits, pushes it and opens the PR. The URL gh printed.
+/// A copy of a builder's `.git` in drovr's data folder, removed when dropped.
+struct Snapshot(PathBuf);
+
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Files in a copied `.git` that would point git at objects or a repository
+/// outside it, or change what history means.
+const SNAPSHOT_DROPS: &[&str] = &[
+    "objects/info/alternates",
+    "objects/info/http-alternates",
+    "commondir",
+    "gitdir",
+    "info/grafts",
+    "shallow",
+];
+
+/// Copies `src` to `dst`, refusing any symlink, any file with another hard
+/// link, and anything but plain files and folders. Nothing is followed.
+fn copy_plain(src: &Path, dst: &Path) -> Result<()> {
+    let meta = src.symlink_metadata()?;
+    if meta.file_type().is_symlink() {
+        bail!("{} is a symlink", src.display());
+    }
+    if meta.is_dir() {
+        std::fs::create_dir_all(dst)?;
+        for e in std::fs::read_dir(src)? {
+            let e = e?;
+            copy_plain(&e.path(), &dst.join(e.file_name()))?;
+        }
+        Ok(())
+    } else if meta.is_file() {
+        use std::os::unix::fs::MetadataExt;
+        // A hard link could be another repository's file.
+        if meta.nlink() > 1 {
+            bail!("{} has another hard link", src.display());
+        }
+        std::fs::copy(src, dst)?;
+        Ok(())
+    } else {
+        bail!("{} isn't a file or folder", src.display())
+    }
+}
+
+/// The builder's `.git`, copied into drovr's data folder without following
+/// anything: its objects must all be its own. `.git` must be a real folder
+/// with no symlink in it. The copy loses its alternates and anything else
+/// that reaches outside it, and gets a plain config of drovr's.
+fn snapshot(folder: &Path, branch: &str) -> Result<Snapshot> {
+    let git_dir = folder.join(".git");
+    let real_dir = git_dir
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
+    let folder_real = folder
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
+    if !folder_real || !real_dir {
+        bail!("{} isn't a repository folder of its own", folder.display());
+    }
+    let dst = crate::config::home()
+        .join("self-improve")
+        .join("snapshots")
+        .join(branch.replace('/', "-"));
+    let _ = std::fs::remove_dir_all(&dst);
+    let snap = Snapshot(dst);
+    copy_plain(&git_dir, &snap.0).map_err(|e| {
+        anyhow!(
+            "drovr won't read your repository: {e}. Keep everything in .git a plain file or folder"
+        )
+    })?;
+    for f in SNAPSHOT_DROPS {
+        let _ = std::fs::remove_file(snap.0.join(f));
+    }
+    std::fs::write(
+        snap.0.join("config"),
+        "[core]\n\trepositoryformatversion = 0\n\tbare = true\n",
+    )?;
+    Ok(snap)
+}
+
+/// The URL of the open PR for `branch`, if gh knows one.
+fn existing_pr(dir: &Path, branch: &str) -> Option<String> {
+    let out = gh()
+        .current_dir(dir)
+        .env("GH_PROMPT_DISABLED", "1")
+        .args(["pr", "list", "--head", branch, "--json", "url"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let list: Value = serde_json::from_slice(&out.stdout).ok()?;
+    list.as_array()?
+        .iter()
+        .find_map(|p| p["url"].as_str().map(String::from))
+}
+
+/// The builder's commits after `base`, written again by drovr: the same
+/// trees and messages, authored and committed as you (your `user.name` and
+/// `git_email`, whoever they claimed to be), and signed. Plumbing only:
+/// nothing is checked out, so no filter or attribute in them runs. The new
+/// tip.
+fn resign(dir: &Path, cfg: &Config, base: &str, branch: &str) -> Result<String> {
+    let src = PathBuf::from(expand_tilde(cfg.self_improve.source_dir.trim()));
+    let name = author_name(&src);
+    let email = cfg.self_improve.git_email.trim().to_string();
+    let range = format!("{base}..refs/heads/{branch}");
+    let commits = untrusted_git_in(dir, &["rev-list", "--reverse", &range])?;
+    let mut parent = untrusted_git_in(dir, &["rev-parse", &format!("{base}^{{commit}}")])?;
+    for c in commits.lines() {
+        let tree = untrusted_git_in(dir, &["rev-parse", &format!("{c}^{{tree}}")])?;
+        let msg = untrusted_git_in(dir, &["log", "-1", "--format=%B", c])?;
+        let mut cmd = untrusted_git(dir);
+        cmd.env("GIT_AUTHOR_NAME", &name)
+            .env("GIT_AUTHOR_EMAIL", &email)
+            .env("GIT_COMMITTER_NAME", &name)
+            .env("GIT_COMMITTER_EMAIL", &email);
+        parent = output(
+            cmd,
+            &["commit-tree", "-S", &tree, "-p", &parent, "-m", &msg],
+        )
+        .map_err(|e| anyhow!("couldn't sign the commits: {e}"))?;
+    }
+    untrusted_git_in(
+        dir,
+        &["update-ref", &format!("refs/heads/{branch}"), &parent],
+    )?;
+    Ok(parent)
+}
+
+/// Takes back the branch drovr pushed, only while it's still `sha`.
+fn unpush(dir: &Path, branch: &str, sha: &str) -> bool {
+    untrusted_git_in(
+        dir,
+        &[
+            "push",
+            "-q",
+            &format!("--force-with-lease=refs/heads/{branch}:{sha}"),
+            "origin",
+            "--delete",
+            &format!("refs/heads/{branch}"),
+        ],
+    )
+    .is_ok()
+}
+
+/// In the publish clone, as you: copies the builder's `.git`, fetches its
+/// branch from the copy, checks it, signs its commits again, pushes it and
+/// opens the PR on `repo`. `save` keeps `meta.pushed`, what drovr last
+/// pushed, so a retry replaces only its own push. The PR's URL.
+#[allow(clippy::too_many_arguments)]
 fn publish(
     cfg: &Config,
-    meta: &BuildMeta,
+    meta: &mut BuildMeta,
+    save: &dyn Fn(&BuildMeta) -> Result<()>,
     origin: &str,
+    repo: &str,
     title: &str,
     body: &str,
 ) -> Result<String> {
-    let branch = meta.branch.as_str();
+    let branch = meta.branch.clone();
+    let branch = branch.as_str();
     if branch == "main" || !name_ok(branch) {
         bail!("{branch:?} isn't a branch drovr publishes");
     }
     let _lock = PublishLock::take()?;
     let dir = publish_clone(cfg, origin)?;
     let g = |args: &[&str]| untrusted_git_in(&dir, args);
-    let _ = g(&["rebase", "--abort"]);
     g(&["fetch", "-q", "origin", "main"])?;
-    g(&[
-        "checkout",
-        "-q",
-        "-f",
-        "--detach",
-        "refs/remotes/origin/main",
-    ])?;
+    let snap = snapshot(Path::new(&meta.worktree), branch)?;
     let refspec = format!("+refs/heads/{branch}:refs/heads/{branch}");
-    g(&["fetch", "-q", "--no-tags", &meta.worktree, &refspec])
-        .map_err(|e| anyhow!("couldn't read {branch} from your folder: {e}"))?;
+    let from = snap.0.display().to_string();
+    g(&[
+        "-c",
+        "transfer.fsckObjects=true",
+        "fetch",
+        "-q",
+        "--no-tags",
+        &from,
+        &refspec,
+    ])
+    .map_err(|e| anyhow!("couldn't read {branch} from your folder: {e}"))?;
+    drop(snap);
     let base = if meta.base.is_empty() {
         "refs/remotes/origin/main"
     } else {
@@ -976,12 +1153,18 @@ fn publish(
     ])
     .map_err(|_| anyhow!("{branch} doesn't start from origin/main ({base})"))?;
     check_commits(&dir, base, branch)?;
-    if let Err(e) = g(&["rebase", "-q", "--force-rebase", "--gpg-sign", base, branch]) {
-        let _ = g(&["rebase", "--abort"]);
-        bail!("couldn't sign the commits: {e}");
+    let tip = resign(&dir, cfg, base, branch)?;
+    let dest = format!("refs/heads/{branch}");
+    let lease = format!("--force-with-lease={dest}:{}", meta.pushed);
+    let mut push = vec!["push", "-q"];
+    if !meta.pushed.is_empty() {
+        push.push(&lease);
     }
-    g(&["checkout", "-q", "--detach", "refs/remotes/origin/main"])?;
-    g(&["push", "-q", "origin", &format!("refs/heads/{branch}")])?;
+    push.extend(["origin", dest.as_str()]);
+    g(&push).map_err(|e| anyhow!("couldn't push {branch}: {e}"))?;
+    meta.pushed = tip.clone();
+    save(meta)?;
+
     let body_file = dir
         .parent()
         .unwrap_or(&dir)
@@ -997,37 +1180,35 @@ fn publish(
         .arg(&body_file)
         .output();
     let _ = std::fs::remove_file(&body_file);
-    let url = match out {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
-            .lines()
-            .map(str::trim)
-            .rfind(|l| l.starts_with("https://"))
-            .map(String::from),
-        Ok(o) => {
-            let _ = g(&[
-                "push",
-                "-q",
-                "origin",
-                "--delete",
-                &format!("refs/heads/{branch}"),
-            ]);
-            bail!(
-                "gh pr create failed: {}",
-                String::from_utf8_lossy(&o.stderr).trim()
-            );
+    let ours = |u: &str| pr_repo(u).as_deref() == Some(repo);
+    let why = match out {
+        Ok(o) if o.status.success() => {
+            let printed = String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(str::trim)
+                .rfind(|l| l.starts_with("https://"))
+                .map(String::from);
+            match printed {
+                Some(u) if ours(&u) => return Ok(u),
+                Some(u) => format!("gh printed {u}, not a pull request on github.com/{repo}"),
+                None => "gh didn't print the PR's URL".to_string(),
+            }
         }
-        Err(e) => {
-            let _ = g(&[
-                "push",
-                "-q",
-                "origin",
-                "--delete",
-                &format!("refs/heads/{branch}"),
-            ]);
-            bail!("couldn't run gh: {e}");
-        }
+        Ok(o) => format!(
+            "gh pr create failed: {}",
+            String::from_utf8_lossy(&o.stderr).trim()
+        ),
+        Err(e) => format!("couldn't run gh: {e}"),
     };
-    url.ok_or_else(|| anyhow!("gh didn't print the PR's URL"))
+    // It may have opened the PR anyway.
+    if let Some(u) = existing_pr(&dir, branch).filter(|u| ours(u)) {
+        return Ok(u);
+    }
+    if unpush(&dir, branch, &tip) {
+        meta.pushed.clear();
+        save(meta)?;
+    }
+    bail!("{why}")
 }
 
 /// Starts a builder for an approved `drovr_change`: a standalone clone of
@@ -1075,7 +1256,7 @@ pub fn start_builder(
         worktree: folder.display().to_string(),
         branch: branch.clone(),
         base: base.clone(),
-        pr: String::new(),
+        ..BuildMeta::default()
     };
     make_clone(cfg, &src, &folder, &branch, &base)
         .and_then(|_| spawn_builder(engine, &meta, p))
@@ -3109,14 +3290,16 @@ mod tests {
         }
     }
 
-    /// A `gh` stand-in that keeps its arguments and body in `dir` and
-    /// prints `url` as `gh pr create` does.
+    /// A `gh` stand-in that keeps its arguments and body in `dir`. What it
+    /// does is `<dir>/gh-mode`: `ok` (or none) prints `url` as `gh pr create`
+    /// does; `fail` exits 1; `nourl` prints nothing; `opened` exits 1 but
+    /// `gh pr list` shows the PR.
     fn fake_gh(dir: &Path, url: &str) -> PathBuf {
         let script = dir.join("gh");
         std::fs::write(
             &script,
             format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{d}/gh-args'\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = --body-file ]; then cp \"$2\" '{d}/gh-body'; fi\n  shift\ndone\necho 'Creating pull request' >&2\necho '{url}'\n",
+                "#!/bin/sh\nd='{d}'\nmode=$(cat \"$d/gh-mode\" 2>/dev/null || echo ok)\nif [ \"$1 $2\" = 'pr list' ]; then\n  if [ \"$mode\" = opened ]; then echo '[{{\"url\":\"{url}\"}}]'; else echo '[]'; fi\n  exit 0\nfi\nprintf '%s\\n' \"$@\" > \"$d/gh-args\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = --body-file ]; then cp \"$2\" \"$d/gh-body\"; fi\n  shift\ndone\ncase \"$mode\" in\n  fail|opened) echo 'boom' >&2; exit 1;;\n  nourl) exit 0;;\nesac\necho 'Creating pull request' >&2\necho '{url}'\n",
                 d = dir.display()
             ),
         )
@@ -3150,6 +3333,48 @@ mod tests {
         script
     }
 
+    /// `git <args>` in `dir` with `input` on stdin.
+    fn git_stdin(dir: &Path, args: &[&str], input: &str) -> String {
+        use std::io::Write;
+        let mut child = git(dir)
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// A builder commit on `wt`'s branch whose tree holds `secret`, a tree
+    /// from another repository it borrowed objects from.
+    fn leak(wt: &Path, secret: &str) {
+        let tree = git_stdin(
+            wt,
+            &["mktree", "--missing"],
+            &format!("040000 tree {secret}\tleak\n"),
+        );
+        let c = run_git(
+            wt,
+            &["commit-tree", "-p", "HEAD", "-m", "feat: leak", &tree],
+        );
+        let branch = run_git(wt, &["branch", "--show-current"]);
+        run_git(wt, &["update-ref", &format!("refs/heads/{branch}"), &c]);
+    }
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Want {
+        Pr,
+        Err(&'static str),
+    }
+
     #[test]
     fn report_ready_signs_pushes_and_opens_the_pr() {
         let (src, origin) = Tmp::with_origin();
@@ -3159,48 +3384,132 @@ mod tests {
         };
         let url = "https://github.com/acme/drovr/pull/9";
         set_gh(&fake_gh(&scratch.0, url));
-        type Work = fn(&Path);
-        // (title, the builder's work, the error, if any)
-        let cases: [(&str, Work, Option<&str>); 5] = [
-            ("feat: ready none", |_| {}, Some("has no commits yet")),
+        let mode = |m: &str| std::fs::write(scratch.0.join("gh-mode"), m).unwrap();
+        // A repository of yours with a secret in it, packed.
+        let work = scratch.0.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        run_git(&work, &["init", "-q"]);
+        std::fs::write(work.join("secret.txt"), "SECRET").unwrap();
+        run_git(&work, &["add", "."]);
+        run_git(&work, &["commit", "-q", "-m", "s"]);
+        run_git(&work, &["repack", "-qad"]);
+        let secret = run_git(&work, &["rev-parse", "HEAD^{tree}"]);
+        std::fs::write(scratch.0.join("secret"), &secret).unwrap();
+
+        type Work = fn(&Path, &Path);
+        // (title, the builder's work, then gh's mode, what report_ready does)
+        let cases: [(&str, Work, &str, Want); 10] = [
+            (
+                "feat: ready none",
+                |_, _| {},
+                "ok",
+                Want::Err("has no commits yet"),
+            ),
             (
                 "feat: ready body",
-                |wt| commit(wt, "a.txt", &["feat: a", "Co-Authored-By: Claude <x@y>"]),
-                Some("more than one line"),
+                |wt, _| commit(wt, "a.txt", &["feat: a", "Co-Authored-By: Claude <x@y>"]),
+                "ok",
+                Want::Err("more than one line"),
             ),
             (
                 "feat: ready merge",
-                |wt| {
+                |wt, _| {
                     run_git(wt, &["checkout", "-q", "-b", "side"]);
                     commit(wt, "b.txt", &["feat: b"]);
                     run_git(wt, &["checkout", "-q", "feat/ready-merge"]);
                     commit(wt, "c.txt", &["feat: c"]);
                     run_git(wt, &["merge", "-q", "--no-ff", "side", "-m", "feat: merge"]);
                 },
-                Some("merge commit"),
+                "ok",
+                Want::Err("merge commit"),
+            ),
+            // Your other repository's objects, borrowed through alternates,
+            // never leave your Mac: the copy drovr reads has no alternates.
+            (
+                "feat: ready alternates",
+                |wt, s| {
+                    let work = s.join("work/.git/objects").display().to_string();
+                    std::fs::write(wt.join(".git/objects/info/alternates"), work).unwrap();
+                    leak(
+                        wt,
+                        std::fs::read_to_string(s.join("secret")).unwrap().trim(),
+                    );
+                },
+                "ok",
+                Want::Err("couldn't read feat/ready-alternates"),
+            ),
+            // Or through a symlinked pack folder: refused outright.
+            (
+                "feat: ready symlink",
+                |wt, s| {
+                    commit(wt, "a.txt", &["feat: add a"]);
+                    let pack = wt.join(".git/objects/pack");
+                    std::fs::remove_dir_all(&pack).unwrap();
+                    std::os::unix::fs::symlink(s.join("work/.git/objects/pack"), &pack).unwrap();
+                },
+                "ok",
+                Want::Err("is a symlink"),
+            ),
+            // `.git` must be a folder, not a pointer to another repository.
+            (
+                "feat: ready gitfile",
+                |wt, s| {
+                    std::fs::remove_dir_all(wt.join(".git")).unwrap();
+                    let to = s.join("work/.git").display().to_string();
+                    std::fs::write(wt.join(".git"), format!("gitdir: {to}\n")).unwrap();
+                },
+                "ok",
+                Want::Err("isn't a repository folder of its own"),
+            ),
+            // gh fails and no PR exists: the pushed branch is taken back.
+            (
+                "feat: ready ghfail",
+                |wt, _| commit(wt, "a.txt", &["feat: add a"]),
+                "fail",
+                Want::Err("gh pr create failed"),
+            ),
+            (
+                "feat: ready nourl",
+                |wt, _| commit(wt, "a.txt", &["feat: add a"]),
+                "nourl",
+                Want::Err("didn't print the PR's URL"),
+            ),
+            // gh fails but opened the PR: drovr finds and records it.
+            (
+                "feat: ready opened",
+                |wt, _| commit(wt, "a.txt", &["feat: add a"]),
+                "opened",
+                Want::Pr,
             ),
             (
                 "feat: ready good",
-                |wt| {
+                |wt, _| {
+                    std::fs::write(wt.join(".gitattributes"), "* filter=trip\n").unwrap();
                     commit(wt, "a.txt", &["feat: add a"]);
-                    commit(wt, "b.txt", &["test: cover a"]);
+                    std::fs::write(wt.join("b.txt"), "b").unwrap();
+                    run_git(wt, &["add", "."]);
+                    run_git(
+                        wt,
+                        &[
+                            "-c",
+                            "user.name=Victim",
+                            "-c",
+                            "user.email=victim@corp.com",
+                            "commit",
+                            "-q",
+                            "-m",
+                            "test: cover a",
+                        ],
+                    );
                 },
-                None,
-            ),
-            // gh fails: the pushed branch is taken back, so trying again works.
-            (
-                "feat: ready ghfail",
-                |wt| {
-                    commit(wt, "a.txt", &["feat: add a"]);
-                    set_gh(Path::new("/usr/bin/false"));
-                },
-                Some("gh pr create failed"),
+                "ok",
+                Want::Pr,
             ),
         ];
         let list: Vec<Proposal> = cases
             .iter()
             .enumerate()
-            .map(|(i, (title, _, _))| code_proposal(&format!("p{i}"), title))
+            .map(|(i, (title, ..))| code_proposal(&format!("p{i}"), title))
             .collect();
         let rdir = retro_with(&cfg, &list);
         let engine = Engine::with(
@@ -3214,15 +3523,17 @@ mod tests {
         let kc = FakeKeychain(Some("sk-ant-test".into()));
         let body = "Adds a.\n\nCo-Authored-By: Claude <noreply@anthropic.com>\n🤖 Generated with [Claude Code](https://claude.com/claude-code)";
         let trip = tripwire(&scratch.0);
+        let t = trip.display().to_string();
+        let mut agents = std::collections::HashMap::new();
         let mut made = Vec::new();
-        for ((title, work, want), p) in cases.iter().zip(&list) {
+        for ((title, work, gh_mode, want), p) in cases.iter().zip(&list) {
             let agent = start_builder(&engine, &kc, &rdir, p).unwrap();
             let wt = PathBuf::from(&agent.cwd);
             made.push((agent.name.clone(), wt.clone()));
-            work(&wt);
-            if want.is_none() {
+            work(&wt, &scratch.0);
+            mode(gh_mode);
+            if *want == Want::Pr {
                 // Nothing in the builder's own repo config runs as you.
-                let t = trip.display().to_string();
                 for (k, v) in [
                     ("uploadpack.packObjectsHook", format!("{t} packobjects")),
                     ("core.fsmonitor", format!("{t} fsmonitor")),
@@ -3251,25 +3562,39 @@ mod tests {
                     .unwrap();
                 }
             }
+            if *title == "feat: ready good" {
+                // A filter driver of yours that the builder's attributes
+                // name never runs: drovr checks nothing out.
+                global_config("filter.trip.smudge", &format!("{t} smudge; cat"));
+                global_config("filter.trip.clean", &format!("{t} clean; cat"));
+                global_config("filter.trip.required", "true");
+            }
             let got = report_ready(&engine, &agent, title, body);
             let status = crate::retro::status_of(&rdir, &p.id);
+            let branch = branch_for(title, 0.0).unwrap();
             match want {
-                Some(w) => {
+                Want::Err(w) => {
                     let err = got.unwrap_err().to_string();
                     assert!(err.contains(w), "{title}: {err}");
                     assert_eq!(status, "building", "{title}");
-                    let branch = branch_for(title, 0.0).unwrap();
                     assert!(
                         git_in(&origin.0, &["rev-parse", "--verify", &branch]).is_err(),
                         "{title}: pushed"
                     );
+                    assert_eq!(
+                        read_build(&engine, &agent.name).unwrap().pushed,
+                        "",
+                        "{title}"
+                    );
                 }
-                None => {
+                Want::Pr => {
                     assert_eq!(got.unwrap(), url, "{title}");
                     assert_eq!(status, "pr_opened", "{title}");
                     assert_eq!(read_build(&engine, &agent.name).unwrap().pr, url);
+                    assert!(git_in(&origin.0, &["rev-parse", "--verify", &branch]).is_ok());
                 }
             }
+            agents.insert(*title, agent);
         }
         let ran: Vec<String> = std::fs::read_dir(&scratch.0)
             .unwrap()
@@ -3277,7 +3602,23 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .filter(|n| n.starts_with("ran-"))
             .collect();
-        assert!(ran.is_empty(), "the builder's repo config ran: {ran:?}");
+        assert!(
+            ran.is_empty(),
+            "the builder's repo config or a filter ran: {ran:?}"
+        );
+        for repo in [origin.0.clone(), publish_dir()] {
+            assert!(
+                git_in(&repo, &["cat-file", "-e", &secret]).is_err(),
+                "the secret reached {}",
+                repo.display()
+            );
+        }
+        assert!(
+            !crate::config::home()
+                .join("self-improve/snapshots/feat-ready-good")
+                .exists(),
+            "the copy of .git is left behind"
+        );
 
         let o = |args: &[&str]| run_git(&origin.0, args);
         let main = o(&["rev-parse", "main"]);
@@ -3292,9 +3633,10 @@ mod tests {
                 "{raw}"
             );
             assert_eq!(o(&["log", "-1", "--format=%B", c]), msg);
+            // The victim's name on the second commit is gone: it's yours.
             assert_eq!(
-                o(&["log", "-1", "--format=%ae %ce", c]),
-                "me@example.com me@example.com"
+                o(&["log", "-1", "--format=%an %ae %cn %ce", c]),
+                "drovr test me@example.com drovr test me@example.com"
             );
         }
         let args = std::fs::read_to_string(scratch.0.join("gh-args")).unwrap();
@@ -3319,11 +3661,70 @@ mod tests {
         );
         assert!(!Path::new(args[9]).exists(), "the body file is left behind");
 
+        // Retries. A branch drovr pushed but couldn't take back is replaced
+        // (only while it's still what drovr pushed); someone else's isn't.
+        mode("ok");
+        let nourl = &agents["feat: ready nourl"];
+        o(&["update-ref", "refs/heads/feat/ready-nourl", &main]);
+        let mut m = read_build(&engine, &nourl.name).unwrap();
+        m.pushed = main.clone();
+        write_build(&engine, &nourl.name, &m).unwrap();
+        assert_eq!(report_ready(&engine, nourl, "feat: x", "b").unwrap(), url);
+        assert_ne!(o(&["rev-parse", "feat/ready-nourl"]), main);
+
+        let ghfail = &agents["feat: ready ghfail"];
+        let theirs = o(&["commit-tree", "-p", &main, "-m", "theirs", EMPTY_TREE]);
+        o(&["update-ref", "refs/heads/feat/ready-ghfail", &theirs]);
+        let err = report_ready(&engine, ghfail, "feat: x", "b")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("couldn't push"), "{err}");
+        assert_eq!(o(&["rev-parse", "feat/ready-ghfail"]), theirs);
+        o(&["update-ref", "-d", "refs/heads/feat/ready-ghfail"]);
+        assert_eq!(report_ready(&engine, ghfail, "feat: x", "b").unwrap(), url);
+
         for (name, wt) in made {
             let _ = std::fs::remove_dir_all(wt);
             let _ = std::fs::remove_dir_all(engine.agent_dir(&name));
             let _ = std::fs::remove_dir_all(cache_dir(&name));
         }
+    }
+
+    #[test]
+    fn the_snapshot_keeps_only_the_builders_own_files() {
+        let t = Tmp::new();
+        let folder = t.0.join("b");
+        let other = t.0.join("other");
+        std::fs::create_dir_all(folder.join(".git/objects/info")).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("pack"), "theirs").unwrap();
+        std::fs::write(folder.join(".git/HEAD"), "ref: refs/heads/feat/s\n").unwrap();
+        std::fs::write(folder.join(".git/config"), "[core]\n\tfsmonitor = x\n").unwrap();
+        for f in SNAPSHOT_DROPS {
+            let p = folder.join(".git").join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "/elsewhere\n").unwrap();
+        }
+        let snap = snapshot(&folder, "feat/s").unwrap();
+        let dir = snap.0.clone();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("HEAD")).unwrap(),
+            "ref: refs/heads/feat/s\n"
+        );
+        for f in SNAPSHOT_DROPS {
+            assert!(!dir.join(f).exists(), "{f}");
+        }
+        let config = std::fs::read_to_string(dir.join("config")).unwrap();
+        assert!(!config.contains("fsmonitor") && config.contains("bare = true"));
+        assert!(dir.starts_with(crate::config::home()));
+        drop(snap);
+        assert!(!dir.exists(), "the copy is left behind");
+
+        // A hard link to another repository's file is refused.
+        std::fs::hard_link(other.join("pack"), folder.join(".git/objects/linked")).unwrap();
+        let err = snapshot(&folder, "feat/s").err().unwrap().to_string();
+        assert!(err.contains("another hard link"), "{err}");
+        assert!(!dir.exists(), "a refused copy is left behind");
     }
 
     /// A process that looks like `<name>`'s run to `run_alive`, in its own group.
