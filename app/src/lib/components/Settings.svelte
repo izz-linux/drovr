@@ -13,8 +13,7 @@
   let skills = $state<SkillsOverview | null>(null);
   let key = $state("");
   let savingKey = $state(false);
-  // `setup` names a missing key with these words; a test in lib.rs holds it to that.
-  const keySet = $derived(setup ? !setup.missing.some((m) => m.includes("personal key")) : null);
+  const keySet = $derived(setup ? setup.has_key : null);
   function loadSelfImprove() {
     api.selfImproveStatus().then((s) => (setup = s)).catch(() => (setup = null));
     api.skillsOverview().then((s) => (skills = s)).catch(() => {});

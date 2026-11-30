@@ -43,20 +43,22 @@ impl Keychain for MacKeychain {
     }
 
     fn set(&self, key: &str) -> Result<()> {
-        let out = Command::new("security")
-            .args([
-                "add-generic-password",
-                "-U",
-                "-s",
-                KEYCHAIN_SERVICE,
-                "-a",
-                KEYCHAIN_ACCOUNT,
-                "-w",
-            ])
-            .arg(key)
-            .output()
+        use std::io::Write;
+        let line = set_line(key)?;
+        let mut child = set_command()
+            .spawn()
             .map_err(|e| anyhow!("couldn't run security: {e}"))?;
-        if !out.status.success() {
+        let wrote = child
+            .stdin
+            .take()
+            .map(|mut stdin| stdin.write_all(line.as_bytes()))
+            .unwrap_or_else(|| Err(std::io::ErrorKind::BrokenPipe.into()));
+        let out = child
+            .wait_with_output()
+            .map_err(|e| anyhow!("couldn't run security: {e}"))?;
+        // Interactive mode can exit 0 after a failed command, so anything on
+        // stderr is a failure too.
+        if wrote.is_err() || !out.status.success() || !out.stderr.trim_ascii().is_empty() {
             bail!("couldn't save the personal key to the Keychain");
         }
         Ok(())
@@ -71,9 +73,34 @@ impl Keychain for MacKeychain {
     }
 }
 
+/// `security -i`, which reads its commands from stdin, so the key never
+/// shows in any process's arguments.
+fn set_command() -> Command {
+    let mut c = Command::new("security");
+    c.arg("-i")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    c
+}
+
+/// The line `security -i` saves the key with. Its parser reads `"…"` as one
+/// word, so a key with a quote, backslash or line break is refused; real
+/// Anthropic keys have none.
+fn set_line(key: &str) -> Result<String> {
+    if key.is_empty() || key.contains(['"', '\\', '\n', '\r']) {
+        bail!("the key is empty or has a quote, backslash or line break in it");
+    }
+    Ok(format!(
+        "add-generic-password -U -s {KEYCHAIN_SERVICE} -a {KEYCHAIN_ACCOUNT} -w \"{key}\"\n"
+    ))
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Setup {
     pub ok: bool,
+    /// Whether the Keychain has a personal key; never the key itself.
+    pub has_key: bool,
     pub missing: Vec<String>,
 }
 
@@ -141,7 +168,8 @@ pub fn setup(cfg: &Config, kc: &dyn Keychain) -> Setup {
     if !is_git_repo(&si.source_dir) {
         missing.push("source_dir is not a git repo".to_string());
     }
-    if !kc.exists() {
+    let has_key = kc.exists();
+    if !has_key {
         missing.push("there's no personal key in the Keychain".to_string());
     }
     if si.git_email.trim().is_empty() {
@@ -155,6 +183,7 @@ pub fn setup(cfg: &Config, kc: &dyn Keychain) -> Setup {
     }
     Setup {
         ok: missing.is_empty(),
+        has_key,
         missing,
     }
 }
@@ -1618,6 +1647,7 @@ mod tests {
         ];
         for (name, cfg, kc, want) in cases {
             let s = setup(&cfg, &kc);
+            assert_eq!(s.has_key, kc.exists(), "{name}");
             match want {
                 None => assert!(s.ok && s.missing.is_empty(), "{name}: {:?}", s.missing),
                 Some(w) => {
@@ -1635,7 +1665,29 @@ mod tests {
         cfg.self_improve.signing_format = "x".into();
         let s = setup(&cfg, &FakeKeychain(None));
         assert!(!s.ok);
+        assert!(!s.has_key);
         assert_eq!(s.missing.len(), 5, "{:?}", s.missing);
+    }
+
+    #[test]
+    fn keychain_set_keeps_the_key_off_the_command_line() {
+        let key = "sk-ant-api03-abc_DEF-123";
+        let c = set_command();
+        assert_eq!(c.get_program(), "security");
+        let args: Vec<_> = c.get_args().collect();
+        assert_eq!(args, ["-i"]);
+        assert!(!args.iter().any(|a| a.to_string_lossy().contains(key)));
+        assert_eq!(
+            set_line(key).unwrap(),
+            format!("add-generic-password -U -s drovr-self-improve -a drovr -w \"{key}\"\n")
+        );
+    }
+
+    #[test]
+    fn keychain_set_refuses_keys_it_cannot_quote() {
+        for bad in ["", "sk\"x", "sk\\x", "sk\nx", "sk\rx"] {
+            assert!(set_line(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

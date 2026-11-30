@@ -1274,24 +1274,19 @@ mod tests {
     }
 
     #[test]
-    fn status_says_only_what_is_missing() {
+    fn status_says_whether_a_key_is_set_but_not_the_key() {
         let cfg = drovr_core::Config::default();
         let kc = FakeKeychain::default();
         let before = serde_json::to_value(drovr_core::self_improve::setup(&cfg, &kc)).unwrap();
         assert_eq!(before["ok"], false);
-        let missing = |v: &serde_json::Value| -> Vec<String> {
-            serde_json::from_value(v["missing"].clone()).unwrap()
-        };
-        // Settings tells "A key is set" from "No key set" by these words.
-        let no_key = |v: &serde_json::Value| missing(v).iter().any(|m| m.contains("personal key"));
-        assert!(no_key(&before));
+        assert_eq!(before["has_key"], false);
         super::save_personal_key(&kc, "sk-ant-secret").unwrap();
         let after = serde_json::to_value(drovr_core::self_improve::setup(&cfg, &kc)).unwrap();
-        assert!(!no_key(&after));
+        assert_eq!(after["has_key"], true);
         assert!(!after.to_string().contains("sk-ant-secret"));
         let mut keys: Vec<&String> = after.as_object().unwrap().keys().collect();
         keys.sort();
-        assert_eq!(keys, ["missing", "ok"]);
+        assert_eq!(keys, ["has_key", "missing", "ok"]);
     }
 
     #[test]

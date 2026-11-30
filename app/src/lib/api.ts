@@ -112,7 +112,7 @@ export type Proposal = {
   status: "pending" | "approved" | "dismissed" | "building" | "pr_opened" | "failed"; result: string;
 };
 /** What's still missing before a `drovr_change` can be approved. */
-export type SelfImproveSetup = { ok: boolean; missing: string[] };
+export type SelfImproveSetup = { ok: boolean; has_key: boolean; missing: string[] };
 export type SelfImproveConfig = {
   source_dir: string; model: string; max_budget_usd: number; git_email: string;
   signing_key: string; signing_format: string; claude_config_dir: string;
