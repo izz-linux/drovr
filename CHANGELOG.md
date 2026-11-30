@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.19.0](https://github.com/izz-linux/drovr/compare/v0.18.1...v0.19.0) (2026-11-30)
+
+
+### Features
+
+* let retros link skills and build drovr changes on a personal key ([#112](https://github.com/izz-linux/drovr/issues/112)) ([fae61b9](https://github.com/izz-linux/drovr/commit/fae61b978541670aa24fdc10f64f3b28f36f09f9))
+
 ## [0.18.1](https://github.com/izz-linux/drovr/compare/v0.18.0...v0.18.1) (2026-11-30)
 
 
