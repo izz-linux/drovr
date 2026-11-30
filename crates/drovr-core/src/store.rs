@@ -938,7 +938,8 @@ impl Store {
     }
 
     /// Messages addressed to `agent` (directly, to its group, or to everyone)
-    /// that it hasn't read yet.
+    /// that it hasn't read yet. A self-improvement builder gets only what
+    /// you or drovr sent it directly.
     pub fn unread(&self, agent: &str, group: &str) -> Result<Vec<Message>> {
         let last: i64 = self
             .db
@@ -951,10 +952,15 @@ impl Store {
             .unwrap_or(0);
         let mut stmt = self.db.prepare(
             "SELECT * FROM messages WHERE id > ?1 AND sender != ?2 AND \
-             (recipient = ?2 OR recipient = '*' OR (recipient = '@group' AND group_name = ?3 AND ?3 != '')) \
+             (recipient = ?2 OR recipient = '*' OR (recipient = '@group' AND group_name = ?3 AND ?3 != '')) AND \
+             (NOT EXISTS (SELECT 1 FROM agents WHERE name = ?2 AND stage = ?4) \
+              OR (recipient = ?2 AND sender IN ('human', 'drovr'))) \
              ORDER BY id",
         )?;
-        let rows = stmt.query_map(params![last, agent, group], message_row)?;
+        let rows = stmt.query_map(
+            params![last, agent, group, crate::self_improve::STAGE],
+            message_row,
+        )?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 

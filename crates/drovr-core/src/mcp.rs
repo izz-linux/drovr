@@ -5,7 +5,7 @@
 //! the permission prompt for headless runs.
 
 use crate::engine::{answer_text, Engine};
-use crate::store::{now, Item};
+use crate::store::{now, Agent, Item};
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
@@ -593,18 +593,27 @@ impl Server {
                         .map(|x| x.name)
                         .ok_or_else(|| anyhow!("your group has no orchestrator"))?;
                 }
+                // Builders hear only from you and drovr: never from an agent,
+                // a group or a broadcast (see `Store::unread`).
+                let builder = |x: &Agent| x.stage == crate::self_improve::STAGE;
                 let targets: Vec<String> = match to.as_str() {
                     "@group" => st
                         .agents(Some(&me.group_name))?
                         .into_iter()
+                        .filter(|x| x.name != me.name && !builder(x))
                         .map(|x| x.name)
-                        .filter(|n| *n != me.name)
                         .collect(),
                     "human" | "*" => vec![],
                     name => {
-                        st.agent(name)?.ok_or_else(|| {
+                        let to = st.agent(name)?.ok_or_else(|| {
                             anyhow!("no agent named {name}; call list_agents, or use `human` to message {}", self.engine.cfg.your_name())
                         })?;
+                        if builder(&to) {
+                            bail!(
+                                "{name} is a self-improvement builder; only {} can message it",
+                                self.engine.cfg.your_name()
+                            );
+                        }
                         vec![name.to_string()]
                     }
                 };
@@ -1487,6 +1496,73 @@ mod tests {
             .call("report_done", &json!({ "summary": "gave up" }))
             .unwrap();
         assert_eq!(b.last(), ("failed".into(), "finished without a PR".into()));
+    }
+
+    #[test]
+    fn agents_cannot_message_or_wake_a_builder() {
+        let mut cfg = Config::default();
+        cfg.defaults.auto_wake = false;
+        let (dir, store, engine) = builder_server("bmsg", cfg.clone());
+        for (name, group, stage) in [
+            ("lead", "g", ""),
+            ("api2", "g", ""),
+            ("self-g", "g", crate::self_improve::STAGE),
+        ] {
+            store
+                .add_agent(&Agent {
+                    name: name.into(),
+                    role: "worker".into(),
+                    group_name: group.into(),
+                    stage: stage.into(),
+                    ..Agent::default()
+                })
+                .unwrap();
+        }
+        let server = |me: &str| {
+            Server::new(
+                Engine::with(
+                    Store::open(&dir.join("t.db")).unwrap(),
+                    cfg.clone(),
+                    "drovr".into(),
+                ),
+                me.into(),
+            )
+        };
+        let unread = |name: &str, group: &str| store.unread(name, group).unwrap().len();
+
+        for (to, me) in [("self-b", "api"), ("self-g", "lead")] {
+            let err = server(me)
+                .call("send_message", &json!({ "to": to, "body": "do x" }))
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("self-improvement builder"),
+                "{err}"
+            );
+        }
+        server("api")
+            .call("send_message", &json!({ "to": "*", "body": "all" }))
+            .unwrap();
+        server("lead")
+            .call("send_message", &json!({ "to": "@group", "body": "group" }))
+            .unwrap();
+        assert_eq!(unread("self-b", ""), 0);
+        assert_eq!(unread("self-g", "g"), 0);
+        assert_eq!(unread("api2", "g"), 2);
+
+        // You and drovr still reach it.
+        engine.send_from_you("self-b", "", "carry on").unwrap();
+        store.send("drovr", "self-b", "approved", "").unwrap();
+        store.send("api", "self-b", "sneaky", "").unwrap();
+        let bodies: Vec<String> = store
+            .unread("self-b", "")
+            .unwrap()
+            .into_iter()
+            .map(|m| m.body)
+            .collect();
+        assert_eq!(bodies, ["carry on", "approved"]);
+        engine.send_from_you("*", "", "everyone").unwrap();
+        assert_eq!(unread("self-b", ""), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
