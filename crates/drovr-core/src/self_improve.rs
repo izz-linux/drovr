@@ -28,8 +28,7 @@ pub struct MacKeychain;
 
 impl Keychain for MacKeychain {
     fn get(&self) -> Result<String> {
-        let out = Command::new("security")
-            .args(["find-generic-password", "-s", KEYCHAIN_SERVICE, "-w"])
+        let out = find_command(true)
             .output()
             .map_err(|e| anyhow!("couldn't run security: {e}"))?;
         if !out.status.success() {
@@ -59,17 +58,44 @@ impl Keychain for MacKeychain {
         // Interactive mode can exit 0 after a failed command, so anything on
         // stderr is a failure too.
         if wrote.is_err() || !out.status.success() || !out.stderr.trim_ascii().is_empty() {
-            bail!("couldn't save the personal key to the Keychain");
+            bail!(SAVE_FAILED);
         }
-        Ok(())
+        confirm_saved(self, key)
     }
 
     fn exists(&self) -> bool {
-        Command::new("security")
-            .args(["find-generic-password", "-s", KEYCHAIN_SERVICE])
+        find_command(false)
             .output()
             .map(|o| o.status.success())
             .unwrap_or(false)
+    }
+}
+
+const SAVE_FAILED: &str = "couldn't save the personal key to the Keychain";
+
+/// `security find-generic-password` for drovr's item, by service and
+/// account, the same item `set` writes; with `-w` to print the key.
+fn find_command(password: bool) -> Command {
+    let mut c = Command::new("security");
+    c.args([
+        "find-generic-password",
+        "-s",
+        KEYCHAIN_SERVICE,
+        "-a",
+        KEYCHAIN_ACCOUNT,
+    ]);
+    if password {
+        c.arg("-w");
+    }
+    c
+}
+
+/// Reads the key back after saving it, since `security -i` can exit 0
+/// after a failed command. The key never leaves this function.
+fn confirm_saved(kc: &dyn Keychain, key: &str) -> Result<()> {
+    match kc.get() {
+        Ok(saved) if saved == key => Ok(()),
+        _ => bail!(SAVE_FAILED),
     }
 }
 
@@ -1688,6 +1714,42 @@ mod tests {
         for bad in ["", "sk\"x", "sk\\x", "sk\nx", "sk\rx"] {
             assert!(set_line(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn keychain_set_confirms_what_it_saved() {
+        let key = "sk-ant-api03-abc";
+        let cases = [
+            ("read back the same", Some(key), true),
+            ("read back something else", Some("sk-ant-api03-old"), false),
+            ("nothing to read back", None, false),
+        ];
+        for (name, stored, ok) in cases {
+            let res = confirm_saved(&FakeKeychain(stored.map(String::from)), key);
+            assert_eq!(res.is_ok(), ok, "{name}");
+            if let Err(e) = res {
+                assert_eq!(e.to_string(), SAVE_FAILED, "{name}");
+                assert!(!e.to_string().contains("sk-ant"), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn keychain_finds_the_item_set_writes() {
+        let args = |c: &Command| -> Vec<String> {
+            c.get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+        let item = [
+            "find-generic-password",
+            "-s",
+            "drovr-self-improve",
+            "-a",
+            "drovr",
+        ];
+        assert_eq!(args(&find_command(false)), item);
+        assert_eq!(args(&find_command(true)), [&item[..], &["-w"]].concat());
     }
 
     #[test]

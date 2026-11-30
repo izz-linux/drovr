@@ -2,6 +2,7 @@
   import { api, ago, type Proposal, type Retro, type RetroTicket, type SelfImproveSetup, type SkillsOverview } from "#lib/api.ts";
   import { app, act, select, toast } from "#lib/state.svelte.ts";
   import { md } from "#lib/md.ts";
+  import { isGithubPr } from "#lib/links.ts";
   import Modal from "./Modal.svelte";
 
   // Retros you started, with their proposals: approve one (which applies
@@ -172,7 +173,7 @@
             </div>
           {/if}
           {#if isCode(p) && p.status === "pr_opened" && p.result}
-            <div class="small">PR: <button class="link" onclick={() => api.openUrl(p.result)}>{p.result}</button></div>
+            <div class="small">PR: {#if isGithubPr(p.result)}<button class="link" onclick={() => api.openUrl(p.result)}>{p.result}</button>{:else}{p.result}{/if}</div>
           {/if}
           {#if isCode(p) && p.status === "failed" && p.result}<div class="small bad-text">Failed: {p.result}</div>{/if}
           {#if blocked && decidable(p)}
