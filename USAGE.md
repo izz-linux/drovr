@@ -429,7 +429,8 @@ The proposal says **failed**, with the reason, and **Approve again** starts a ne
 
 - **"not billing to the personal key":** the run's first line didn't show an API key as its source, or didn't come within 30 seconds, so drovr stopped it. Check that Settings says **A key is set**, that macOS let `security` read it, and that the base `settings.json` in `claude_config_dir` doesn't set a login of its own. The first request may already have been billed.
 - **"the signing key can't sign":** the approval failed before the builder started, and the proposal keeps its status. drovr tried it in `~/.local/share/drovr/self-improve/publish`; try `git commit-tree -S` with the same key yourself, or fix `signing_key` and `signing_format`.
-- **"already being approved":** another approval of the same proposal is still starting its builder. Wait for it.
+- **"already being approved":** another approval of the same proposal is still starting its builder. Wait for it. The error names the lock file; a lock left by a drovr that quit is taken over on its own, and you can delete it if no approval is running.
+- **"drovr won't read your repository"** or **"couldn't read <branch>":** the builder's `.git` has a symlink, a hard link or a borrowed object (alternates) in it, so drovr refused to publish it. The build stays **building**; look at its folder.
 - **Out of budget, or an error:** the run's error is the reason. Raise `self_improve.max_budget_usd`, or narrow the spec in a later retro.
 - **Done without a PR:** the builder called `report_done` before drovr opened its PR (`report_ready` failed, or it never called it). Look at its output in the Agents view and its folder.
 - **You stopped or removed it** before drovr opened its PR: that fails the build too.
