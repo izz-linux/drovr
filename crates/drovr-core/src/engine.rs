@@ -3422,8 +3422,17 @@ mod tests {
         std::fs::read_to_string(path).unwrap()
     }
 
+    /// A temporary folder, removed when it's dropped.
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     /// A standing file that links `links`, with skills under `skills/`.
-    fn skills_engine(case: &str, standing: &str, skills: &[(&str, &str)]) -> (PathBuf, Engine) {
+    fn skills_engine(case: &str, standing: &str, skills: &[(&str, &str)]) -> (TempDir, Engine) {
         let dir = std::env::temp_dir().join(format!("drovr-skl-{}-{case}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         for (name, body) in skills {
@@ -3456,7 +3465,7 @@ mod tests {
                 })
                 .unwrap();
         }
-        (dir, engine)
+        (TempDir(dir), engine)
     }
 
     #[test]
@@ -3499,7 +3508,7 @@ mod tests {
     #[test]
     fn linked_skills_share_the_cap() {
         let (_d, engine) = skills_engine(
-            "cap",
+            "linkcap",
             &format!(
                 "{}\n\n## Always load\n\n- big-a\n- big-b\n- big-c\n",
                 "x".repeat(50_000)
@@ -3510,7 +3519,7 @@ mod tests {
                 ("big-c", &"c".repeat(15_000)),
             ],
         );
-        let p = prompt_of(&engine, "cap-solo");
+        let p = prompt_of(&engine, "linkcap-solo");
         assert!(
             p.contains("drovr left out the rest"),
             "{}",
@@ -3560,11 +3569,12 @@ mod tests {
 
     #[test]
     fn a_builders_run_starts_its_own_guard() {
+        let tmp = TempDir(
+            std::env::temp_dir().join(format!("drovr-guard-script-{}", std::process::id())),
+        );
+        std::fs::create_dir_all(&tmp.0).unwrap();
         let engine = Engine::with(
-            Store::open(
-                &std::env::temp_dir().join(format!("drovr-guard-script-{}.db", std::process::id())),
-            )
-            .unwrap(),
+            Store::open(&tmp.0.join("t.db")).unwrap(),
             Config::default(),
             "/opt/drovr".into(),
         );
