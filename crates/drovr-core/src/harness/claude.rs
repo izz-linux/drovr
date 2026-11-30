@@ -317,6 +317,25 @@ fn typed_prompt(content: &Value) -> Option<String> {
         .then(|| t.to_string())
 }
 
+/// What a failed run's `result` line says went wrong: its result text, its
+/// errors, or else its subtype (`error_max_budget_usd`, …).
+fn error_text(v: &Value) -> String {
+    let errors: Vec<&str> = v["errors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    [
+        v["result"].as_str().unwrap_or("").trim().to_string(),
+        errors.join("; "),
+        v["subtype"].as_str().unwrap_or("").to_string(),
+    ]
+    .into_iter()
+    .find(|s| !s.is_empty())
+    .unwrap_or_default()
+}
+
 /// Claude Code's `--output-format stream-json`.
 fn claude_event(v: &Value) -> Event {
     match v["type"].as_str() {
@@ -385,6 +404,7 @@ fn claude_event(v: &Value) -> Event {
         }
         Some("result") => Event::End(json!({
             "is_error": v["is_error"] == true,
+            "error": (v["is_error"] == true).then(|| error_text(v)),
             "session_id": v["session_id"],
             "total_cost_usd": v["total_cost_usd"],
             "duration_ms": v["duration_ms"],
@@ -563,6 +583,36 @@ mod tests {
         assert_eq!(end["models"], json!(["claude-sonnet-5-5"]));
         // The run's last line still shows the cost, not tokens.
         assert!(end["input_tokens"].is_null());
+    }
+
+    #[test]
+    fn an_error_end_says_what_went_wrong() {
+        let cases = [
+            (
+                json!({ "type": "result", "subtype": "error_max_budget_usd", "is_error": true }),
+                json!("error_max_budget_usd"),
+            ),
+            (
+                json!({ "type": "result", "subtype": "error_during_execution", "is_error": true,
+                        "errors": ["one", "two"] }),
+                json!("one; two"),
+            ),
+            (
+                json!({ "type": "result", "subtype": "success", "is_error": true,
+                        "result": "API Error: 401" }),
+                json!("API Error: 401"),
+            ),
+            (
+                json!({ "type": "result", "subtype": "success", "is_error": false, "result": "done" }),
+                Value::Null,
+            ),
+        ];
+        for (v, want) in cases {
+            let Event::End(end) = claude_event(&v) else {
+                panic!("not an end")
+            };
+            assert_eq!(end["error"], want, "{v}");
+        }
     }
 
     #[test]
