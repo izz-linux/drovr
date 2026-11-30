@@ -95,7 +95,7 @@ Approving a `drovr_change` starts one agent through the Claude Code harness. On 
   - no `claude.extra_args`;
   - no `--settings` from `memory`;
   - no standing instructions and no skills index (the human's work rules don't apply to drovr's repo; the repo's `CLAUDE.md` does);
-  - the drovr MCP server limited to `ask_human`, `set_status`, `report_pr` (new, below) and `report_done`.
+  - the drovr MCP server limited to `ask_human`, `set_status`, `report_ready` (new, below) and `report_done`.
 - **Environment** (through `headless_env`, which already exists):
   - `ANTHROPIC_API_KEY`: the personal key, read from the macOS Keychain (service `drovr-self-improve`) when the run starts. It's never written to config, the ledger or logs, and the existing redaction already covers `sk-ant-` keys.
   - `CLAUDE_CONFIG_DIR`: a separate folder, `self_improve.claude_config_dir` (default `~/.local/share/drovr/self-improve/claude`), so the work login and the work `settings.json` don't apply.
@@ -118,11 +118,11 @@ Approving a `drovr_change` starts one agent through the Claude Code harness. On 
 - **States** (my call). A `drovr_change` proposal moves through these states:
   - `pending` → `approved`, written when the human approves it;
   - → `building`, once the builder starts;
-  - → `pr_opened`, when the builder calls `report_pr` with the URL; the URL goes in `result`;
+  - → `pr_opened`, once drovr has opened the PR after the builder calls `report_ready`; the URL goes in `result`;
   - or → `failed` with the reason, if the builder stops, errors, runs out of budget, fails the billing check, or calls `report_done` without opening a PR.
 
   A `failed` proposal can be approved again, which starts a new builder on a new branch. Each transition is a line in `decisions.jsonl` and the tickets' ledgers. The builder shows up in the app like any other agent.
-- **`report_pr`** is a new MCP tool, only for builder agents: `{url}`. drovr checks that the URL is a PR on the `source_dir` repo's `origin`.
+- **`report_ready`** is a new MCP tool, only for builder agents: `{title, body}`. (Final fix wave: it replaced `report_pr {url}`. The builder works in a standalone clone with no remote and only commits; drovr, outside the sandbox, checks the commits, signs them in its own publish clone, pushes the branch and runs `gh pr create`, then checks the URL is a PR on the `source_dir` repo's `origin`.)
 - **Spend** (my call). Builder runs are tagged `billing: "personal"` in the spend log. Insights shows them as their own line, and the evidence later retros read leaves them out, so personal spend doesn't skew the cost proposals.
 
 **Setup check, before Approve is enabled:** `source_dir` is a git repo; the Keychain item exists; `git_email` is set; the signing key is set and usable (`git` can sign a test object in the worktree, or the check reports it can't). The UI lists whatever is missing.

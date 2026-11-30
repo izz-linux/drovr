@@ -59,7 +59,8 @@ drovr is at version 0.18.0. <!-- x-release-please-version -->
 **Not yet checked:**
 
 - Codex agents with a logged-in Codex, doing real work.
-- A self-improvement build with a real Claude Code and personal key: the `apiKeySource` the init line reports under `apiKeyHelper` (the check was written against a stand-in), the Bash sandbox, and saving the key from Settings.
+- A self-improvement build with a real Claude Code and personal key: the `apiKeySource` the init line reports under `apiKeyHelper` (the check was written against a stand-in), whether `security find-generic-password` (the key helper) is blocked inside the Bash sandbox, the sandbox itself, and saving the key from Settings.
+- drovr publishing a build to the real GitHub: pushing over SSH through your agent, and `gh pr create` (tested against a local origin and a stand-in `gh`).
 
 ## Quick start
 
@@ -389,37 +390,50 @@ The standing skill in `defaults.instructions` reaches every agent, so it fills u
 
 ### Self-improvement
 
-When the retro finds something only a code change to drovr would fix, it proposes a `drovr_change`. Approving one starts a **builder**, a Claude Code agent that makes the change in a worktree of your drovr checkout and opens a PR. It's billed to your **personal** Anthropic API key, and it commits as your personal identity. It never uses your work login, your work settings or a gateway. Set it up under `[self_improve]`, and save the key in Settings → **Self-improvement** (see [USAGE.md](USAGE.md#set-up-self-improvement)). Until everything is set up, **Approve** on a `drovr_change` is disabled and lists what's missing.
+When the retro finds something only a code change to drovr would fix, it proposes a `drovr_change`. Approving one starts a **builder**, a Claude Code agent that makes the change in its own clone of drovr and commits it; drovr then signs it, pushes it and opens the PR. It's billed to your **personal** Anthropic API key, and it commits as your personal identity. It never uses your work login, your work settings or a gateway. Set it up under `[self_improve]`, and save the key in Settings → **Self-improvement** (see [USAGE.md](USAGE.md#set-up-self-improvement)). Until everything is set up, **Approve** on a `drovr_change` is disabled and lists what's missing.
 
-**The key** is kept in the macOS Keychain (service `drovr-self-improve`, account `drovr`). Settings saves it and only ever says whether one is set. The builder's Claude Code gets it through its `apiKeyHelper` setting, which reads the Keychain item, so the key is never in the builder's environment or any process it starts. macOS may ask once to allow `security` to read it.
+**The key** is kept in the macOS Keychain (service `drovr-self-improve`, account `drovr`). Settings saves it and only ever says whether one is set. The builder's Claude Code gets it through its `apiKeyHelper` setting, which reads the Keychain item, so the key is never in the builder's environment or any process it starts.
 
 **Why it's kept apart:** on a work Mac, Claude Code is signed in to your work account, and your settings may route it through a gateway. The builder starts from a blank Claude Code setup:
 
-- **Its own folder:** a git worktree under drovr's data folder, `self-improve/worktrees/<branch>`, on a new `feat/<slug>` or `fix/<slug>` branch (from the title's type) off `origin/main`. Its git identity is set in that worktree only: `user.email`, `user.signingkey`, `gpg.format` and `commit.gpgsign`. drovr checks the key can sign before the builder starts.
+- **Its own folder:** a repository of its own under drovr's data folder, `self-improve/worktrees/<branch>`, with its `.git` inside. drovr runs `git fetch origin main` in your checkout, fetches that `origin/main` into the new folder (no hardlinks, and none of your other branches) and checks it out on a new `feat/<slug>` or `fix/<slug>` branch (from the title's type). The folder has **no remote**. Its git config has your `user.name`, `self_improve.git_email` and `commit.gpgsign = false`: the builder's commits stay unsigned until drovr signs them.
+- **drovr's publish clone:** `self-improve/publish` in drovr's data folder, a normal clone of your checkout's `origin` URL, made on first use. drovr signs and pushes from there, as you, with your SSH agent and `gh`; the builder can't reach it. Before a builder starts, drovr checks there that your key can sign.
 - **Its own Claude Code config:** `CLAUDE_CONFIG_DIR` is `<claude_config_dir>/<builder name>`, with no login in it. Its `settings.json` is yours from `<claude_config_dir>/settings.json`, if you keep one there, with drovr's on top. It runs the plain `claude` on `PATH` with `--setting-sources user` and `--strict-mcp-config`: not `claude.command` or `claude.extra_args`, no shared memory, no standing instructions or skills index, no project settings and no MCP servers but drovr's. The repo's `CLAUDE.md` still applies.
-- **Its own environment:** it starts empty, with only `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TERM` and `SSH_AUTH_SOCK` passed on, plus drovr's `DROVR_HOME` and `DROVR_AGENT`. Your tokens, cloud credentials and `ANTHROPIC_*` variables don't reach it.
+- **Its own environment:** it starts empty, with only `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `LANG`, `LC_ALL`, `LC_CTYPE` and `TERM` passed on, `DROVR_CONFIG` and `XDG_CONFIG_HOME` when they're set (so its MCP server and hooks read the config the app does), and drovr's `DROVR_HOME` and `DROVR_AGENT`. Your tokens, cloud credentials, SSH agent and `ANTHROPIC_*` variables don't reach it. Only its drovr MCP server, which publishes the build, gets `SSH_AUTH_SOCK`.
 - **What it reads:** `Read` deny rules (which also cover Grep and Glob) shut off everything under your home folder and drovr's data folder, except its worktree and its caches.
-- **Its commands:** Claude Code's Bash sandbox is on, with no unsandboxed fallback. Commands write only to the worktree and the builder's own caches, `self-improve/cache/<name>/{cargo,target,pnpm}` in drovr's data folder (through `CARGO_HOME`, `CARGO_TARGET_DIR` and `npm_config_store_dir`), and reach only crates.io, npm and GitHub. The builder can't write `.git`, `.claude` or `.mcp.json` in its worktree, so it can't give itself permissions, hooks or MCP servers.
-- **What runs without asking:** reading and editing inside the worktree, and Bash commands there that fit a fixed list (`cargo build`, `test`, `check`, `clippy`, `fmt` and `run`; `pnpm install` with `--frozen-lockfile` or `--offline`, and `pnpm check`, `build`, `test` and `cli`; plain file commands such as `ls`, `cat`, `cp` and `rm`; `git` `status`, `diff`, `log`, `add`, `commit`, `push` and a few more, pushing only to a `feat/`, `fix/` or other typed branch; `gh pr create` and `gh pr view`). Everything else comes to your Inbox, whatever `permissions.auto_allow` and `defaults.permission_mode` say. `rg` and `find` aren't on the list: the builder uses Claude Code's Grep and Glob.
-- **Its tools:** only `ask_human`, `set_status`, `report_pr` and `report_done` from drovr, plus `approve` as its permission prompt.
-- **Its budget and model:** `--max-budget-usd` from `self_improve.max_budget_usd` ($10), and `self_improve.model`, or Claude Code's default.
+- **Its commands:** Claude Code's Bash sandbox is on, with no unsandboxed fallback. Commands write only to the worktree and the builder's own caches, `self-improve/cache/<name>/{cargo,target,pnpm}` in drovr's data folder (through `CARGO_HOME`, `CARGO_TARGET_DIR` and `npm_config_store_dir`), and reach only crates.io and npm. Besides what the `Read` rules leave, they read only `~/.gitconfig`, `~/.config/git`, `~/.cargo/bin`, `~/.rustup` and each folder on `PATH` under your home, exactly (a `bin` from nvm, mise or asdf brings its whole toolchain version), and never a folder that holds or is inside drovr's data folder or `claude_config_dir`. Not GitHub, `gh`'s config, SSH files or the signing key. The builder's file tools can't write `.git`, `.claude` or `.mcp.json` in its folder, so it can't give itself permissions, hooks or MCP servers; git itself writes `.git` when the builder runs `git add` or `git commit`.
+- **What runs without asking:** reading and editing inside the worktree, and Bash commands there that fit a fixed list (`cargo build`, `test`, `check`, `clippy`, `fmt` and `run`; `pnpm install` with `--frozen-lockfile` or `--offline`, and `pnpm check`, `build`, `test` and `cli`; plain file commands such as `ls`, `cat`, `cp` and `rm`; `git` `status`, `diff`, `log`, `add`, `commit` and a few more). `git push`, `git fetch` and `gh` aren't on it. Everything else comes to your Inbox, whatever `permissions.auto_allow` and `defaults.permission_mode` say. `rg` and `find` aren't on the list: the builder uses Claude Code's Grep and Glob.
+- **Its tools:** only `ask_human`, `set_status`, `report_ready` and `report_done` from drovr, plus `approve` as its permission prompt.
+- **Its messages:** only you and drovr can message it. Other agents can't message or wake it, and it isn't part of `@group` or a broadcast.
+- **Its budget and model:** `--max-budget-usd` from `self_improve.max_budget_usd` ($10) for each run, and `self_improve.model`, or Claude Code's default.
 
 **The billing check.** Every builder run starts a `drovr hook guard` beside it. The guard reads the run's first `system`/`init` line and stops the run unless its `apiKeySource` is `user`, `project`, `org`, `temporary` or `apiKeyHelper`: an API key. A missing value, `oauth` (a subscription login) or no init line within 30 seconds stops it too, and the build fails with "not billing to the personal key" and the reason. The check bounds what a wrong setup can spend; it doesn't prevent it, since the first request may already have gone out when it stops the run.
 
 **States.** A `drovr_change` goes **pending → approved → building**, then **pr_opened** or **failed**:
 
 - **building:** once the builder has started. It shows in the app like any other agent, named `self-<slug>`.
-- **pr_opened:** when it calls `report_pr`. drovr accepts only `https://github.com/<owner>/<repo>/pull/<n>` on your checkout's `origin` repo. The builder pushes with `git push origin <branch>`. **Retros** shows the PR link.
-- **failed,** with the reason: the billing check, a run that errors or runs out of budget, `report_done` without a PR, or you stopping or removing the builder. **Approve again** starts a new builder on a new branch.
+- **pr_opened:** once drovr has opened its PR. The builder commits its work and calls `report_ready` with the PR's title and description. drovr, outside the sandbox:
+  1. checks the proposal is **building** and the title is a Conventional Commit;
+  2. in its publish clone, runs `git fetch origin main` and fetches the builder's branch from its folder (with `core.fsmonitor` and `core.hooksPath` off; nothing in the builder's repo config runs);
+  3. checks the branch starts from the `origin/main` the builder started on, and that its commits since then are at least one, none a merge, and each a single-line message with no body or trailers;
+  4. drops any `Co-Authored-By:` trailer and "Generated with Claude Code" line from the description;
+  5. signs every commit with `self_improve.signing_key` (`git rebase --force-rebase --gpg-sign`), pushes the branch with `git push origin <branch>`, and runs `gh pr create --head <branch> --base main`;
+  6. accepts only `https://github.com/<owner>/<repo>/pull/<n>` on your checkout's `origin` repo.
 
-Each change of state is a line in the retro's `decisions.jsonl` and in its tickets' records. The worktree is kept when a build ends, for you to look at; its caches are removed.
+  If a step fails, the builder gets the error and the build stays **building**, so it can fix its commits and call `report_ready` again. If `gh` fails after the push, drovr deletes the pushed branch. **Retros** shows the PR link.
+- **failed,** with the reason: the billing check, a run that errors or runs out of budget, `report_done` before drovr opened a PR, or you stopping or removing the builder before drovr opens its PR. **Approve again** starts a new builder on a new branch.
+
+A proposal is approved once at a time: while one approval is starting a builder, another fails with "already being approved", and **Retros** turns its buttons off until the first is back.
+
+Each change of state is a line in the retro's `decisions.jsonl` and in its tickets' records. The builder's folder is kept when a build ends, for you to look at; its caches are removed.
 
 **Spend:** builder runs are tagged personal in the spend log. Insights shows them on their own line, **Personal (drovr builds)**, and leaves them out of every other figure. Builders have no ticket, so retros don't count their runs either.
 
 **Limits.** These are accepted risks:
 
 - **Code the builder writes runs.** `build.rs`, tests and `package.json` scripts run through cargo and pnpm. The sandbox confines them, but they can write `$TMPDIR` and reach the allowed domains.
-- **That code can read the `gh` token,** which the builder needs to open PRs, and your signing key.
+- **Any process running as you can read the personal key** from the Keychain without a prompt: drovr saves it with no access list.
+- **The budget is per run.** Each run, including each time the builder is woken (by an answer or your message), gets a fresh `self_improve.max_budget_usd`.
 - **Enterprise managed settings** (`/Library/Application Support/ClaudeCode/managed-settings.json`) still apply to the builder, and nothing can turn them off.
 - **You review every PR before merging it.** Nothing merges or releases on its own; release-please and the signed release flow stay the only way to ship.
 
@@ -743,14 +757,14 @@ Agents read text other people write (tickets, pages, Slack messages), and that t
 | `handoff` | A stage agent ends its stage; you approve it or send it back. Only with `workflow.enabled`, in a group made with it on |
 | `checkpoint` | The build stage writes where it is, to continue in a fresh session. Only with `workflow.enabled`, in a group made with it on |
 | `submit_proposals` | A retro's agent submits its proposals, each with evidence. Only with `workflow.enabled` |
-| `report_pr` | A self-improvement builder reports the PR it opened. Only `https://github.com/<owner>/<repo>/pull/<n>` on the `origin` of `self_improve.source_dir`. Builders only |
+| `report_ready` | A self-improvement builder's work is committed: drovr checks its commits, signs them, pushes its branch and opens the PR with the given title and description. Needs the proposal **building**. Builders only |
 | `report_done` | Mark the task finished, with a summary |
 | `record_decision` | Record a decision the agent made itself (question, options, choice, why) in the ticket's record. Only with `workflow.enabled` |
 | `draft_jira_update` | Draft a Jira comment or status move for you to edit and post. Only with `workflow.enabled` |
 | `wait_for_release` | Wait for a release of `owner/repo` and be woken when it's published (see [Releases agents wait for](#releases-agents-wait-for)); `clear` stops waiting. Orchestrators can set a worker's wait with `agent`. Only with `workflow.enabled` |
 | `approve` | The permission prompt used by headless runs (OpenCode's plugin reaches the same check through `drovr hook permission`) |
 
-A self-improvement builder gets only `ask_human`, `set_status`, `report_pr` and `report_done`, plus `approve` as its permission prompt.
+A self-improvement builder gets only `ask_human`, `set_status`, `report_ready` and `report_done`, plus `approve` as its permission prompt.
 
 ## Configuration
 
@@ -808,12 +822,12 @@ drovr reads `~/.config/drovr/config.toml`. Every key is optional, and [`config.e
 | `retro.model` | `""` | The retro agent's model; empty for the default |
 | `retro.skills_dir` | `"~/.claude/skills"` | Where approved skill proposals are written |
 | `retro.hide_decided` | `true` | Hide a ticket from the retro picker once you've decided every proposal of its retros, until there's new work on it |
-| `self_improve.source_dir` | `""` | Your drovr checkout. Retros may read it, and a `drovr_change` is built in a worktree of it. Empty turns `drovr_change` off (see [Self-improvement](#self-improvement)) |
+| `self_improve.source_dir` | `""` | Your drovr checkout. Retros may read it, and a `drovr_change` is built from its `origin/main` and published to its `origin`, which must be on GitHub. Empty turns `drovr_change` off (see [Self-improvement](#self-improvement)) |
 | `self_improve.model` | `""` | The builder's model; empty for Claude Code's default |
 | `self_improve.max_budget_usd` | `10` | The most one builder run may spend (`--max-budget-usd`); `defaults.max_budget_usd` doesn't apply to it |
-| `self_improve.git_email` | `""` | The builder's commit email, set in its worktree only |
-| `self_improve.signing_key` | `""` | The builder's signing key: a path to an SSH key, or a GPG key id. Commits are always signed |
-| `self_improve.signing_format` | `"ssh"` | `ssh` or `openpgp` (git's `gpg.format`) |
+| `self_improve.git_email` | `""` | The builder's commit email, set in its folder and drovr's publish clone only |
+| `self_improve.signing_key` | `""` | The key drovr signs the builder's commits with, outside the sandbox: a path to an SSH key, or a GPG key id. Pushed commits are always signed |
+| `self_improve.signing_format` | `"ssh"` | `ssh` or `openpgp` (git's `gpg.format`). Signing happens outside the sandbox, so `openpgp` works as it does for your own commits |
 | `self_improve.claude_config_dir` | `"~/.local/share/drovr/self-improve/claude"` | The builder's own Claude Code config, apart from your work login. Each builder gets `<claude_config_dir>/<name>`, on top of a `settings.json` you may keep here. The personal key isn't here: it's in the Keychain, saved from Settings |
 | `permissions.auto_allow` | read-only tools, `WebSearch` and `mcp__drovr__*` | Tools headless agents use without asking; a trailing `*` matches a prefix. `Tool(glob)` allows a tool only for files the glob matches, e.g. `Write(~/.claude/plans/**)`: `~` is your home, `*` matches within one path segment, `**` any number of them, relative paths are from the agent's folder, and every file a call touches (each one in a patch) must match. `WebFetch` asks in the Inbox: with `Read` allowed too, an agent misled by text in a ticket, page or Slack message could otherwise send your files to any URL. Add it back if you accept that. |
 | `permissions.wait_seconds` | `900` | How long a permission request waits for you before it's denied |
@@ -912,7 +926,8 @@ If your herdr version takes different arguments, edit these templates instead of
 | State (agents, messages, inbox, notes) | `~/.local/share/drovr/drovr.db` |
 | Each agent's run logs, prompts and MCP config | `~/.local/share/drovr/agents/<name>/` |
 | Worktrees (if `defaults.worktrees`) | `~/.local/share/drovr/worktrees/<name>/` |
-| Self-improvement builders' worktrees, kept after a build | `~/.local/share/drovr/self-improve/worktrees/<branch>/` |
+| Self-improvement builders' folders, kept after a build | `~/.local/share/drovr/self-improve/worktrees/<branch>/` |
+| drovr's publish clone, where it signs and pushes builds | `~/.local/share/drovr/self-improve/publish/` |
 | A builder's caches, removed when its build ends | `~/.local/share/drovr/self-improve/cache/<name>/` |
 | A builder's Claude Code config | `<self_improve.claude_config_dir>/<name>/` |
 | The personal API key | the macOS Keychain, service `drovr-self-improve`, account `drovr` |

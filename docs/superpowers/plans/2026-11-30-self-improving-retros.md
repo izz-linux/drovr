@@ -31,7 +31,7 @@
   - every other `self_improve` key `""`.
 - Standing instructions cap: 60,000 characters, with linked skills included. The warning is at 80% (48,000).
 - Proposal states: `pending`, `approved`, `dismissed`, `building`, `pr_opened`, `failed`.
-- The builder's MCP tools are exactly `ask_human`, `set_status`, `report_pr`, `report_done`, plus `approve` for its permission prompts.
+- The builder's MCP tools are exactly `ask_human`, `set_status`, `report_ready` (it replaced `report_pr` in the final fix wave: drovr signs, pushes and opens the PR), `report_done`, plus `approve` for its permission prompts.
 - Environment variables removed for the builder: every inherited variable starting with `ANTHROPIC_` or `CLAUDE_CODE_`, plus `datadog::env`, before `ANTHROPIC_API_KEY` and `CLAUDE_CONFIG_DIR` are set.
 
 ## Review Focus

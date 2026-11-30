@@ -399,14 +399,15 @@ A linked skill loads in full for every agent; the rest are listed in each agent'
 
 1. **Set up self-improvement first** (below). Until then, **Approve** is disabled and lists what's missing.
 2. **Read the spec:** **Evidence (N) and the spec** under the proposal shows it, as Markdown.
-3. **Approve.** drovr makes a worktree of your checkout on a new `feat/…` or `fix/…` branch, checks your key can sign there, and starts a builder, `self-<slug>`. The proposal says **building**. Its permission requests for anything outside its worktree come to the Inbox, like any agent's.
-4. **Review the PR.** When the builder opens it, the proposal says **pr opened**, with the link. Review and merge it as you would any other; nothing merges on its own.
+3. **Approve.** drovr checks your key can sign (in its publish clone), makes the builder its own clone of your checkout's `origin/main` on a new `feat/…` or `fix/…` branch, with no remote, and starts a builder, `self-<slug>`. The proposal says **building**, and **Approve** and **Dismiss** stay off while the approval is going. Its permission requests for anything outside its folder come to the Inbox, like any agent's; only you can message it.
+4. **drovr opens the PR.** The builder commits its work, one-line Conventional Commit messages, and calls `report_ready` with the PR's title and description. drovr checks the commits, signs them with your key, pushes the branch and runs `gh pr create`, as you and outside the sandbox. If something's wrong, such as a commit message with a body, the builder is told and tries again.
+5. **Review the PR.** The proposal says **pr opened**, with the link. Review and merge it as you would any other; nothing merges on its own.
 
 ### Set up self-improvement
 
-A drovr change is built on your personal Anthropic API key and signed as your personal identity, apart from your work login. You need `gh` signed in to GitHub as you, and a clone of drovr whose `origin` is drovr's GitHub repo.
+A drovr change is built on your personal Anthropic API key and signed as your personal identity, apart from your work login. You need `gh` signed in to GitHub as you, a clone of drovr whose `origin` is drovr's GitHub repo, and push access to it with the credentials (such as your SSH agent) your own pushes use: drovr pushes as you.
 
-1. **Save the key:** Settings → **Self-improvement**, paste the key, **Save key**. It goes to the macOS Keychain (service `drovr-self-improve`), and Settings only says **A key is set**. The first build may make macOS ask to allow `security` to read it: allow it.
+1. **Save the key:** Settings → **Self-improvement**, paste the key, **Save key**. It goes to the macOS Keychain (service `drovr-self-improve`), and Settings only says **A key is set**.
 2. **Fill in `[self_improve]`** in Settings:
 
    ```toml
@@ -418,19 +419,20 @@ A drovr change is built on your personal Anthropic API key and signed as your pe
    max_budget_usd = 10               # the most one builder run may spend
    ```
 
-   - **The signing key:** with `ssh`, the path to a private key. With `openpgp`, a key id `gpg --list-secret-keys` shows. Add it to GitHub as a signing key if you want the commits shown as verified.
+   - **The signing key:** with `ssh`, the path to a private key. With `openpgp`, a key id `gpg --list-secret-keys` shows. drovr signs outside the sandbox, so either works as it does for your own commits, your SSH agent or passphrase prompt included. Add it to GitHub as a signing key if you want the commits shown as verified.
    - **`claude_config_dir`** (default `~/.local/share/drovr/self-improve/claude`) holds each builder's Claude Code config. You don't need to log in there. A `settings.json` you put in it is the base each builder's settings start from.
 3. **Check it:** Settings → **Self-improvement** lists what's still missing: `source_dir` isn't a git repo, no key, no `git_email` or `signing_key`, or a `signing_format` other than `ssh` or `openpgp`. Once the list is gone, **Approve** works on `drovr_change` proposals.
 
 ### When a build fails
 
-The proposal says **failed**, with the reason, and **Approve again** starts a new builder on a new branch. Its worktree stays at `~/.local/share/drovr/self-improve/worktrees/<branch>` for you to look at; remove it with `git worktree remove` in your checkout when you're done.
+The proposal says **failed**, with the reason, and **Approve again** starts a new builder on a new branch. Its folder stays at `~/.local/share/drovr/self-improve/worktrees/<branch>` for you to look at; it's a repository of its own, so delete the folder when you're done.
 
 - **"not billing to the personal key":** the run's first line didn't show an API key as its source, or didn't come within 30 seconds, so drovr stopped it. Check that Settings says **A key is set**, that macOS let `security` read it, and that the base `settings.json` in `claude_config_dir` doesn't set a login of its own. The first request may already have been billed.
-- **"the signing key can't sign":** the approval failed before the builder started, and the proposal keeps its status. Try `git commit-tree -S` with the same key yourself, or fix `signing_key` and `signing_format`.
+- **"the signing key can't sign":** the approval failed before the builder started, and the proposal keeps its status. drovr tried it in `~/.local/share/drovr/self-improve/publish`; try `git commit-tree -S` with the same key yourself, or fix `signing_key` and `signing_format`.
+- **"already being approved":** another approval of the same proposal is still starting its builder. Wait for it.
 - **Out of budget, or an error:** the run's error is the reason. Raise `self_improve.max_budget_usd`, or narrow the spec in a later retro.
-- **Done without a PR:** the builder called `report_done` before `report_pr`. Look at its output in the Agents view and its worktree.
-- **You stopped or removed it:** that fails the build too.
+- **Done without a PR:** the builder called `report_done` before drovr opened its PR (`report_ready` failed, or it never called it). Look at its output in the Agents view and its folder.
+- **You stopped or removed it** before drovr opened its PR: that fails the build too.
 
 ### Have an agent write a Confluence page
 
