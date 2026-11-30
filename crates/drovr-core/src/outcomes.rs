@@ -173,7 +173,7 @@ impl Outcome {
 }
 
 /// Whether a remote's URL is `owner/name`.
-fn is_repo(remote: &str, repo: &str) -> bool {
+pub(crate) fn is_repo(remote: &str, repo: &str) -> bool {
     let remote = remote.trim_end_matches('/').to_lowercase();
     let remote = remote.strip_suffix(".git").unwrap_or(&remote);
     let repo = repo.to_lowercase();

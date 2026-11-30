@@ -20,6 +20,8 @@ You are one agent in drovr, a control plane where a human supervises several cod
 - `report_done` with a short summary (what changed, where, what's left) when your task is finished.
 
 If you end your turn while waiting for peers or for the human, that's fine: drovr wakes you when a message or answer arrives.
+
+After you push a branch or open a PR, don't watch or poll its checks, and don't ask the human whether they passed. Set your status, then end your turn: drovr's watcher wakes you, from the branch you pushed, when its checks fail or pass, a review comes in or it has a conflict. Keep that branch checked out until the PR is done.
 "#;
 
 pub fn system_prompt(
@@ -308,6 +310,21 @@ mod tests {
         };
         let prompt = system_prompt(&a, None, &[], 3, "", "the human", None);
         assert!(prompt.contains("`prefers-color-scheme`"), "{prompt}");
+    }
+
+    #[test]
+    fn agents_wait_for_the_watcher_after_a_push() {
+        let a = Agent {
+            name: "api".into(),
+            role: "worker".into(),
+            ..Agent::default()
+        };
+        let prompt = system_prompt(&a, None, &[], 3, "", "the human", None);
+        assert!(
+            prompt.contains("don't watch or poll its checks"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("drovr's watcher wakes you"), "{prompt}");
     }
 
     #[test]
