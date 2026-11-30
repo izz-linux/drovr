@@ -1,9 +1,9 @@
 name: Release
 
-# Builds a signed, notarized drovr.app/.dmg and attaches it to the GitHub
-# Release for a version tag. Only release-please.yml runs it, when a release
-# PR is merged; a tag pushed by hand builds nothing. Signing works like
-# scripts/build-signed.sh; see docs/signing.md for the secrets it needs.
+# Builds a signed, notarized drovr.app/.dmg (build-dmg.yml) and attaches it to
+# the GitHub Release for a version tag. Only release-please.yml runs it, when a
+# release PR is merged; a tag pushed by hand builds nothing. See
+# docs/signing.md for the secrets it needs.
 on:
   workflow_call:
     inputs:
@@ -20,9 +20,12 @@ permissions:
   contents: write # to attach the .dmg and set the title
 
 jobs:
-  release:
-    runs-on: macos-15
-    environment: release
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     env:
       TAG: ${{ inputs.tag }}
     steps:
@@ -31,139 +34,44 @@ jobs:
           ref: ${{ inputs.tag }}
 
       - name: Check the tag matches the app version
+        id: version
         run: |
           version=$(python3 -c 'import json; print(json.load(open("app/src-tauri/tauri.conf.json"))["version"])')
           if [ "${TAG}" != "v${version}" ]; then
             echo "::error::Tag ${TAG} doesn't match the app version ${version} in app/src-tauri/tauri.conf.json"
             exit 1
           fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
 
-      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+  build:
+    needs: check
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build-dmg.yml
+    with:
+      ref: ${{ inputs.tag }}
+      version: ${{ needs.check.outputs.version }}
+      stamp: false
+      dmg_name: drovr_${{ needs.check.outputs.version }}_aarch64.dmg
+    secrets: inherit
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
         with:
-          package_json_file: app/package.json
-
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
-        with:
-          node-version: 24
-          cache: pnpm
-          cache-dependency-path: app/pnpm-lock.yaml
-
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch
-        with:
-          toolchain: stable
-
-      - name: Install frontend dependencies
-        working-directory: app
-        run: pnpm install --frozen-lockfile
-
-      # Import the Developer ID certificate into a throwaway keychain, and write
-      # the App Store Connect key to a file (Tauri wants a path).
-      - name: Set up signing
-        env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
-        run: |
-          for v in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_API_KEY_P8; do
-            if [ -z "${!v}" ]; then echo "::error::Repository secret $v is not set (see docs/signing.md)"; exit 1; fi
-          done
-          keychain="$RUNNER_TEMP/build.keychain-db"
-          keychain_password="$(openssl rand -hex 24)"
-          echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
-          security create-keychain -p "$keychain_password" "$keychain"
-          security set-keychain-settings -lut 3600 "$keychain"
-          security unlock-keychain -p "$keychain_password" "$keychain"
-          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain"
-          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
-          rm "$RUNNER_TEMP/certificate.p12"
-          if ! security find-identity -v -p codesigning "$keychain" | grep -qF "\"$APPLE_SIGNING_IDENTITY\""; then
-            echo "::error::The certificate doesn't contain the identity named by APPLE_SIGNING_IDENTITY"
-            security find-identity -v -p codesigning "$keychain"
-            exit 1
-          fi
-          mkdir -p "$RUNNER_TEMP/keys"
-          printf '%s' "$APPLE_API_KEY_P8" > "$RUNNER_TEMP/keys/AuthKey.p8"
-          echo "APPLE_API_KEY_PATH=$RUNNER_TEMP/keys/AuthKey.p8" >> "$GITHUB_ENV"
-
-      - name: Build, sign and notarize
-        working-directory: app
-        env:
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
-        run: pnpm tauri build --bundles app
-
-      # Tauri staples right after Apple accepts the app, but the ticket can take
-      # a while to be downloadable, and Tauri ignores a failed staple. Retry it
-      # here, before the .dmg is made, so the app in the .dmg carries its ticket.
-      - name: Staple the notarization ticket
-        run: |
-          app="target/release/bundle/macos/drovr.app"
-          for attempt in 1 2 3 4 5 6 7 8 9 10; do
-            if xcrun stapler validate "$app" >/dev/null 2>&1 || xcrun stapler staple "$app"; then
-              exit 0
-            fi
-            echo "Ticket not available yet (attempt $attempt); retrying in 30s"
-            sleep 30
-          done
-          echo "::error::Couldn't staple the notarization ticket to drovr.app"
-          exit 1
-
-      # The .dmg Tauri would make (drovr.app beside an Applications shortcut),
-      # from the stapled app.
-      - name: Make the .dmg
-        env:
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-        run: |
-          dmg="target/release/bundle/dmg/drovr_${TAG#v}_aarch64.dmg"
-          staging="$RUNNER_TEMP/dmg"
-          mkdir -p "$staging" "$(dirname "$dmg")"
-          cp -R target/release/bundle/macos/drovr.app "$staging/"
-          ln -s /Applications "$staging/Applications"
-          hdiutil create -volname drovr -srcfolder "$staging" -ov -format UDZO "$dmg"
-          codesign --sign "$APPLE_SIGNING_IDENTITY" --timestamp "$dmg"
-
-      # stapler validate looks the ticket up with Apple, and a dropped
-      # connection fails it (error 68), so it gets a few tries.
-      - name: Verify signature and notarization
-        run: |
-          validate() {
-            for attempt in 1 2 3; do
-              if xcrun stapler validate "$1"; then
-                return 0
-              fi
-              echo "Couldn't validate the ticket on $1 (attempt $attempt); retrying in 15s"
-              sleep 15
-            done
-            echo "::error::Couldn't validate the notarization ticket on $1"
-            return 1
-          }
-          app="target/release/bundle/macos/drovr.app"
-          codesign --verify --deep --strict --verbose=2 "$app"
-          codesign --verify --strict --verbose=2 "$app/Contents/MacOS/drovr"
-          spctl -a -vvv -t install "$app"
-          validate "$app"
-          for dmg in target/release/bundle/dmg/*.dmg; do
-            codesign --verify --strict --verbose=2 "$dmg"
-            mnt=$(mktemp -d)
-            hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$dmg" >/dev/null
-            validate "$mnt/drovr.app"
-            hdiutil detach "$mnt" >/dev/null
-          done
+          name: dmg
+          path: dmg
 
       # release-please has already created the release, with the CHANGELOG
       # entry as its notes, and named it after the tag.
       - name: Attach to the release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          gh release upload "$TAG" target/release/bundle/dmg/*.dmg --clobber
+          gh release upload "$TAG" dmg/*.dmg --clobber
           gh release edit "$TAG" --title "drovr-${TAG#v}"
-
-      - name: Clean up signing material
-        if: always()
-        run: |
-          security delete-keychain "$RUNNER_TEMP/build.keychain-db" 2>/dev/null || true
-          rm -rf "$RUNNER_TEMP/keys" "$RUNNER_TEMP/certificate.p12"
