@@ -191,7 +191,7 @@ fn path_inside(path: &str, base: &Path, root: &Path) -> bool {
 }
 
 const CARGO_SUBS: &[&str] = &["build", "test", "check", "clippy", "fmt", "run"];
-const PNPM_SUBS: &[&str] = &["install", "check", "build", "test", "exec", "cli", "run"];
+const PNPM_SUBS: &[&str] = &["install", "check", "build", "test", "cli", "run"];
 const PLAIN_CMDS: &[&str] = &[
     "ls", "cat", "head", "tail", "wc", "grep", "rg", "find", "diff", "mkdir", "touch", "mv", "cp",
     "rm", "true",
@@ -281,16 +281,71 @@ fn tokenize(cmd: &str) -> Option<Vec<Vec<String>>> {
     Some(segs)
 }
 
-/// The value part of `--name=value` or a glued `-Xvalue`.
+/// The value part of `--name=value`.
 fn glued_value(arg: &str) -> Option<&str> {
-    if let Some(rest) = arg.strip_prefix("--") {
-        return rest.split_once('=').map(|(_, v)| v);
+    arg.strip_prefix("--")?.split_once('=').map(|(_, v)| v)
+}
+
+/// A short-flag bundle such as `-rf` or `-n5`: letters and digits only.
+fn bundle_ok(arg: &str) -> bool {
+    let Some(rest) = arg.strip_prefix('-') else {
+        return true;
+    };
+    rest.starts_with('-')
+        || rest.chars().count() <= 1
+        || rest.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+/// The flags whose next argument is free text, such as a commit message.
+fn message_flags(cmd: &str, args: &[String]) -> &'static [&'static str] {
+    match (
+        cmd,
+        args.first().map(String::as_str),
+        args.get(1).map(String::as_str),
+    ) {
+        ("git", Some("commit"), _) => &["-m", "--message"],
+        ("gh", Some("pr"), Some("create")) => &["--title", "--body"],
+        _ => &[],
     }
-    if arg.starts_with('-') && arg.chars().count() > 2 {
-        let (i, _) = arg.char_indices().nth(2)?;
-        return Some(&arg[i..]);
+}
+
+/// The message in `--title=text`, or in a glued `-mtext` for `git commit`.
+fn glued_message<'a>(arg: &'a str, flags: &[&str]) -> Option<&'a str> {
+    for f in flags {
+        if let Some(v) = arg.strip_prefix(&format!("{f}=")) {
+            return Some(v);
+        }
+        if *f == "-m" && !arg.starts_with("--") && arg.len() > 2 {
+            if let Some(v) = arg.strip_prefix("-m") {
+                return Some(v);
+            }
+        }
     }
     None
+}
+
+fn text_ok(text: &str) -> bool {
+    !text.contains("://") && !text.contains('~')
+}
+
+fn args_ok(cmd: &str, args: &[String], cwd: &Path, root: &Path) -> bool {
+    let git = cmd == "git";
+    let flags = message_flags(cmd, args);
+    let commit = git && args.first().is_some_and(|s| s == "commit");
+    args.iter().enumerate().all(|(i, a)| {
+        if let Some(v) = glued_message(a, flags) {
+            return text_ok(v);
+        }
+        let prev = i.checked_sub(1).map(|j| args[j].as_str());
+        let after_flag = prev.is_some_and(|p| {
+            flags.contains(&p)
+                || (commit && p.starts_with('-') && !p.starts_with("--") && p.ends_with('m'))
+        });
+        if after_flag {
+            return text_ok(a);
+        }
+        arg_ok(a, git, cwd, root)
+    })
 }
 
 /// `HEAD~1`, `main~3`: a `~` after a revision, followed only by digits.
@@ -301,7 +356,7 @@ fn rev_tilde(arg: &str) -> bool {
 }
 
 fn arg_ok(arg: &str, git: bool, cwd: &Path, root: &Path) -> bool {
-    if arg.contains("://") {
+    if arg.contains("://") || arg.contains(char::is_whitespace) || !bundle_ok(arg) {
         return false;
     }
     if arg.contains('~') && !(git && rev_tilde(arg)) {
@@ -327,6 +382,21 @@ fn push_ok(args: &[String]) -> bool {
     };
     match rest {
         [remote, name] => {
+            remote == "origin"
+                && !name.starts_with('-')
+                && !name.contains(['+', ':'])
+                && !matches!(name.as_str(), "main" | "master" | "HEAD")
+                && !name.starts_with("refs/")
+        }
+        _ => false,
+    }
+}
+
+fn fetch_ok(args: &[String]) -> bool {
+    match args {
+        [] => true,
+        [remote] => remote == "origin",
+        [remote, name] => {
             remote == "origin" && !name.starts_with('-') && !name.contains(['+', ':'])
         }
         _ => false,
@@ -337,8 +407,7 @@ fn segment_ok(tokens: &[String], cwd: &mut PathBuf, root: &Path) -> bool {
     let Some((cmd, args)) = tokens.split_first() else {
         return false;
     };
-    let git = cmd == "git";
-    if !args.iter().all(|a| arg_ok(a, git, cwd, root)) {
+    if !args_ok(cmd, args, cwd, root) {
         return false;
     }
     let sub = args.first().map(String::as_str).unwrap_or("");
@@ -363,6 +432,7 @@ fn segment_ok(tokens: &[String], cwd: &mut PathBuf, root: &Path) -> bool {
                         || a.starts_with("--work-tree")
                 })
                 && (sub != "push" || push_ok(&args[1..]))
+                && (sub != "fetch" || fetch_ok(&args[1..]))
         }
         "gh" => {
             matches!(args, [pr, action, ..] if pr == "pr" && (action == "create" || action == "view"))
@@ -618,6 +688,29 @@ mod tests {
             (bash("git commit -m \"unbalanced"), false),
             (bash("git show ~/x"), false),
             (bash("sh -c ls"), false),
+            (bash("pnpm exec sh -c \"cat /etc/passwd\""), false),
+            (bash("pnpm exec ls"), false),
+            (
+                bash("git fetch --upload-pack=\"rm -rf /Users/x/Documents\" ."),
+                false,
+            ),
+            (bash("git fetch --upload-pack \"touch /tmp/pwn\" ."), false),
+            (bash("git commit -aF/etc/passwd"), false),
+            (bash("grep -rf/etc/passwd ."), false),
+            (bash("rg -if/etc/passwd ."), false),
+            (bash("grep -r -e \"a b\" ."), false),
+            (bash("git commit -a -m"), true),
+            (bash("git push origin main"), false),
+            (bash("git push -u origin HEAD"), false),
+            (bash("git fetch --all"), false),
+            (bash("git fetch origin main --upload-pack=x"), false),
+            (bash("git fetch origin"), true),
+            (bash("git fetch origin feat/x"), true),
+            (bash("git commit -m\"feat: a b\""), true),
+            (bash("git commit -am \"feat: a b\""), true),
+            (bash("gh pr create --title=\"a b\" --body \"c d\""), true),
+            (bash("git commit --message=\"a b\""), true),
+            (bash("git log -1"), true),
             (bash("cargo test --workspace"), true),
             (bash("cd app && pnpm check"), true),
             (bash("git commit -m \"feat: add x\""), true),
