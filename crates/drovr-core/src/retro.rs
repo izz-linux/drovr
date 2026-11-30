@@ -28,6 +28,9 @@ pub const KINDS: &[&str] = &[
     "process",
     "skill_edit",
     "new_skill",
+    "skill_link",
+    "skill_unlink",
+    "drovr_change",
 ];
 
 /// Config keys an approved proposal may change. Anything else is yours to
@@ -56,7 +59,9 @@ pub struct Proposal {
     pub why: String,
     pub evidence: Vec<String>,
     /// `{"config": {"key": …, "value": …}}`, `{"skill": {"name": …,
-    /// "content": …}}`, or `{}` for a change you make yourself.
+    /// "content": …}}`, `{"link": {"skill": …, "from": …}}`,
+    /// `{"code": {"title": …, "spec": …}}`, or `{}` for a change you make
+    /// yourself.
     pub change: Value,
     /// `pending`, `approved` or `dismissed`.
     pub status: String,
@@ -324,6 +329,7 @@ impl Engine {
         });
         let folders: Vec<String> = records.iter().map(|r| folder_line(r, &since)).collect();
         let you = self.cfg.your_name();
+        let source = crate::config::expand_tilde(&self.cfg.self_improve.source_dir);
         let task = format!(
             r#"Run a retro on {tickets} for {you}, to make the next tickets go better and cost less.
 
@@ -333,7 +339,10 @@ Everything that happened is in these folders: `ledger.jsonl` (one JSON event per
 drovr has already worked out the numbers from them: {dir}/evidence.json. Use those rather than recounting. Its model names are the same for every harness; `runs` and tokens count under a run's main model, and cost under each model it used. `started_as` is what those runs were started with.
 
 The current setup: {setup}
-Skills in {skills_dir}: {skills}
+Skills in {skills_dir}:
+{skills}
+{source}
+{size}
 
 Earlier retros' proposals and what {you} decided:
 {history}
@@ -343,9 +352,14 @@ Look for rework (handoffs sent back, CI failures, changes requested), dismissals
 - model: a stage's model, as {{"config": {{"key": "stages.models.<stage>", "value": "<model>"}}}}, written as the harness takes it (as in `started_as`). A cheaper model where rework stays low, a stronger one where rework costs more than it saves.
 - threshold: {{"config": {{"key": "stages.build_checkpoint_tokens" or "stages.build_checkpoint_usd", "value": <number>}}}}
 - wake_rule: {{"config": {{"key": "watch.rules.<rule>", "value": "wake" | "ask" | "ignore"}}}}
-- process: a setting when it maps to one (e.g. stages.order), else {{}} with the change in why.
+- process: a setting when it maps to one, else {{}} with, in why, what you checked (config keys, watch.rules, skills, drovr's MCP tools) and why none of them does it.{process_code}
 - skill_edit: {{"skill": {{"name": "<an existing skill>", "content": "<the whole new SKILL.md>"}}}}
 - new_skill: {{"skill": {{"name": "<new-skill-name>", "content": "<a whole SKILL.md, with name and description front matter>"}}}}
+- skill_link: {{"link": {{"skill": "<a skill's name>", "from": "<an entry of defaults.instructions, exactly as written there>"}}}}: drovr loads the skill in full for every agent.
+- skill_unlink: the same shape: drovr stops loading it for every agent.{code_kind}
+
+Skills: Standing rules are only for what applies to every agent on every task. Anything that applies to one technology or kind of work goes in a scoped skill named after it (terraform-plans, helm-upgrades, pr-review): a new_skill, or a skill_edit of the one that already covers it. Never write `## Always load` in a skill: propose a skill_link instead, and in the evidence say how many of these tickets the skill was relevant to. To move a narrow rule out of the standing skill, make two proposals, a skill_edit of the standing skill and a new_skill or skill_edit of the scoped one, and have each why name the other.
+
 Propose only what the evidence supports; proposing nothing is fine. {you} approves each one.
 
 Then publish a short report with `publish_report` (title "Retro: {tickets}"): what went well, what didn't, and your proposals. Then `report_done`."#,
@@ -354,10 +368,22 @@ Then publish a short report with `publish_report` (title "Retro: {tickets}"): wh
             dir = dir.display(),
             setup = setup,
             skills_dir = self.cfg.retro.skills_dir,
-            skills = if crate::skills::names(&self.cfg).is_empty() {
-                "none".to_string()
+            skills = skill_lines(&self.cfg),
+            source = if source.is_empty() {
+                String::new()
             } else {
-                crate::skills::names(&self.cfg).join(", ")
+                format!("drovr's source (read only): {source}\n")
+            },
+            size = size_line(&self.cfg),
+            process_code = if source.is_empty() {
+                ""
+            } else {
+                " If a change to drovr's code would do it, and drovr's source is given above, propose drovr_change instead."
+            },
+            code_kind = if source.is_empty() {
+                String::new()
+            } else {
+                format!("\n- drovr_change: {{\"code\": {{\"title\": \"<a Conventional Commit title>\", \"spec\": \"<markdown: what and why, files likely touched, tests to add, docs to update>\"}}}}: a change to drovr's own code, which {you} approves and drovr builds into a PR.")
             },
             note = if note.trim().is_empty() {
                 String::new()
@@ -410,7 +436,7 @@ Then publish a short report with `publish_report` (title "Retro: {tickets}"): wh
             if p.title.trim().is_empty() || p.evidence.is_empty() {
                 bail!("proposal {}: a title and evidence are required", i + 1);
             }
-            check_change(&p.change).map_err(|e| anyhow!("proposal {}: {e}", i + 1))?;
+            check_proposal(&self.cfg, &p).map_err(|e| anyhow!("proposal {}: {e}", i + 1))?;
             p.id = format!("p{}", i + 1);
             p.status = "pending".into();
             p.result.clear();
@@ -526,7 +552,7 @@ Then publish a short report with `publish_report` (title "Retro: {tickets}"): wh
             bail!("proposal {id} was already {}", p.status);
         }
         let result = if approve {
-            self.apply(&p.change)?
+            self.apply(&p.kind, &p.change)?
         } else {
             String::new()
         };
@@ -549,7 +575,8 @@ Then publish a short report with `publish_report` (title "Retro: {tickets}"): wh
         Ok(result)
     }
 
-    fn apply(&self, change: &Value) -> Result<String> {
+    fn apply(&self, kind: &str, change: &Value) -> Result<String> {
+        let add = kind != "skill_unlink";
         if let Some(c) = change.get("config") {
             let key = c["key"].as_str().unwrap_or("");
             return set_config(key, &c["value"]);
@@ -562,8 +589,77 @@ Then publish a short report with `publish_report` (title "Retro: {tickets}"): wh
                 s["content"].as_str().unwrap_or(""),
             );
         }
+        if let Some(l) = change.get("link") {
+            return self.apply_link(l, add);
+        }
+        if change.get("code").is_some() {
+            bail!("drovr changes aren't built yet");
+        }
         Ok("Noted; this one is yours to carry out.".into())
     }
+
+    fn apply_link(&self, link: &Value, add: bool) -> Result<String> {
+        let from = link["from"].as_str().unwrap_or("");
+        let skill = skill_name(link["skill"].as_str().unwrap_or(""))?;
+        let file = PathBuf::from(crate::config::expand_tilde(from));
+        let old = std::fs::read_to_string(&file)?;
+        let new = crate::skills::set_link(&old, skill, add);
+        let stem = format!(
+            "{}.before-retro-{}",
+            file.display(),
+            crate::store::now() as i64
+        );
+        let mut backup = PathBuf::from(&stem);
+        let mut n = 1;
+        while backup.exists() {
+            backup = PathBuf::from(format!("{stem}-{n}"));
+            n += 1;
+        }
+        std::fs::write(&backup, &old)?;
+        std::fs::write(&file, new)?;
+        let verb = if add { "Linked" } else { "Unlinked" };
+        Ok(format!(
+            "{verb} {skill} in {} (the old one is {})",
+            file.display(),
+            backup.display()
+        ))
+    }
+}
+
+/// One line for each skill: its description, and whether every agent loads it.
+fn skill_lines(cfg: &crate::config::Config) -> String {
+    let linked: Vec<String> = crate::skills::linked(cfg)
+        .into_iter()
+        .map(|(_, n)| n)
+        .collect();
+    let lines: Vec<String> = crate::skills::all(cfg)
+        .iter()
+        .map(|s| {
+            let state = if linked.contains(&s.name) || crate::skills::is_standing(cfg, &s.path) {
+                "linked"
+            } else {
+                "not linked"
+            };
+            format!("- {}: {} ({state})", s.name, s.description)
+        })
+        .collect();
+    if lines.is_empty() {
+        "none".into()
+    } else {
+        lines.join("\n")
+    }
+}
+
+/// How much of the standing budget is used.
+fn size_line(cfg: &crate::config::Config) -> String {
+    let size = crate::engine::standing_size(cfg);
+    let cap = crate::engine::STANDING_CAP;
+    let tight = if size * 100 > cap * 80 {
+        " The standing budget is tight: prefer scoped skills and unlinking."
+    } else {
+        ""
+    };
+    format!("Standing instructions, linked skills included, are {size} / {cap} characters.{tight}")
 }
 
 /// The most earlier proposals a retro is told about.
@@ -647,11 +743,94 @@ fn check_change(change: &Value) -> Result<()> {
         if c["value"].is_null() || c["value"].is_object() {
             bail!("config value must be a string, number, true/false or a list");
         }
+    } else if change.get("link").is_some() || change.get("code").is_some() {
     } else if let Some(s) = change.get("skill") {
         skill_name(s["name"].as_str().unwrap_or(""))?;
         if s["content"].as_str().unwrap_or("").trim().is_empty() {
             bail!("a skill needs its whole SKILL.md as content");
         }
+    }
+    Ok(())
+}
+
+/// A conventional commit title: `type(scope)!: description`.
+fn conventional(title: &str) -> bool {
+    const TYPES: &[&str] = &[
+        "feat", "fix", "docs", "chore", "refactor", "test", "ci", "perf", "build", "style",
+        "revert",
+    ];
+    let Some((head, rest)) = title.split_once(':') else {
+        return false;
+    };
+    let head = head.strip_suffix('!').unwrap_or(head);
+    let kind = match head.split_once('(') {
+        Some((k, scope)) => match scope.strip_suffix(')') {
+            Some(s) if !s.is_empty() => k,
+            _ => return false,
+        },
+        None => head,
+    };
+    TYPES.contains(&kind) && !rest.trim().is_empty()
+}
+
+fn has_always_load(text: &str) -> bool {
+    text.lines().any(|l| l.trim() == crate::skills::ALWAYS_LOAD)
+}
+
+/// The checks on a whole proposal, beyond its change being well formed.
+fn check_proposal(cfg: &crate::config::Config, p: &Proposal) -> Result<()> {
+    check_change(&p.change)?;
+    let empty = p.change.is_null() || p.change.as_object().is_some_and(|o| o.is_empty());
+    match p.kind.as_str() {
+        "process" if empty => {
+            if p.why.trim().chars().count() < 40 {
+                bail!(
+                    "say what you checked in why (config keys, watch.rules, skills, drovr's MCP tools) and why none of them does it"
+                );
+            }
+        }
+        "skill_edit" | "new_skill" => {
+            let s = &p.change["skill"];
+            let name = skill_name(s["name"].as_str().unwrap_or(""))?;
+            let content = s["content"].as_str().unwrap_or("");
+            let file = crate::skills::skills_dir(cfg).join(name).join("SKILL.md");
+            if p.kind == "skill_edit" && crate::skills::is_standing(cfg, &file) {
+                let current = std::fs::read_to_string(&file).unwrap_or_default();
+                if crate::skills::links(content) != crate::skills::links(&current) {
+                    bail!(
+                        "a skill_edit can't change the skills it links under ## Always load; propose skill_link or skill_unlink for that"
+                    );
+                }
+            } else if has_always_load(content) {
+                bail!(
+                    "only the standing skill has an ## Always load section, and only skill_link and skill_unlink change it"
+                );
+            }
+        }
+        "skill_link" | "skill_unlink" => {
+            let l = &p.change["link"];
+            let skill = skill_name(l["skill"].as_str().unwrap_or(""))?;
+            let from = l["from"].as_str().unwrap_or("");
+            if !cfg.defaults.instructions.iter().any(|f| f == from) {
+                bail!("from must be an entry of defaults.instructions, exactly as written there");
+            }
+            if p.kind == "skill_link" && !crate::skills::names(cfg).iter().any(|n| n == skill) {
+                bail!("there's no skill {skill:?} in {}", cfg.retro.skills_dir);
+            }
+        }
+        "drovr_change" => {
+            if cfg.self_improve.source_dir.trim().is_empty() {
+                bail!("drovr_change needs self_improve.source_dir to be set");
+            }
+            let c = &p.change["code"];
+            if !conventional(c["title"].as_str().unwrap_or("").trim()) {
+                bail!("code.title must be a Conventional Commit title, like feat: add x");
+            }
+            if c["spec"].as_str().unwrap_or("").trim().is_empty() {
+                bail!("code.spec is required: what and why, files likely touched, tests, docs");
+            }
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -996,7 +1175,7 @@ mod tests {
             .is_err());
         let good = json!({ "proposals": [
             { "kind": "model", "title": "Triage on haiku", "why": "No rework at half the cost", "evidence": ["SRE-1: 0 sent back"], "change": { "config": { "key": "stages.models.triage", "value": "claude-haiku-5-5" } } },
-            { "kind": "process", "title": "Pair research with blueprint", "evidence": ["SRE-1: blueprint redid research"], "change": {} }
+            { "kind": "process", "title": "Pair research with blueprint", "why": "Checked config keys, watch.rules, skills and the MCP tools; none sets who researches.", "evidence": ["SRE-1: blueprint redid research"], "change": {} }
         ] });
         assert_eq!(engine.submit_proposals(&me, &good).unwrap()["saved"], 2);
 
@@ -1515,5 +1694,273 @@ mod tests {
         let line = folder_line(r, &[("SRE-1".to_string(), 5.0)].into());
         assert!(line.contains("up to 1970-01-01T00:00:05Z"), "{line}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    const STANDING: &str = "---\nname: standing\n---\nRules.\n\n## Always load\n\n- a\n- b\n";
+
+    fn skills_fixture(case: &str, source_dir: &str) -> (PathBuf, Engine) {
+        let dir =
+            std::env::temp_dir().join(format!("drovr-proposal-{}-{case}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let skills = dir.join("skills");
+        for (name, body) in [
+            ("a", "---\nname: a\ndescription: Alpha things\n---\nA\n"),
+            ("b", "---\nname: b\ndescription: Beta things\n---\nB\n"),
+            ("c", "---\nname: c\ndescription: Gamma things\n---\nC\n"),
+            ("standing", STANDING),
+        ] {
+            std::fs::create_dir_all(skills.join(name)).unwrap();
+            std::fs::write(skills.join(name).join("SKILL.md"), body).unwrap();
+        }
+        let mut cfg = crate::config::Config::default();
+        cfg.workflow.enabled = true;
+        cfg.reports.dir = dir.join("plans").display().to_string();
+        cfg.retro.skills_dir = skills.display().to_string();
+        cfg.defaults.instructions = vec![skills.join("standing/SKILL.md").display().to_string()];
+        cfg.self_improve.source_dir = source_dir.into();
+        let store = crate::store::Store::open(&dir.join("t.db")).unwrap();
+        (dir, Engine::with(store, cfg, "drovr".into()))
+    }
+
+    fn prop(kind: &str, why: &str, change: Value) -> Proposal {
+        Proposal {
+            kind: kind.into(),
+            title: "t".into(),
+            why: why.into(),
+            evidence: vec!["e".into()],
+            change,
+            ..Proposal::default()
+        }
+    }
+
+    #[test]
+    fn check_proposal_rules() {
+        let standing =
+            |content: &str| json!({ "skill": { "name": "standing", "content": content } });
+        let link = |skill: &str, from: &str| json!({ "link": { "skill": skill, "from": from } });
+        let code = |title: &str, spec: &str| json!({ "code": { "title": title, "spec": spec } });
+        let long = "Checked config keys, watch.rules, skills and MCP tools; none does it.";
+        let (dir, e) = skills_fixture("rules", "");
+        let from = e.cfg.defaults.instructions[0].clone();
+        let (dir2, with_src) = skills_fixture("rules-src", "/src/drovr");
+        let rows: Vec<(&str, &Engine, Proposal, Option<&str>)> = vec![
+            (
+                "short why",
+                &e,
+                prop("process", "too short", json!({})),
+                Some("say what you checked"),
+            ),
+            ("long why", &e, prop("process", long, json!({})), None),
+            (
+                "standing edit keeps links",
+                &e,
+                prop(
+                    "skill_edit",
+                    "",
+                    standing("New text.\n\n## Always load\n* a\n\n* b\n"),
+                ),
+                None,
+            ),
+            (
+                "standing edit drops a link",
+                &e,
+                prop(
+                    "skill_edit",
+                    "",
+                    standing("Rules.\n\n## Always load\n\n- a\n"),
+                ),
+                Some("skill_link"),
+            ),
+            (
+                "standing edit drops the section",
+                &e,
+                prop("skill_edit", "", standing("Rules.\n")),
+                Some("skill_link"),
+            ),
+            (
+                "standing edit reorders",
+                &e,
+                prop(
+                    "skill_edit",
+                    "",
+                    standing("Rules.\n\n## Always load\n\n- b\n- a\n"),
+                ),
+                Some("skill_link"),
+            ),
+            (
+                "scoped edit adds a section",
+                &e,
+                prop(
+                    "skill_edit",
+                    "",
+                    json!({ "skill": { "name": "a", "content": "A\n## Always load\n- b\n" } }),
+                ),
+                Some("Always load"),
+            ),
+            (
+                "new skill with a section",
+                &e,
+                prop(
+                    "new_skill",
+                    "",
+                    json!({ "skill": { "name": "d", "content": "D\n## Always load\n- a\n" } }),
+                ),
+                Some("Always load"),
+            ),
+            (
+                "link from elsewhere",
+                &e,
+                prop("skill_link", "", link("c", "/nope/SKILL.md")),
+                Some("defaults.instructions"),
+            ),
+            (
+                "link to a missing skill",
+                &e,
+                prop("skill_link", "", link("zzz", &from)),
+                Some("zzz"),
+            ),
+            (
+                "link ok",
+                &e,
+                prop("skill_link", "", link("c", &from)),
+                None,
+            ),
+            (
+                "unlink ok",
+                &e,
+                prop("skill_unlink", "", link("a", &from)),
+                None,
+            ),
+            (
+                "code without source_dir",
+                &e,
+                prop("drovr_change", "", code("feat: x", "do it")),
+                Some("self_improve.source_dir"),
+            ),
+            (
+                "code with empty spec",
+                &with_src,
+                prop("drovr_change", "", code("feat: x", " ")),
+                Some("spec"),
+            ),
+            (
+                "code ok",
+                &with_src,
+                prop("drovr_change", "", code("feat: x", "do it")),
+                None,
+            ),
+            (
+                "code scoped title ok",
+                &with_src,
+                prop("drovr_change", "", code("fix(retro)!: x", "do it")),
+                None,
+            ),
+            (
+                "code bad title",
+                &with_src,
+                prop("drovr_change", "", code("Add a thing", "do it")),
+                Some("Conventional"),
+            ),
+        ];
+        for (case, engine, p, want) in rows {
+            let got = check_proposal(&engine.cfg, &p);
+            match want {
+                None => assert!(got.is_ok(), "{case}: {got:?}"),
+                Some(text) => {
+                    let err = got.expect_err(case).to_string();
+                    assert!(err.contains(text), "{case}: {err}");
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(dir2);
+    }
+
+    #[test]
+    fn approving_a_link_edits_the_standing_file() {
+        let (dir, e) = skills_fixture("apply-link", "");
+        let from = e.cfg.defaults.instructions[0].clone();
+        let rdir = retros_dir(&e.cfg).join("20261129-0300");
+        std::fs::create_dir_all(&rdir).unwrap();
+        let meta = Retro {
+            tickets: vec!["SRE-1".into()],
+            ..Retro::default()
+        };
+        std::fs::write(
+            rdir.join("retro.json"),
+            serde_json::to_string(&meta).unwrap(),
+        )
+        .unwrap();
+        let mk = |id: &str, kind: &str, skill: &str| Proposal {
+            id: id.into(),
+            kind: kind.into(),
+            title: "t".into(),
+            status: "pending".into(),
+            change: json!({ "link": { "skill": skill, "from": from } }),
+            ..Proposal::default()
+        };
+        let list = [mk("p1", "skill_link", "c"), mk("p2", "skill_unlink", "a")];
+        std::fs::write(
+            rdir.join("proposals.json"),
+            serde_json::to_string(&list).unwrap(),
+        )
+        .unwrap();
+        let r = e
+            .decide_proposal(&rdir.display().to_string(), "p1", true)
+            .unwrap();
+        assert!(r.contains(&from), "{r}");
+        let text = std::fs::read_to_string(&from).unwrap();
+        assert_eq!(crate::skills::links(&text), ["a", "b", "c"]);
+        let r = e
+            .decide_proposal(&rdir.display().to_string(), "p2", true)
+            .unwrap();
+        assert!(r.contains(&from), "{r}");
+        let text = std::fs::read_to_string(&from).unwrap();
+        assert_eq!(crate::skills::links(&text), ["b", "c"]);
+        let mut backups: Vec<String> = std::fs::read_dir(PathBuf::from(&from).parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with("SKILL.md.before-retro-"))
+            .collect();
+        backups.sort();
+        assert_eq!(backups.len(), 2, "{backups:?}");
+        let old =
+            std::fs::read_to_string(PathBuf::from(&from).with_file_name(&backups[0])).unwrap();
+        assert!(old.contains("- a") && old.contains("- b") && !old.contains("- c"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_prompt_teaches_scoped_skills() {
+        let task_for = |source_dir: &str, case: &str| {
+            let (dir, mut e) = skills_fixture(case, source_dir);
+            e.cfg.claude.command = "true".into();
+            e.store
+                .add_group("g", "", "SRE-1", "/tmp", "", false)
+                .unwrap();
+            ledger::append(&e.cfg, "g", "SRE-1", &json!({ "kind": "status" })).unwrap();
+            let task = e.start_retro(&["SRE-1".into()], "").unwrap().task;
+            let _ = std::fs::remove_dir_all(dir);
+            task
+        };
+        let t = task_for("/src/drovr", "prompt-src");
+        for want in [
+            "Standing rules are only for",
+            "- a: Alpha things (linked)",
+            "- c: Gamma things (not linked)",
+            "/ 60000",
+            "drovr_change",
+            "drovr's source (read only): /src/drovr",
+            "skill_link",
+            "skill_unlink",
+        ] {
+            assert!(t.contains(want), "{want}\n{t}");
+        }
+        assert!(!t.contains("The standing budget is tight"), "{t}");
+        let t = task_for("", "prompt-nosrc");
+        assert!(!t.contains("drovr's source"), "{t}");
+        assert!(!t.contains("/src/drovr"), "{t}");
+        assert!(!t.contains("propose drovr_change instead"), "{t}");
     }
 }

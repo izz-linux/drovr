@@ -111,11 +111,11 @@ fn base_tools() -> Value {
         { "name": "submit_proposals", "description": "Retro agents only: submit what you'd change, each with its evidence. The human approves them one by one in drovr.",
           "inputSchema": s(json!({
               "proposals": { "type": "array", "items": { "type": "object", "properties": {
-                  "kind": { "type": "string", "enum": ["model", "threshold", "wake_rule", "process", "skill_edit", "new_skill"] },
+                  "kind": { "type": "string", "enum": ["model", "threshold", "wake_rule", "process", "skill_edit", "new_skill", "skill_link", "skill_unlink", "drovr_change"] },
                   "title": { "type": "string" },
                   "why": { "type": "string" },
                   "evidence": { "type": "array", "items": { "type": "string" } },
-                  "change": { "type": "object", "description": "{\"config\": {\"key\", \"value\"}}, {\"skill\": {\"name\", \"content\"}}, or {} for a change the human makes." } },
+                  "change": { "type": "object", "description": "{\"config\": {\"key\", \"value\"}}, {\"skill\": {\"name\", \"content\"}}, {\"link\": {\"skill\", \"from\"}} for skill_link and skill_unlink, {\"code\": {\"title\", \"spec\"}} for drovr_change, or {} for a change the human makes." } },
                   "required": ["kind", "title", "evidence", "change"] } } }), &["proposals"]) },
         { "name": "check_answer", "description": "Check (or wait for) the answer to an earlier ask_human or propose_command.",
           "inputSchema": s(json!({ "id": { "type": "integer" }, "wait_seconds": { "type": "integer" } }), &["id"]) },

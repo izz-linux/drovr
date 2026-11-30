@@ -167,7 +167,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-fn is_standing(cfg: &Config, path: &Path) -> bool {
+pub(crate) fn is_standing(cfg: &Config, path: &Path) -> bool {
     cfg.defaults
         .instructions
         .iter()
