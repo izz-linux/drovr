@@ -61,11 +61,14 @@ pub fn read_only(agent: &Agent) -> bool {
 }
 
 /// drovr's own source, which a retro agent may read but not change: set
-/// when the agent is a retro and `self_improve.source_dir` is.
+/// when the agent is a retro and `self_improve.source_dir` is. Symlinks are
+/// resolved when the folder exists, so deny rules match the real path.
 pub fn retro_source(cfg: &Config, agent: &Agent) -> Option<PathBuf> {
     let dir = cfg.self_improve.source_dir.trim();
-    (agent.stage == "retro" && !dir.is_empty())
-        .then(|| PathBuf::from(crate::config::expand_tilde(dir)))
+    (agent.stage == "retro" && !dir.is_empty()).then(|| {
+        let path = PathBuf::from(crate::config::expand_tilde(dir));
+        path.canonicalize().unwrap_or(path)
+    })
 }
 
 /// The tools an agent can't use: `defaults.disallowed_tools`, and for a
@@ -475,13 +478,18 @@ mod tests {
                 named("codex").unwrap().headless_args(r).unwrap()
             })
         };
-        let args = codex(&retro, "workspace-write");
-        assert_eq!(flag(&args, "-s").as_deref(), Some("workspace-write"));
-        assert!(!args.iter().any(|a| a.contains("/src/drovr")));
-        assert_eq!(
-            flag(&codex(&retro, "danger-full-access"), "-s").as_deref(),
-            Some("workspace-write")
-        );
+        for sandbox in ["workspace-write", "danger-full-access"] {
+            let args = codex(&retro, sandbox);
+            assert_eq!(flag(&args, "-s").as_deref(), Some("workspace-write"));
+            assert!(!args.iter().any(|a| a == "danger-full-access"), "{args:?}");
+            assert!(!args.iter().any(|a| a == "--add-dir"), "{args:?}");
+            assert!(
+                !args
+                    .iter()
+                    .any(|a| a.contains("writable_roots") && a.contains("/src/drovr")),
+                "{args:?}"
+            );
+        }
         assert_eq!(
             flag(&codex(&other, "danger-full-access"), "-s").as_deref(),
             Some("danger-full-access")
@@ -499,6 +507,36 @@ mod tests {
             serde_json::json!([{ "action": "edit", "resource": "/src/drovr/**", "effect": "deny" }])
         );
         assert!(opencode(&other).get("permissions").is_none());
+    }
+
+    #[test]
+    fn a_retros_source_is_resolved_through_symlinks() {
+        use crate::harness::testing::with_config;
+        let base = std::env::temp_dir().join(format!("drovr-retro-src-{}", std::process::id()));
+        let real = base.join("real");
+        let link = base.join("link");
+        std::fs::create_dir_all(&real).unwrap();
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let real = real.canonicalize().unwrap();
+        let mut cfg = Config::default();
+        cfg.self_improve.source_dir = link.display().to_string();
+        let retro = Agent {
+            stage: "retro".into(),
+            ..agent("s1")
+        };
+        assert_eq!(retro_source(&cfg, &retro), Some(real.clone()));
+        let args = with_config(&retro, Session::New, cfg, |r| {
+            named("claude").unwrap().headless_args(r).unwrap()
+        });
+        let at = |name: &str| args.iter().position(|a| a == name).unwrap();
+        assert_eq!(args[at("--add-dir") + 1], real.display().to_string());
+        let settings: Value = serde_json::from_str(&args[at("--settings") + 1]).unwrap();
+        assert_eq!(
+            settings["permissions"]["deny"],
+            serde_json::json!([format!("Edit(/{}/**)", real.display())])
+        );
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

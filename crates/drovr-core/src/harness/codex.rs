@@ -109,6 +109,8 @@ fn codex_common(run: &Run) -> Result<Vec<String>> {
     }
     let sandbox = if super::read_only(run.agent) {
         "read-only".to_string()
+    // A retro reads drovr's source only through the sandbox's default disk
+    // reads, so it never gets full access, which would let it write there.
     } else if super::retro_source(cfg, run.agent).is_some()
         && cfg.codex.sandbox == "danger-full-access"
     {
