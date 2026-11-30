@@ -92,21 +92,21 @@ fn launchable(command: String) -> String {
     command
 }
 
-/// Of the variables drovr inherited, the ones a builder mustn't see: your
-/// work Claude Code setup and Datadog's.
-fn work_env(cfg: &Config, inherited: impl IntoIterator<Item = String>) -> Vec<String> {
-    let datadog: Vec<&str> = crate::datadog::env(cfg).iter().map(|(k, _)| *k).collect();
-    inherited
-        .into_iter()
-        .filter(|k| {
-            ["ANTHROPIC_", "CLAUDE_CODE_", "DD_"]
-                .iter()
-                .any(|p| k.starts_with(p))
-                || k == "CLAUDE_CONFIG_DIR"
-                || datadog.contains(&k.as_str())
-        })
-        .collect()
-}
+/// The only inherited variables a builder's run keeps; it starts from an
+/// empty environment.
+const BUILDER_PASS_THROUGH: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TMPDIR",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "SSH_AUTH_SOCK",
+];
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -1422,7 +1422,7 @@ impl Engine {
         let start = self.run_for(agent, session)?;
         let command = launchable(harness.headless_command(&start));
         let args = harness.headless_args(&start)?;
-        let (env, removed) = self.child_env(agent, harness.headless_env(&start)?)?;
+        let (env, clear_env) = self.child_env(agent, harness.headless_env(&start)?)?;
         self.record(
             &agent.name,
             "run_start",
@@ -1446,8 +1446,8 @@ impl Engine {
             quote(&agent.name)
         );
         let mut cmd = Command::new("sh");
-        for name in &removed {
-            cmd.env_remove(name);
+        if clear_env {
+            cmd.env_clear();
         }
         let mut child = cmd
             .arg("-c")
@@ -1470,37 +1470,48 @@ impl Engine {
         Ok(())
     }
 
-    /// A headless run's environment on top of what drovr inherited, and the
-    /// inherited names to remove. A builder gets its personal key and its own
-    /// Claude config folder, and none of your work setup.
-    fn child_env(
+    /// A headless run's environment, and whether it starts from an empty one
+    /// rather than on top of what drovr inherited.
+    fn child_env(&self, agent: &Agent, harness_env: EnvVars) -> Result<(EnvVars, bool)> {
+        let inherited = std::env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+            .collect();
+        self.child_env_from(agent, harness_env, inherited)
+    }
+
+    /// A builder starts from an empty environment: a few basics from
+    /// `inherited`, drovr's own `DROVR_HOME` (where `drovr hook finished`
+    /// finds its state) and `DROVR_AGENT`, its personal key and its own
+    /// Claude config folder. None of your work setup reaches it.
+    fn child_env_from(
         &self,
         agent: &Agent,
-        harness_env: Vec<(String, String)>,
-    ) -> Result<(EnvVars, Vec<String>)> {
+        harness_env: EnvVars,
+        inherited: EnvVars,
+    ) -> Result<(EnvVars, bool)> {
         let mut env = vec![
             ("DROVR_AGENT".to_string(), agent.name.clone()),
             ("DROVR_HOME".to_string(), home().display().to_string()),
         ];
-        let datadog = crate::datadog::env(&self.cfg);
         if agent.stage != crate::self_improve::STAGE {
-            env.extend(datadog.into_iter().map(|(k, v)| (k.to_string(), v)));
+            env.extend(
+                crate::datadog::env(&self.cfg)
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), v)),
+            );
             env.extend(harness_env);
-            return Ok((env, vec![]));
+            return Ok((env, false));
         }
-        env.extend(harness_env);
+        env.extend(
+            inherited
+                .into_iter()
+                .filter(|(k, _)| BUILDER_PASS_THROUGH.contains(&k.as_str())),
+        );
         env.extend(crate::self_improve::builder_env(
             &self.cfg,
             self.keychain.as_ref(),
         )?);
-        let inherited = std::env::vars_os()
-            .filter_map(|(k, _)| k.into_string().ok())
-            .chain(datadog.iter().map(|(k, _)| k.to_string()));
-        let mut removed = work_env(&self.cfg, inherited);
-        removed.retain(|k| !env.iter().any(|(set, _)| set == k));
-        removed.sort();
-        removed.dedup();
-        Ok((env, removed))
+        Ok((env, true))
     }
 
     /// Called by the run wrapper when a headless run exits.
@@ -3533,40 +3544,66 @@ mod tests {
             stage: stage.into(),
             ..Agent::default()
         };
+        let inherited: EnvVars = [
+            ("PATH", "/usr/bin"),
+            ("HOME", "/Users/me"),
+            ("TERM", "xterm"),
+            ("GITHUB_TOKEN", "ghp_x"),
+            ("AWS_SECRET_ACCESS_KEY", "aws"),
+            ("DD_API_KEY", "dd"),
+            ("ANTHROPIC_BASE_URL", "https://work"),
+            ("ANTHROPIC_API_KEY", "sk-ant-work"),
+            ("CLAUDE_CONFIG_DIR", "/Users/me/.claude-work"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .to_vec();
         let harness_env = vec![("FROM_HARNESS".to_string(), "1".to_string())];
-        let names = |env: &[(String, String)]| -> Vec<String> {
-            env.iter().map(|(k, _)| k.clone()).collect()
+        let value = |env: &EnvVars, k: &str| {
+            env.iter()
+                .find(|(name, _)| name == k)
+                .map(|(_, v)| v.clone())
         };
 
-        let (env, removed) = engine
-            .child_env(&agent(crate::self_improve::STAGE), harness_env.clone())
+        let (env, clear) = engine
+            .child_env_from(
+                &agent(crate::self_improve::STAGE),
+                harness_env.clone(),
+                inherited.clone(),
+            )
             .unwrap();
-        let set = names(&env);
-        for want in [
-            "DROVR_AGENT",
-            "DROVR_HOME",
-            "FROM_HARNESS",
-            "ANTHROPIC_API_KEY",
-            "CLAUDE_CONFIG_DIR",
-        ] {
-            assert!(set.iter().any(|k| k == want), "{want}: {set:?}");
+        assert!(clear);
+        let config_dir = dir.join("claude").display().to_string();
+        let cases = [
+            ("PATH", Some("/usr/bin")),
+            ("HOME", Some("/Users/me")),
+            ("TERM", Some("xterm")),
+            ("ANTHROPIC_API_KEY", Some("sk-ant-test")),
+            ("CLAUDE_CONFIG_DIR", Some(config_dir.as_str())),
+            ("DROVR_AGENT", Some("b")),
+            ("GITHUB_TOKEN", None),
+            ("AWS_SECRET_ACCESS_KEY", None),
+            ("DD_API_KEY", None),
+            ("DD_SITE", None),
+            ("ANTHROPIC_BASE_URL", None),
+            ("FROM_HARNESS", None),
+            ("SSH_AUTH_SOCK", None),
+        ];
+        for (k, want) in cases {
+            assert_eq!(value(&env, k).as_deref(), want, "{k}");
         }
-        for gone in [
-            "ANTHROPIC_BASE_URL",
-            "ANTHROPIC_AUTH_TOKEN",
-            "CLAUDE_CODE_USE_BEDROCK",
-            "DD_SITE",
-        ] {
-            assert!(!set.iter().any(|k| k == gone), "{gone}: {set:?}");
-        }
-        assert!(removed.iter().any(|k| k == "DD_SITE"), "{removed:?}");
-        assert!(!removed.iter().any(|k| set.contains(k)), "{removed:?}");
+        assert!(value(&env, "DROVR_HOME").is_some());
+        assert_eq!(
+            env.iter().filter(|(k, _)| k == "ANTHROPIC_API_KEY").count(),
+            1
+        );
 
-        let (env, removed) = engine.child_env(&agent(""), harness_env).unwrap();
-        let set = names(&env);
-        assert!(set.iter().any(|k| k == "DD_SITE"), "{set:?}");
-        assert!(!set.iter().any(|k| k == "ANTHROPIC_API_KEY"), "{set:?}");
-        assert!(removed.is_empty(), "{removed:?}");
+        let (env, clear) = engine
+            .child_env_from(&agent(""), harness_env, inherited)
+            .unwrap();
+        assert!(!clear);
+        assert_eq!(value(&env, "DD_SITE").as_deref(), Some("datadoghq.com"));
+        assert_eq!(value(&env, "FROM_HARNESS").as_deref(), Some("1"));
+        assert_eq!(value(&env, "PATH"), None);
 
         let no_key = Engine::with(
             Store::open(&dir.join("t.db")).unwrap(),
@@ -3578,36 +3615,6 @@ mod tests {
             .child_env(&agent(crate::self_improve::STAGE), vec![])
             .is_err());
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn work_env_names_what_a_builder_drops() {
-        let inherited = [
-            "ANTHROPIC_BASE_URL",
-            "ANTHROPIC_AUTH_TOKEN",
-            "ANTHROPIC_API_KEY",
-            "CLAUDE_CODE_USE_BEDROCK",
-            "CLAUDE_CODE_OAUTH_TOKEN",
-            "CLAUDE_CONFIG_DIR",
-            "DD_API_KEY",
-            "PATH",
-            "HOME",
-            "SSH_AUTH_SOCK",
-        ]
-        .map(String::from);
-        let dropped = work_env(&Config::default(), inherited);
-        assert_eq!(
-            dropped,
-            [
-                "ANTHROPIC_BASE_URL",
-                "ANTHROPIC_AUTH_TOKEN",
-                "ANTHROPIC_API_KEY",
-                "CLAUDE_CODE_USE_BEDROCK",
-                "CLAUDE_CODE_OAUTH_TOKEN",
-                "CLAUDE_CONFIG_DIR",
-                "DD_API_KEY",
-            ]
-        );
     }
 
     #[test]

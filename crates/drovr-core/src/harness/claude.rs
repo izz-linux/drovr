@@ -212,6 +212,7 @@ fn builder_args(run: &Run) -> Vec<String> {
     let mut args = vec![
         "--mcp-config".to_string(),
         run.mcp_config.display().to_string(),
+        "--strict-mcp-config".into(),
         "--append-system-prompt-file".into(),
         run.system_prompt.display().to_string(),
         "--permission-mode".into(),

@@ -215,10 +215,102 @@ pub fn builder_env(cfg: &Config, kc: &dyn Keychain) -> Result<Vec<(String, Strin
         bail!("self_improve.claude_config_dir is empty");
     }
     std::fs::create_dir_all(&dir).map_err(|e| anyhow!("couldn't create {dir}: {e}"))?;
+    write_settings(
+        Path::new(&dir),
+        &read_rules(&crate::config::user_home(), &crate::config::home()),
+    )?;
     Ok(vec![
         ("ANTHROPIC_API_KEY".into(), key),
         ("CLAUDE_CONFIG_DIR".into(), dir),
     ])
+}
+
+/// Where your secrets and work setup live, under your home folder.
+const HOME_SECRETS: &[&str] = &[
+    ".ssh", ".aws", ".config", ".kube", ".gnupg", ".claude", ".docker", ".netrc", "Library",
+];
+
+/// `Read` deny rules (which Claude Code applies to Grep and Glob too) for
+/// your secrets and drovr's data folder, all but its `self-improve` subtree,
+/// where the builder works. Absolute paths start with `//`.
+fn read_rules(user_home: &Path, data: &Path) -> Vec<String> {
+    let own = data.join("self-improve");
+    let rule = |p: &Path| {
+        [
+            format!("Read(/{})", p.display()),
+            format!("Read(/{}/**)", p.display()),
+        ]
+    };
+    // Everything in `dir` but the entry on the way to `own`.
+    let siblings = |dir: &Path, keep: &Path| -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p != keep)
+            .collect();
+        out.sort();
+        out
+    };
+    let mut denied = Vec::new();
+    for s in HOME_SECRETS {
+        let p = user_home.join(s);
+        if !own.starts_with(&p) {
+            denied.push(p);
+            continue;
+        }
+        // The data folder is under this one: deny around the way down.
+        let mut cur = p;
+        while let Some(next) = own
+            .strip_prefix(&cur)
+            .ok()
+            .and_then(|rest| rest.components().next())
+            .map(|c| cur.join(c))
+        {
+            denied.extend(siblings(&cur, &next));
+            cur = next;
+        }
+    }
+    denied.extend(siblings(data, &own));
+    let mut rules: Vec<String> = Vec::new();
+    for p in denied {
+        for r in rule(&p) {
+            if !rules.contains(&r) {
+                rules.push(r);
+            }
+        }
+    }
+    rules
+}
+
+/// Adds `rules` to `permissions.deny` in the builder's `settings.json`,
+/// keeping whatever else is there.
+fn write_settings(dir: &Path, rules: &[String]) -> Result<()> {
+    let file = dir.join("settings.json");
+    let mut settings = match std::fs::read_to_string(&file) {
+        Ok(text) => serde_json::from_str::<Value>(&text)
+            .ok()
+            .filter(Value::is_object)
+            .ok_or_else(|| anyhow!("{} isn't a JSON object", file.display()))?,
+        Err(_) => json!({}),
+    };
+    if !settings["permissions"].is_object() {
+        settings["permissions"] = json!({});
+    }
+    let deny = &mut settings["permissions"]["deny"];
+    if !deny.is_array() {
+        *deny = json!([]);
+    }
+    if let Some(list) = deny.as_array_mut() {
+        for r in rules {
+            if !list.iter().any(|x| x == r.as_str()) {
+                list.push(json!(r));
+            }
+        }
+    }
+    std::fs::write(&file, serde_json::to_string_pretty(&settings)?)?;
+    Ok(())
 }
 
 /// `self-<tail>`, cut to fit, with `-2`, `-3`… when it's taken.
@@ -1578,5 +1670,105 @@ mod tests {
             }
         }
         assert!(dir.is_dir());
+        let settings: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).unwrap())
+                .unwrap();
+        assert!(settings["permissions"]["deny"]
+            .as_array()
+            .is_some_and(|d| !d.is_empty()));
+    }
+
+    /// The path a `Read(//…)` rule covers.
+    fn rule_path(rule: &str) -> PathBuf {
+        let inner = rule
+            .strip_prefix("Read(/")
+            .and_then(|r| r.strip_suffix(')'))
+            .unwrap();
+        PathBuf::from(inner.strip_suffix("/**").unwrap_or(inner))
+    }
+
+    #[test]
+    fn read_rules_keep_the_builder_out_of_secrets() {
+        let fake_home = Tmp::new();
+        let data = Tmp::new();
+        for d in ["agents", "worktrees", "self-improve/worktrees/feat-x"] {
+            std::fs::create_dir_all(data.0.join(d)).unwrap();
+        }
+        std::fs::write(data.0.join("drovr.db"), "").unwrap();
+        let rules = read_rules(&fake_home.0, &data.0);
+        let covered = |p: &Path| rules.iter().any(|r| p.starts_with(rule_path(r)));
+        let h = |p: &str| fake_home.0.join(p);
+        let cases = [
+            (h(".ssh/id_ed25519"), true),
+            (h(".aws/credentials"), true),
+            (h(".config/gh/hosts.yml"), true),
+            (h(".kube/config"), true),
+            (h(".gnupg/x"), true),
+            (h(".claude/settings.json"), true),
+            (h(".docker/config.json"), true),
+            (h(".netrc"), true),
+            (h("Library/Keychains/x"), true),
+            (data.0.join("drovr.db"), true),
+            (data.0.join("agents/api/mcp.json"), true),
+            (data.0.join("worktrees/api/x"), true),
+            (data.0.join("self-improve/worktrees/feat-x/src/a.rs"), false),
+            (data.0.join("self-improve"), false),
+            (h("work/repo/x"), false),
+        ];
+        for (path, want) in cases {
+            assert_eq!(covered(&path), want, "{} in {rules:?}", path.display());
+        }
+        for r in &rules {
+            assert!(r.starts_with("Read(//"), "{r}");
+        }
+        let netrc = format!("Read(/{})", h(".netrc").display());
+        assert!(rules.contains(&netrc), "{rules:?}");
+
+        // A data folder under one of those keeps its self-improve subtree.
+        let under = fake_home.0.join(".config/drovr");
+        std::fs::create_dir_all(under.join("self-improve/worktrees/feat-y")).unwrap();
+        std::fs::create_dir_all(under.join("agents")).unwrap();
+        std::fs::create_dir_all(h(".config/gh")).unwrap();
+        let rules = read_rules(&fake_home.0, &under);
+        let covered = |p: &Path| rules.iter().any(|r| p.starts_with(rule_path(r)));
+        assert!(
+            !covered(&under.join("self-improve/worktrees/feat-y/a.rs")),
+            "{rules:?}"
+        );
+        assert!(covered(&under.join("agents/x")), "{rules:?}");
+        assert!(covered(&h(".config/gh/hosts.yml")), "{rules:?}");
+    }
+
+    #[test]
+    fn settings_keep_what_was_there() {
+        let dir = Tmp::new();
+        let file = dir.0.join("settings.json");
+        let rules = vec!["Read(//a/**)".to_string(), "Read(//b)".to_string()];
+        let cases = [
+            ("no file", None, json!(["Read(//a/**)", "Read(//b)"])),
+            (
+                "other keys and rules",
+                Some(
+                    json!({ "theme": "dark", "permissions": { "allow": ["Bash(ls)"], "deny": ["Read(//b)", "WebFetch"] } }),
+                ),
+                json!(["Read(//b)", "WebFetch", "Read(//a/**)"]),
+            ),
+        ];
+        for (name, before, want) in cases {
+            let _ = std::fs::remove_file(&file);
+            if let Some(b) = &before {
+                std::fs::write(&file, b.to_string()).unwrap();
+            }
+            write_settings(&dir.0, &rules).unwrap();
+            let got: Value =
+                serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+            assert_eq!(got["permissions"]["deny"], want, "{name}");
+            if before.is_some() {
+                assert_eq!(got["theme"], "dark", "{name}");
+                assert_eq!(got["permissions"]["allow"], json!(["Bash(ls)"]), "{name}");
+            }
+        }
+        std::fs::write(&file, "not json").unwrap();
+        assert!(write_settings(&dir.0, &rules).is_err());
     }
 }

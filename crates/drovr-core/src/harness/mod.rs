@@ -592,6 +592,7 @@ mod tests {
         }
         assert_eq!(flag(&args, "--session-id").as_deref(), Some("s1"));
         assert!(args.iter().any(|a| a == "--mcp-config"), "{args:?}");
+        assert!(args.iter().any(|a| a == "--strict-mcp-config"), "{args:?}");
 
         cfg.self_improve.model = "claude-personal".into();
         let (_, args, _) = run(cfg);
