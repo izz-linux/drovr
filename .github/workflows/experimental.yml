@@ -104,7 +104,7 @@ jobs:
           NOTES_START_TAG: ${{ needs.prepare.outputs.notes_start_tag }}
         run: |
           set -euo pipefail
-          args=(--prerelease --latest=false --target "$SHA" --title "drovr $VERSION ($BRANCH @ $SHA7)" --generate-notes)
+          args=(--prerelease --latest=false --target "$SHA" --title "drovr-$VERSION" --notes "Built from \`$BRANCH\` @ \`$SHA7\`." --generate-notes)
           if [ -n "$NOTES_START_TAG" ]; then
             args+=(--notes-start-tag "$NOTES_START_TAG")
           fi
