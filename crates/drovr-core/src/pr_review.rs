@@ -60,6 +60,8 @@ struct State {
     /// URL to how many polls in a row couldn't look it up. At
     /// `GIVE_UP_AFTER` it's treated as seen.
     failed: BTreeMap<String, u32>,
+    /// What went wrong in the last poll; empty when nothing did.
+    error: String,
 }
 
 impl Default for State {
@@ -70,8 +72,60 @@ impl Default for State {
             hold: Hold::default(),
             seen: BTreeMap::new(),
             failed: BTreeMap::new(),
+            error: String::new(),
         }
     }
+}
+
+/// How polling is going, for the PRs view.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Status {
+    pub last_poll: f64,
+    /// When the last poll that went through cleanly ran.
+    pub since: f64,
+    pub error: String,
+    pub hold: Hold,
+}
+
+pub fn status() -> Status {
+    status_from(&path())
+}
+
+fn status_from(p: &Path) -> Status {
+    let s = load_from(p);
+    Status {
+        last_poll: s.last_poll,
+        since: s.since,
+        error: s.error,
+        hold: s.hold,
+    }
+}
+
+/// The first few distinct problems, for one line in the PRs view.
+fn summary(problems: &[String]) -> String {
+    const SHOWN: usize = 3;
+    let mut distinct: Vec<&str> = vec![];
+    for p in problems {
+        if !distinct.contains(&p.as_str()) {
+            distinct.push(p);
+        }
+    }
+    let mut out = distinct
+        .iter()
+        .take(SHOWN)
+        .copied()
+        .collect::<Vec<_>>()
+        .join("; ");
+    if distinct.len() > SHOWN {
+        out.push_str(&format!("; and {} more", distinct.len() - SHOWN));
+    }
+    out
+}
+
+/// Logs a poll's problem and keeps it for the PRs view.
+fn note(problems: &mut Vec<String>, msg: String) {
+    eprintln!("drovr: {msg}");
+    problems.push(msg);
 }
 
 fn path() -> PathBuf {
@@ -257,6 +311,7 @@ fn poll_at(engine: &Engine, force: bool, file: &Path) -> Vec<Found> {
         return vec![];
     }
 
+    let mut problems: Vec<String> = vec![];
     let mut candidates: Vec<Candidate> = vec![];
     let mut slack_ok = true;
     if !cfg.slack_channels.is_empty() {
@@ -285,7 +340,10 @@ fn poll_at(engine: &Engine, force: bool, file: &Path) -> Vec<Found> {
             }
             Err(e) => {
                 slack_ok = false;
-                eprintln!("drovr: couldn't read Slack for PRs to review: {e:#}");
+                note(
+                    &mut problems,
+                    format!("couldn't read Slack for PRs to review: {e:#}"),
+                );
             }
         }
     }
@@ -310,7 +368,10 @@ fn poll_at(engine: &Engine, force: bool, file: &Path) -> Vec<Found> {
                     });
                 }
             }
-            Err(e) => eprintln!("drovr: couldn't search {team}'s review requests: {e:#}"),
+            Err(e) => note(
+                &mut problems,
+                format!("couldn't search {team}'s review requests: {e:#}"),
+            ),
         }
     }
 
@@ -333,19 +394,24 @@ fn poll_at(engine: &Engine, force: bool, file: &Path) -> Vec<Found> {
         // Without your login your own PRs can't be told apart: try next poll.
         if whoami(engine, &mut me).is_empty() {
             all_ok = false;
+            problems.push("couldn't tell who you are on GitHub".into());
             continue;
         }
         if !views.contains_key(&key) {
-            let v = pr_view(&engine.cfg.watch.gh, &c.url)
-                .map_err(|e| eprintln!("drovr: couldn't look up {}: {e:#}", c.url))
-                .ok();
+            let v = match pr_view(&engine.cfg.watch.gh, &c.url) {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    note(&mut problems, format!("couldn't look up {}: {e:#}", c.url));
+                    None
+                }
+            };
             if v.is_some() {
                 state.failed.remove(&key);
             } else {
                 let n = state.failed.entry(key.clone()).or_insert(0);
                 *n += 1;
                 if *n >= GIVE_UP_AFTER {
-                    eprintln!("drovr: giving up on {}", c.url);
+                    note(&mut problems, format!("gave up on {}", c.url));
                     state.failed.remove(&key);
                     state.seen.insert(key.clone(), now);
                 }
@@ -409,6 +475,7 @@ fn poll_at(engine: &Engine, force: bool, file: &Path) -> Vec<Found> {
             offered.push(f);
         } else {
             all_ok = false;
+            problems.push(format!("couldn't save {}", f.url));
         }
     }
     let found = offered;
@@ -417,6 +484,7 @@ fn poll_at(engine: &Engine, force: bool, file: &Path) -> Vec<Found> {
     if all_ok {
         state.since = now;
     }
+    state.error = summary(&problems);
     if let Err(e) = save(&state, file) {
         eprintln!("drovr: couldn't save the PR review state: {e:#}");
     }
@@ -1747,6 +1815,37 @@ mod tests {
         assert_eq!(poll_at(&e.engine, true, &file).len(), 1);
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
         assert!(v["since"].as_f64().unwrap() > crate::store::now() - 100.0);
+    }
+
+    #[test]
+    fn a_polls_problems_are_kept_until_a_clean_poll() {
+        let e = env("status", |c| c.review.github_teams.clear());
+        write(
+            &e.dir,
+            "slack.json",
+            r#"[{"channel":"c","user":"b","ts":"1","text":"https://github.com/acme/api/pull/5","permalink":""}]"#,
+        );
+        let file = e.dir.join("review.json");
+        poll_at(&e.engine, true, &file);
+        let s = status_from(&file);
+        assert!(
+            s.error
+                .starts_with("couldn't look up https://github.com/acme/api/pull/5"),
+            "{}",
+            s.error
+        );
+        assert!(s.last_poll > crate::store::now() - 100.0);
+        team_pr(&e, 5, "OPEN", false, "alice");
+        poll_at(&e.engine, true, &file);
+        assert_eq!(status_from(&file).error, "");
+    }
+
+    #[test]
+    fn a_summary_names_the_first_problems_once() {
+        let p = |v: &[&str]| summary(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(p(&[]), "");
+        assert_eq!(p(&["a", "a", "b"]), "a; b");
+        assert_eq!(p(&["a", "b", "c", "d", "e"]), "a; b; c; and 2 more");
     }
 
     #[test]
