@@ -451,6 +451,13 @@ fn poll_github(engine: &Engine, state: &mut State) {
                     }
                 }
             }
+            // A quick win's PR can be opened and merged between two polls, or
+            // while the app is closed, so it's first seen merged.
+            if before.is_none() && pr.state == "MERGED" {
+                for t in &pr.tickets {
+                    crate::quick_wins::on_pr_merged(engine, t, &pr.url);
+                }
+            }
             match before {
                 Some(b) => crate::rules::on_pr(engine, b, &mut pr),
                 // An open PR seen for the first time (new, or its ticket just
@@ -1019,6 +1026,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(done.status, "done");
         assert_eq!(done.pr, PR7);
+    }
+
+    #[test]
+    fn a_wins_pr_first_seen_merged_still_finishes_it() {
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let (engine, dir, file, write) = fake_watch("premerged-win");
+        let _cleanup = Cleanup(crate::quick_wins::dir().join("premerged-win"));
+        let win = crate::quick_wins::Win {
+            id: "premerged-win".into(),
+            status: "dispatched".into(),
+            ticket: "SRE-5517".into(),
+            ..Default::default()
+        };
+        crate::quick_wins::save(&crate::quick_wins::dir(), &win).unwrap();
+        poll_at(&engine, true, &file);
+        // Opened and merged between two polls, or while the app was closed.
+        write(
+            "search.json",
+            &search_pr7("merged", "p1").replace("SRE-3229", "SRE-5517"),
+        );
+        write(
+            "view.json",
+            r#"{"state":"MERGED","headRefOid":"a1","statusCheckRollup":[],"updatedAt":"p1"}"#,
+        );
+        poll_at(&engine, true, &file);
+        let done = crate::quick_wins::load(&crate::quick_wins::dir(), "premerged-win").unwrap();
+        let merged = ledger::timeline(&engine.cfg, "SRE-5517")
+            .iter()
+            .filter(|e| e["kind"] == "pr_merged")
+            .count();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(done.status, "done");
+        assert_eq!(done.pr, PR7);
+        assert_eq!(merged, 0, "the ticket's ledger still only links the PR");
     }
 
     #[test]
