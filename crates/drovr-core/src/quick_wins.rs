@@ -306,15 +306,17 @@ fn is_owner_name(s: &str) -> bool {
 fn resolve_repo(repo: &str, cwd: &str) -> Result<(String, String)> {
     let repo = repo.trim();
     if is_owner_name(repo) {
-        let checkout = main_checkout(cwd).map(|p| p.to_string_lossy().into_owned());
-        return Ok((repo.to_lowercase(), checkout.unwrap_or_default()));
+        let name = repo.to_lowercase();
+        let checkout = main_checkout(cwd)
+            .map(|p| p.to_string_lossy().into_owned())
+            .filter(|c| origin_of(c).as_deref() == Some(name.as_str()))
+            .unwrap_or_default();
+        return Ok((name, checkout));
     }
     let path = crate::config::expand_tilde(repo);
     let checkout = main_checkout(&path).ok_or_else(|| anyhow!("{path} isn't a git repo"))?;
     let checkout_str = checkout.to_string_lossy().into_owned();
-    let name = git(&checkout_str, "remote get-url origin")
-        .and_then(|url| parse_remote(&url))
-        .unwrap_or_else(|| checkout_str.clone());
+    let name = origin_of(&checkout_str).unwrap_or_else(|| checkout_str.clone());
     Ok((name, checkout_str))
 }
 
@@ -322,6 +324,10 @@ fn git(dir: &str, args: &str) -> Option<String> {
     let script = format!("git -C {} {args}", crate::shell::quote(dir));
     let out = crate::shell::sh(&script, None, None, Duration::from_secs(10)).ok()?;
     out.ok().then(|| out.stdout.trim().to_string())
+}
+
+fn origin_of(checkout: &str) -> Option<String> {
+    git(checkout, "remote get-url origin").and_then(|url| parse_remote(&url))
 }
 
 fn main_checkout(path: &str) -> Option<PathBuf> {
@@ -505,6 +511,23 @@ mod tests {
         add(&dir, &main, &report(&main, "k", &[]), by("a1", "T-1", 1.0));
         let (w, o) = add(&dir, &main, &report(&wt, "k", &[]), by("a2", "T-2", 2.0));
         assert_eq!(o, Outcome::Merged);
+        assert_eq!(w.repo, "acme/api");
+        assert_eq!(w.checkout, main.to_string_lossy());
+    }
+
+    #[test]
+    fn owner_name_keeps_cwds_checkout_only_when_origin_matches() {
+        let (_r, main, wt) = api();
+        let dir = tmp("wins");
+        let mut r = report(&main, "k", &["src/a.rs"]);
+        r.repo = "acme/web".into();
+        let (w, _) = add_at(&dir, &r, wt.to_str().unwrap(), by("a", "T", 1.0)).unwrap();
+        assert_eq!(w.repo, "acme/web");
+        assert_eq!(w.checkout, "");
+
+        r.repo = "Acme/API".into();
+        r.key = "other".into();
+        let (w, _) = add_at(&dir, &r, wt.to_str().unwrap(), by("a", "T", 2.0)).unwrap();
         assert_eq!(w.repo, "acme/api");
         assert_eq!(w.checkout, main.to_string_lossy());
     }
