@@ -338,7 +338,15 @@ fn poll_github(engine: &Engine, state: &mut State) {
             "Set watch.github_repos (e.g. [\"yourorg/*\"]) to follow pull requests.".into();
         return;
     }
-    let keys: BTreeSet<String> = state.tickets.keys().cloned().collect();
+    // A quick win's agent makes its own ticket, usually outside the sprint, so
+    // its PRs are followed too until the win is done.
+    let mut keys: BTreeSet<String> = state.tickets.keys().cloned().collect();
+    keys.extend(
+        crate::quick_wins::list()
+            .into_iter()
+            .filter(|w| w.status == "dispatched" && !w.ticket.is_empty())
+            .map(|w| w.ticket.to_uppercase()),
+    );
     let projects: BTreeSet<&str> = keys
         .iter()
         .filter_map(|k| k.rsplit_once('-').map(|(p, _)| p))
@@ -969,6 +977,45 @@ mod tests {
         );
         poll_at(&engine, true, &file);
         let done = crate::quick_wins::load(&crate::quick_wins::dir(), "watch-win").unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(done.status, "done");
+        assert_eq!(done.pr, PR7);
+    }
+
+    #[test]
+    fn a_dispatched_wins_ticket_outside_the_sprint_is_followed() {
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let (engine, dir, file, write) = fake_watch("offsprint-win");
+        let search =
+            |state: &str, updated: &str| search_pr7(state, updated).replace("SRE-3229", "SRE-8842");
+        let _cleanup = Cleanup(crate::quick_wins::dir().join("offsprint-win"));
+        let win = crate::quick_wins::Win {
+            id: "offsprint-win".into(),
+            status: "dispatched".into(),
+            ticket: "SRE-8842".into(),
+            ..Default::default()
+        };
+        crate::quick_wins::save(&crate::quick_wins::dir(), &win).unwrap();
+        poll_at(&engine, true, &file);
+        write("search.json", &search("open", "p1"));
+        write(
+            "view.json",
+            r#"{"state":"OPEN","mergeable":"MERGEABLE","reviewDecision":"","headRefOid":"a1","statusCheckRollup":[]}"#,
+        );
+        let s = poll_at(&engine, true, &file);
+        assert!(s.prs.contains_key(PR7), "{:?}", s.prs.keys());
+        write("search.json", &search("merged", "p2"));
+        write(
+            "view.json",
+            r#"{"state":"MERGED","headRefOid":"a1","statusCheckRollup":[],"updatedAt":"p2"}"#,
+        );
+        poll_at(&engine, true, &file);
+        let done = crate::quick_wins::load(&crate::quick_wins::dir(), "offsprint-win").unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(done.status, "done");
         assert_eq!(done.pr, PR7);
