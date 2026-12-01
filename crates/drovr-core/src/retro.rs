@@ -308,9 +308,18 @@ impl Engine {
             .to_string();
         let dir = retros_dir(&self.cfg).join(&stamp);
         std::fs::create_dir_all(&dir)?;
+        let last_retro = self.retros().iter().map(|r| r.started).fold(0.0, f64::max);
+        let mut facts = evidence(&self.cfg, &tickets, &since);
+        if let (Some(into), Some(wins)) = (
+            facts.as_object_mut(),
+            crate::quick_wins::retro_evidence(&crate::quick_wins::list(), &tickets, last_retro)
+                .as_object(),
+        ) {
+            into.extend(wins.clone());
+        }
         std::fs::write(
             dir.join("evidence.json"),
-            serde_json::to_string_pretty(&evidence(&self.cfg, &tickets, &since))?,
+            serde_json::to_string_pretty(&facts)?,
         )?;
         let name = format!("retro-{}", stamp[..13].replace('-', ""));
         let meta = Retro {
@@ -360,6 +369,8 @@ Look for rework (handoffs sent back, CI failures, changes requested), dismissals
 - skill_unlink: the same shape: drovr stops loading it for every agent.{code_kind}
 
 Skills: Standing rules are only for what applies to every agent on every task. Anything that applies to one technology or kind of work goes in a scoped skill named after it (terraform-plans, helm-upgrades, pr-review): a new_skill, or a skill_edit of the one that already covers it. Never write `## Always load` in a skill: propose a skill_link instead, and in the evidence say how many of these tickets the skill was relevant to. To move a narrow rule out of the standing skill, make two proposals, a skill_edit of the standing skill and a new_skill or skill_edit of the scoped one, and have each why name the other.
+
+Patterns: when the same convention or problem shows up in two or more wins (`evidence.json`'s `quick_wins` and `quick_wins_since_last_retro`), or in review comments or CI failures, propose a `new_skill` or `skill_edit` for that technology saying how this codebase does it, citing the win ids. When {you} dismissed the same kind of win twice or more, propose a "don't suggest" line in that technology's skill; it names the repo when every dismissal came from one repo. No new proposal kind.
 
 Propose only what the evidence supports; proposing nothing is fine. {you} approves each one.
 
@@ -2073,6 +2084,66 @@ mod tests {
         let old =
             std::fs::read_to_string(PathBuf::from(&from).with_file_name(&backups[0])).unwrap();
         assert!(old.contains("- a") && old.contains("- b") && !old.contains("- c"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_retros_evidence_includes_quick_wins() {
+        let (mut e, dir) = picker("qw-evidence");
+        e.cfg.claude.command = "true".into();
+        e.store
+            .add_group("g", "", "QWR-1", "/tmp", "", false)
+            .unwrap();
+        ledger::append(&e.cfg, "g", "QWR-1", &json!({ "kind": "status" })).unwrap();
+        let win = crate::quick_wins::Win {
+            id: "qwr-win".into(),
+            key: "qwr-key".into(),
+            technology: "qwr-tech".into(),
+            found_by: vec![crate::quick_wins::Finder {
+                agent: "a".into(),
+                ticket: "QWR-1".into(),
+                ts: crate::store::now(),
+            }],
+            ..Default::default()
+        };
+        crate::quick_wins::save(&crate::quick_wins::dir(), &win).unwrap();
+        let a = e.start_retro(&["QWR-1".into()], "").unwrap();
+        let me = e.agent(&a.name).unwrap();
+        let text = std::fs::read_to_string(Path::new(&me.cwd).join("evidence.json")).unwrap();
+        let got: Value = serde_json::from_str(&text).unwrap();
+        let ids: Vec<&str> = got["quick_wins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|w| w["id"].as_str())
+            .collect();
+        assert_eq!(ids, ["qwr-win"]);
+        assert_eq!(
+            got["quick_wins_since_last_retro"]["qwr-tech"]["qwr-key"]["count"],
+            1
+        );
+        let _ = std::fs::remove_dir_all(crate::quick_wins::dir().join("qwr-win"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_retro_prompt_asks_for_patterns() {
+        let (mut e, dir) = picker("qw-prompt");
+        e.cfg.claude.command = "true".into();
+        e.store
+            .add_group("g", "", "QWP-1", "/tmp", "", false)
+            .unwrap();
+        ledger::append(&e.cfg, "g", "QWP-1", &json!({ "kind": "status" })).unwrap();
+        let task = e.start_retro(&["QWP-1".into()], "").unwrap().task;
+        for want in [
+            "Patterns:",
+            "two or more wins",
+            "quick_wins_since_last_retro",
+            "don't suggest",
+            "names the repo",
+        ] {
+            assert!(task.contains(want), "{want}\n{task}");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -9,7 +9,7 @@ use crate::store::{now, Agent, Item};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -110,6 +110,75 @@ pub fn list_at(dir: &Path) -> Vec<Win> {
         .collect();
     wins.sort_by(|a, b| b.created.total_cmp(&a.created).then(b.id.cmp(&a.id)));
     wins
+}
+
+/// What a retro sees of the wins: those found on `tickets`, and a count of
+/// every win with a finder after `since`, by technology and key.
+pub fn retro_evidence(wins: &[Win], tickets: &[String], since: f64) -> Value {
+    let listed: Vec<Value> = wins
+        .iter()
+        .filter_map(|w| {
+            let mine: Vec<&str> = w
+                .found_by
+                .iter()
+                .map(|f| f.ticket.as_str())
+                .filter(|t| tickets.iter().any(|x| x == t))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            if mine.is_empty() {
+                return None;
+            }
+            Some(json!({
+                "id": w.id, "repo": w.repo, "key": w.key, "title": w.title,
+                "technology": w.technology, "size": w.size, "found_by": w.found_by.len(),
+                "tickets": mine, "status": w.status, "dismiss_reason": w.dismiss_reason,
+            }))
+        })
+        .collect();
+    let mut recent: BTreeMap<&str, BTreeMap<&str, Vec<&Win>>> = BTreeMap::new();
+    for w in wins
+        .iter()
+        .filter(|w| w.found_by.iter().any(|f| f.ts > since))
+    {
+        let tech = if w.technology.is_empty() {
+            "other"
+        } else {
+            w.technology.as_str()
+        };
+        recent
+            .entry(tech)
+            .or_default()
+            .entry(w.key.as_str())
+            .or_default()
+            .push(w);
+    }
+    let mut summary = serde_json::Map::new();
+    for (tech, keys) in recent {
+        let mut by_key = serde_json::Map::new();
+        for (key, group) in keys {
+            let mut statuses: BTreeMap<&str, u64> = BTreeMap::new();
+            for w in &group {
+                *statuses.entry(w.status.as_str()).or_default() += 1;
+            }
+            let repos: BTreeSet<&str> = group.iter().map(|w| w.repo.as_str()).collect();
+            let reasons: Vec<&str> = group
+                .iter()
+                .map(|w| w.dismiss_reason.as_str())
+                .filter(|r| !r.is_empty())
+                .collect();
+            by_key.insert(
+                key.to_string(),
+                json!({
+                    "count": group.len(), "repos": repos, "statuses": statuses,
+                    "dismiss_reasons": reasons,
+                    "ids": group.iter().map(|w| w.id.as_str()).collect::<Vec<_>>(),
+                }),
+            );
+        }
+        summary.insert(tech.to_string(), Value::Object(by_key));
+    }
+    json!({ "quick_wins": listed, "quick_wins_since_last_retro": summary })
 }
 
 pub(crate) fn load(dir: &Path, id: &str) -> Result<Win> {
@@ -1430,6 +1499,75 @@ mod tests {
             ..w
         };
         assert!(ticket_notes(&none).contains("working on no ticket:"));
+    }
+
+    fn found(id: &str, tech: &str, key: &str, repo: &str, finders: &[(&str, f64)]) -> Win {
+        Win {
+            id: id.into(),
+            repo: repo.into(),
+            key: key.into(),
+            technology: tech.into(),
+            title: format!("title {id}"),
+            size: "small".into(),
+            status: "open".into(),
+            found_by: finders.iter().map(|(t, ts)| by("a", t, *ts)).collect(),
+            ..Win::default()
+        }
+    }
+
+    #[test]
+    fn retro_evidence_lists_the_tickets_wins() {
+        let mut mine = found(
+            "re-mine",
+            "helm",
+            "k",
+            "acme/api",
+            &[("RE-1", 5.0), ("", 6.0)],
+        );
+        mine.status = "dismissed".into();
+        mine.dismiss_reason = "not worth it".into();
+        let other = found("re-other", "helm", "k", "acme/api", &[("RE-9", 5.0)]);
+        let got = retro_evidence(&[mine, other], &["RE-1".to_string()], 0.0);
+        let list = got["quick_wins"].as_array().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(
+            list[0],
+            json!({ "id": "re-mine", "repo": "acme/api", "key": "k", "title": "title re-mine",
+                    "technology": "helm", "size": "small", "found_by": 2, "tickets": ["RE-1"],
+                    "status": "dismissed", "dismiss_reason": "not worth it" })
+        );
+    }
+
+    #[test]
+    fn the_summary_groups_by_technology_and_key_since_the_last_retro() {
+        let mut a = found("su-a", "helm", "probes", "acme/api", &[("SU-1", 10.0)]);
+        a.status = "dismissed".into();
+        a.dismiss_reason = "noise".into();
+        let mut b = found("su-b", "helm", "probes", "acme/web", &[("", 11.0)]);
+        b.status = "done".into();
+        let old = found("su-old", "helm", "probes", "acme/api", &[("SU-1", 1.0)]);
+        let blank = found("su-blank", "", "misc", "acme/api", &[("SU-2", 12.0)]);
+        let got = retro_evidence(&[a, b, old, blank], &[], 5.0);
+        assert_eq!(got["quick_wins"], json!([]));
+        assert_eq!(
+            got["quick_wins_since_last_retro"],
+            json!({
+                "helm": { "probes": {
+                    "count": 2,
+                    "repos": ["acme/api", "acme/web"],
+                    "statuses": { "dismissed": 1, "done": 1 },
+                    "dismiss_reasons": ["noise"],
+                    "ids": ["su-a", "su-b"],
+                } },
+                "other": { "misc": {
+                    "count": 1,
+                    "repos": ["acme/api"],
+                    "statuses": { "open": 1 },
+                    "dismiss_reasons": [],
+                    "ids": ["su-blank"],
+                } },
+            })
+        );
     }
 
     fn dispatched(dir: &Path, id: &str, agent: &str, group: &str, ticket: &str) -> Win {
