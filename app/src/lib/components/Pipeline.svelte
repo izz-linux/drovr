@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { api, ago, holdText, ticketsIn, type Agent, type SprintTicket, type WatchState, type WatchedPr } from "#lib/api.ts";
+  import { api, ago, holdText, ticketsIn, type Agent, type QuickWin, type SprintTicket, type WatchState, type WatchedPr } from "#lib/api.ts";
   import { app, toast, select } from "#lib/state.svelte.ts";
 
   // Your sprint as the watcher sees it (Jira through your CLI, PRs through
@@ -13,9 +13,21 @@
   }
   $effect(() => {
     load();
-    const t = setInterval(load, 5000);
+    loadWins();
+    const t = setInterval(() => { load(); loadWins(); }, 5000);
     return () => clearInterval(t);
   });
+
+  let wins = $state<QuickWin[]>([]);
+  let repoFilter = $state("");
+  let techFilter = $state("");
+  async function loadWins() {
+    if (!app.defaults?.workflow) return;
+    try { wins = await api.quickWins(); } catch (e) { toast(String(e)); }
+  }
+  const repos = $derived([...new Set(wins.map((w) => w.repo).filter(Boolean))].sort());
+  const techs = $derived([...new Set(wins.map((w) => w.technology).filter(Boolean))].sort());
+  const shownWins = $derived(wins.filter((w) => (!repoFilter || w.repo === repoFilter) && (!techFilter || w.technology === techFilter)));
 
   async function refreshNow() {
     busy = true;
@@ -122,6 +134,42 @@
         {/if}
       </table>
     {/if}
+
+    {#if app.defaults?.workflow}
+      <h2 class="wins-head">Quick wins <span class="muted small">{shownWins.length} of {wins.length}</span></h2>
+      {#if repos.length > 1 || techs.length > 1}
+        <div class="filters">
+          {#if repos.length > 1}
+            <button class="chip" class:on={!repoFilter} onclick={() => (repoFilter = "")}>all repos</button>
+            {#each repos as r}<button class="chip" class:on={repoFilter === r} onclick={() => (repoFilter = repoFilter === r ? "" : r)}>{r}</button>{/each}
+          {/if}
+          {#if techs.length > 1}
+            <button class="chip" class:on={!techFilter} onclick={() => (techFilter = "")}>all technologies</button>
+            {#each techs as t}<button class="chip" class:on={techFilter === t} onclick={() => (techFilter = techFilter === t ? "" : t)}>{t}</button>{/each}
+          {/if}
+        </div>
+      {/if}
+      {#if shownWins.length}
+        <table>
+          <thead><tr><th>Quick win</th><th>Status</th><th>Agent</th><th>PR</th></tr></thead>
+          <tbody>
+            {#each shownWins as w (w.id)}
+              <tr>
+                <td class="key">
+                  <strong>{w.title}</strong>
+                  <div class="muted small">{[w.repo, w.size, w.technology].filter(Boolean).join(" · ")}</div>
+                </td>
+                <td><span class="pill q-{w.status}" title={w.dismiss_reason}>{w.status}</span></td>
+                <td>{#if w.dispatched_agent}<button class="chip" onclick={() => select(w.dispatched_agent)} title={w.dispatched_group ? `Lead of ${w.dispatched_group}` : ""}>{w.dispatched_agent}</button>{:else}<span class="muted small">none</span>{/if}</td>
+                <td>{#if /^https?:\/\//.test(w.pr)}<button class="chip pr" onclick={() => api.openUrl(w.pr)}>PR</button>{:else if w.pr}<span class="muted small">{w.pr}</span>{/if}</td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      {:else}
+        <div class="empty">No quick wins yet. Agents report them with <code>suggest_quick_win</code>.</div>
+      {/if}
+    {/if}
   </div>
 </div>
 
@@ -152,5 +200,12 @@
   .j-done { color: var(--green); border-color: var(--green); }
   .num { font-variant-numeric: tabular-nums; white-space: nowrap; }
   .actions { white-space: nowrap; text-align: right; }
+  .wins-head { margin: 24px 0 4px; font-size: 16px; }
+  .filters { margin: 6px 0; }
+  .chip.on { border-color: var(--accent); color: var(--accent); }
+  .q-open { color: var(--yellow); border-color: var(--yellow); }
+  .q-dispatched { color: var(--cyan); border-color: var(--cyan); }
+  .q-done { color: var(--green); border-color: var(--green); }
+  .q-dismissed { color: var(--muted); }
   .empty { padding: 24px 0; color: var(--muted); max-width: 70ch; }
 </style>

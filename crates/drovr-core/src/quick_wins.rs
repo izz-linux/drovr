@@ -181,6 +181,13 @@ pub fn retro_evidence(wins: &[Win], tickets: &[String], since: f64) -> Value {
     json!({ "quick_wins": listed, "quick_wins_since_last_retro": summary })
 }
 
+pub fn get(id: &str) -> Result<Win> {
+    if id.is_empty() || id.contains(['/', '\\']) || id.contains("..") {
+        bail!("no quick win {id:?}");
+    }
+    load(&dir(), id)
+}
+
 pub(crate) fn load(dir: &Path, id: &str) -> Result<Win> {
     let path = dir.join(id).join("win.json");
     let text = std::fs::read_to_string(&path).with_context(|| format!("reading {path:?}"))?;
@@ -755,6 +762,13 @@ mod tests {
     use crate::store::{Agent, Store};
     use serde_json::{json, Value};
     use std::process::Command;
+
+    #[test]
+    fn get_refuses_ids_that_leave_the_folder() {
+        for id in ["", "../x", "a/b", "a\\b", ".."] {
+            assert!(get(id).is_err(), "{id:?}");
+        }
+    }
 
     type Tweak = fn(&mut Report);
 

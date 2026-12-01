@@ -698,6 +698,21 @@ async fn watch_state() -> Res<drovr_core::watch::State> {
     Ok(drovr_core::watch::load())
 }
 
+fn quick_wins_in(dir: &Path) -> Vec<drovr_core::quick_wins::Win> {
+    drovr_core::quick_wins::list_at(dir)
+}
+
+/// Every quick win, newest first.
+#[tauri::command]
+async fn quick_wins() -> Res<Vec<drovr_core::quick_wins::Win>> {
+    Ok(quick_wins_in(&drovr_core::quick_wins::dir()))
+}
+
+#[tauri::command]
+async fn quick_win(id: String) -> Res<drovr_core::quick_wins::Win> {
+    drovr_core::quick_wins::get(&id).map_err(|e| e.to_string())
+}
+
 /// Read Jira and GitHub now.
 #[tauri::command]
 async fn watch_now() -> Res<drovr_core::watch::State> {
@@ -1127,6 +1142,8 @@ pub fn run() {
             records,
             timeline,
             watch_state,
+            quick_wins,
+            quick_win,
             watch_now,
             start_retro,
             retro_tickets,
@@ -1198,7 +1215,30 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::is_web_link;
+    use serde_json::json;
     use tauri::Url;
+
+    #[test]
+    fn quick_wins_command_lists_newest_first() {
+        let dir = std::env::temp_dir().join(format!("drovr-qw-cmd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (id, created) in [
+            ("qwcmd-old", 100.0),
+            ("qwcmd-new", 300.0),
+            ("qwcmd-mid", 200.0),
+        ] {
+            std::fs::create_dir_all(dir.join(id)).unwrap();
+            let win = json!({ "id": id, "title": id, "status": "open", "created": created });
+            std::fs::write(dir.join(id).join("win.json"), win.to_string()).unwrap();
+        }
+        std::fs::create_dir_all(dir.join("not-a-win")).unwrap();
+        let ids: Vec<String> = super::quick_wins_in(&dir)
+            .into_iter()
+            .map(|w| w.id)
+            .collect();
+        assert_eq!(ids, ["qwcmd-new", "qwcmd-mid", "qwcmd-old"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn opens_only_folders_and_pages() {
