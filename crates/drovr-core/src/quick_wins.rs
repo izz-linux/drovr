@@ -2,16 +2,28 @@
 //! Each is a folder under `quick-wins/` holding `win.json`, the source of
 //! truth, and `handoff.md`, what a later agent reads to pick it up.
 
-// The MCP tool, Inbox item and dispatch that call this land in later tasks.
-#![allow(dead_code)]
-
+use crate::config::Config;
+use crate::engine::Engine;
 use crate::ledger::{self, Lock};
+use crate::store::{now, Agent};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+/// The Inbox item's kind, and the agent that owns it. Not the finder: its
+/// items are dismissed when it's removed.
+pub const KIND: &str = "quick_win";
+pub const OWNER: &str = "quick-wins";
+pub const OPTIONS: [&str; 4] = [
+    "Ticket + solo agent",
+    "Ticket + group with lead",
+    "Solo agent, no ticket",
+    "Dismiss",
+];
 
 const SIZES: [&str; 3] = ["small", "medium", "large"];
 
@@ -128,6 +140,8 @@ pub(crate) fn locked<T>(dir: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> 
     f()
 }
 
+// Only tests call it; the engine holds the lock itself and uses add_in.
+#[allow(dead_code)]
 pub(crate) fn add_at(dir: &Path, r: &Report, cwd: &str, finder: Finder) -> Result<(Win, Outcome)> {
     locked(dir, || add_in(dir, r, cwd, finder))
 }
@@ -208,6 +222,44 @@ pub(crate) fn add_in(dir: &Path, r: &Report, cwd: &str, finder: Finder) -> Resul
         section(r, &files, &finder),
     )?;
     Ok((win, Outcome::New))
+}
+
+pub fn default_choice(w: &Win, cfg: &Config) -> &'static str {
+    if w.size == "large" && cfg.quick_wins.large_default == "group" {
+        OPTIONS[1]
+    } else {
+        OPTIONS[0]
+    }
+}
+
+fn item_text(dir: &Path, w: &Win) -> (String, String) {
+    let mut body = format!("**Repo:** {}\n", w.repo);
+    if !w.files.is_empty() {
+        body.push_str(&format!("**Files:** {}\n", w.files.join(", ")));
+    }
+    body.push_str(&format!("**Size:** {}\n", w.size));
+    if !w.technology.is_empty() {
+        body.push_str(&format!("**Technology:** {}\n", w.technology));
+    }
+    let tickets: Vec<&str> = w
+        .found_by
+        .iter()
+        .map(|f| {
+            if f.ticket.is_empty() {
+                "no ticket"
+            } else {
+                f.ticket.as_str()
+            }
+        })
+        .collect();
+    let n = w.found_by.len();
+    body.push_str(&format!(
+        "\nFound by {n} agent{} ({})\n\n",
+        if n == 1 { "" } else { "s" },
+        tickets.join(", ")
+    ));
+    body.push_str(&std::fs::read_to_string(dir.join(&w.id).join("handoff.md")).unwrap_or_default());
+    (format!("Quick win: {}", w.title), body)
 }
 
 fn compact_stamp(ts: f64) -> String {
@@ -356,9 +408,60 @@ fn parse_remote(url: &str) -> Option<String> {
     Some(format!("{owner}/{name}").to_lowercase())
 }
 
+impl Engine {
+    pub fn report_quick_win(&self, me: &Agent, a: &Value) -> Result<Value> {
+        self.report_at(&dir(), me, a)
+    }
+
+    fn report_at(&self, dir: &Path, me: &Agent, a: &Value) -> Result<Value> {
+        let r: Report = serde_json::from_value(a.clone()).context("bad quick win report")?;
+        let mut tickets = ledger::tickets_in(&me.ticket);
+        if tickets.is_empty() && !me.group_name.is_empty() {
+            if let Ok(Some(g)) = self.store.group(&me.group_name) {
+                tickets = ledger::tickets_in(&g.ticket);
+            }
+        }
+        let finder = Finder {
+            agent: me.name.clone(),
+            ticket: tickets.into_iter().next().unwrap_or_default(),
+            ts: now(),
+        };
+        let (win, outcome) = locked(dir, || {
+            let (mut win, outcome) = add_in(dir, &r, &me.cwd, finder)?;
+            let (title, body) = item_text(dir, &win);
+            let pending = self
+                .store
+                .item(win.item)?
+                .is_some_and(|i| i.status == "pending");
+            if pending {
+                self.store.update_item_text(win.item, &title, &body)?;
+            } else if matches!(outcome, Outcome::New | Outcome::Reopened) {
+                let payload =
+                    json!({ "win_id": win.id, "default": default_choice(&win, &self.cfg) });
+                let options: Vec<String> = OPTIONS.iter().map(|o| o.to_string()).collect();
+                win.item = self
+                    .store
+                    .add_item(OWNER, KIND, &title, &body, &options, &payload)?;
+                save(dir, &win)?;
+            }
+            Ok((win, outcome))
+        })?;
+        let merged = outcome != Outcome::New;
+        self.record(
+            &me.name,
+            "quick_win_reported",
+            json!({ "id": win.id, "key": win.key, "title": win.title, "merged": merged }),
+        );
+        Ok(json!({ "id": win.id, "merged": merged, "found_by": win.found_by.len() }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::Engine;
+    use crate::store::{Agent, Store};
+    use serde_json::{json, Value};
     use std::process::Command;
 
     type Tweak = fn(&mut Report);
@@ -688,5 +791,140 @@ mod tests {
             assert_eq!(parse_remote(url).as_deref(), Some("acme/api"), "{url}");
         }
         assert_eq!(parse_remote("nonsense"), None);
+    }
+
+    fn engine(label: &str, tweak: impl FnOnce(&mut crate::config::Config)) -> (PathBuf, Engine) {
+        let d = tmp(label);
+        let mut cfg = crate::config::Config::default();
+        cfg.workflow.enabled = true;
+        cfg.defaults.auto_wake = false;
+        cfg.reports.dir = d.join("plans").display().to_string();
+        tweak(&mut cfg);
+        let store = Store::open(&d.join("t.db")).unwrap();
+        for (name, ticket) in [("a1", "SRE-1"), ("a2", "SRE-2")] {
+            store
+                .add_agent(&Agent {
+                    name: name.into(),
+                    role: "solo".into(),
+                    ticket: ticket.into(),
+                    ..Agent::default()
+                })
+                .unwrap();
+        }
+        (d.clone(), Engine::with(store, cfg, "drovr".into()))
+    }
+
+    fn call(e: &Engine, dir: &Path, who: &str, r: &Report) -> Value {
+        let me = e.store.agent(who).unwrap().unwrap();
+        let a = json!({
+            "repo": r.repo, "key": r.key, "title": r.title, "files": r.files,
+            "problem": r.problem, "fix": r.fix, "size": r.size,
+        });
+        e.report_at(dir, &me, &a).unwrap()
+    }
+
+    #[test]
+    fn a_new_win_posts_one_inbox_item() {
+        let (_r, main, _) = api();
+        let (_d, e) = engine("e", |_| {});
+        let dir = tmp("wins");
+        let out = call(&e, &dir, "a1", &report(&main, "k", &[]));
+        assert_eq!(out["merged"], false);
+        assert_eq!(out["found_by"], 1);
+        let items = e.store.items(Some("pending"), 10).unwrap();
+        assert_eq!(items.len(), 1);
+        let i = &items[0];
+        assert_eq!((i.kind.as_str(), i.agent.as_str()), (KIND, OWNER));
+        assert_eq!(i.title, "Quick win: Fix the thing");
+        assert_eq!(i.options, OPTIONS);
+        let w = list_at(&dir).remove(0);
+        assert_eq!(i.payload, json!({ "win_id": w.id, "default": OPTIONS[0] }));
+        assert_eq!(w.item, i.id);
+    }
+
+    #[test]
+    fn a_merge_updates_the_item_in_place() {
+        let (_r, main, _) = api();
+        let (_d, e) = engine("e", |_| {});
+        let dir = tmp("wins");
+        let r = report(&main, "k", &[]);
+        call(&e, &dir, "a1", &r);
+        let out = call(&e, &dir, "a2", &r);
+        assert_eq!(
+            (out["merged"].as_bool(), out["found_by"].as_u64()),
+            (Some(true), Some(2))
+        );
+        let items = e.store.items(None, 10).unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(
+            items[0].body.contains("Found by 2 agents"),
+            "{}",
+            items[0].body
+        );
+        assert!(items[0].body.contains("SRE-2"));
+    }
+
+    #[test]
+    fn a_reopened_win_gets_a_new_item() {
+        let (_r, main, _) = api();
+        let (_d, e) = engine("e", |_| {});
+        let dir = tmp("wins");
+        let r = report(&main, "k", &[]);
+        call(&e, &dir, "a1", &r);
+        let mut w = list_at(&dir).remove(0);
+        let old = w.item;
+        e.store.resolve_item(old, "answered", "Dismiss").unwrap();
+        w.status = "dismissed".into();
+        save(&dir, &w).unwrap();
+        call(&e, &dir, "a2", &r);
+        let w = list_at(&dir).remove(0);
+        assert_eq!(w.status, "open");
+        assert_ne!(w.item, old);
+        assert_ne!(e.store.item(old).unwrap().unwrap().status, "pending");
+        assert_eq!(e.store.item(w.item).unwrap().unwrap().status, "pending");
+    }
+
+    #[test]
+    fn a_large_win_preselects_the_group() {
+        let (_r, main, _) = api();
+        let mut r = report(&main, "k", &[]);
+        r.size = "large".into();
+        for (setting, want) in [("group", OPTIONS[1]), ("solo", OPTIONS[0])] {
+            let (_d, e) = engine("e", |c| c.quick_wins.large_default = setting.into());
+            let dir = tmp("wins");
+            call(&e, &dir, "a1", &r);
+            let i = e.store.items(None, 10).unwrap().remove(0);
+            assert_eq!(i.payload["default"], want, "{setting}");
+        }
+    }
+
+    #[test]
+    fn each_report_writes_a_ledger_event() {
+        let (_r, main, _) = api();
+        let (_d, e) = engine("e", |_| {});
+        let dir = tmp("wins");
+        let r = report(&main, "k", &[]);
+        call(&e, &dir, "a1", &r);
+        call(&e, &dir, "a1", &r);
+        let events: Vec<Value> = ledger::timeline(&e.cfg, "SRE-1")
+            .into_iter()
+            .filter(|v| v["kind"] == "quick_win_reported")
+            .collect();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["merged"], false);
+        assert_eq!(events[1]["merged"], true);
+        assert_eq!(events[0]["key"], "k");
+        assert_eq!(events[0]["title"], "Fix the thing");
+        assert_eq!(events[0]["id"], list_at(&dir)[0].id);
+    }
+
+    #[test]
+    fn removing_the_finder_keeps_the_item() {
+        let (_r, main, _) = api();
+        let (_d, e) = engine("e", |_| {});
+        let dir = tmp("wins");
+        call(&e, &dir, "a1", &report(&main, "k", &[]));
+        e.store.remove_agent("a1").unwrap();
+        assert_eq!(e.store.items(Some("pending"), 10).unwrap().len(), 1);
     }
 }
