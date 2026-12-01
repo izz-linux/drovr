@@ -858,6 +858,7 @@ impl Server {
                 )?;
                 self.engine.record_item(id);
                 crate::self_improve::on_report_done(&self.engine, &me);
+                crate::quick_wins::on_report_done(&self.engine, &me);
                 if me.role == "worker" {
                     if let Some(lead) = st
                         .agents(Some(&me.group_name))?

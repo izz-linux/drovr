@@ -452,6 +452,8 @@ When an agent spots a small problem outside its task, a **Quick win** item appea
 
 The agent is told to keep to the win's scope and make a separate branch and PR. Agents run on your normal work setup, never the personal profile. If the agent can't start (say, the checkout is gone), the item stays in the Inbox with the error. A win that has been dispatched or dismissed can't be dispatched again.
 
+A dispatched win follows its work: the ticket the agent (or any agent in its group) sets is recorded on the win, and the win is marked done when a PR for that ticket merges. A win with no ticket is marked done when its agent reports done.
+
 ### Choose models
 
 Claude Code agents use `defaults.model`, or your Claude Code default when it's empty; Codex agents use `codex.model`, or Codex's default. To pick another for one agent, fill in **Model** in **New agent** or **Dispatch**, or **Lead's model** in **New group**. Workers a lead starts without asking run on the lead's model; workers you approve (the **Spawn** box) and stages (the handoff box) default to their configured model, and you can change it there. Lookups use `agent_queries.model`, which is `haiku` by default. With the ticket workflow, each stage can have its own (`stages.models.<stage>`, or the box on a handoff), and so can the retro (`retro.model`). To use Opus for the work and Haiku for searching, set this in **Settings**:

@@ -1327,6 +1327,7 @@ impl Engine {
             "ticket_set",
             json!({ "ticket": key, "before": me.ticket }),
         );
+        crate::quick_wins::on_ticket_set(self, me, &key);
         Ok(format!("your ticket is {key}"))
     }
 

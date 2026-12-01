@@ -434,6 +434,13 @@ fn poll_github(engine: &Engine, state: &mut State) {
             for (kind, data) in pr_changes(before, &pr) {
                 for t in &pr.tickets {
                     engine.record_ticket(t, kind, data.clone());
+                    if kind == "pr_merged" {
+                        crate::quick_wins::on_pr_merged(
+                            engine,
+                            t,
+                            data["pr"].as_str().unwrap_or(""),
+                        );
+                    }
                 }
             }
             match before {
@@ -915,6 +922,41 @@ mod tests {
         assert_eq!(count("pr_linked"), 1);
         assert_eq!(count("pr_merged"), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_merged_pr_finishes_its_quick_win() {
+        let (engine, dir, file, write) = fake_watch("merged-win");
+        // Unit tests use a per-process temp data dir, never the real one.
+        let wins = crate::quick_wins::dir().join("watch-win");
+        let win = crate::quick_wins::Win {
+            id: "watch-win".into(),
+            status: "dispatched".into(),
+            ticket: "SRE-3229".into(),
+            ..Default::default()
+        };
+        crate::quick_wins::save(&crate::quick_wins::dir(), &win).unwrap();
+        poll_at(&engine, true, &file);
+        write("search.json", &search_pr7("open", "p1"));
+        write(
+            "view.json",
+            r#"{"state":"OPEN","mergeable":"MERGEABLE","reviewDecision":"","headRefOid":"a1","statusCheckRollup":[]}"#,
+        );
+        poll_at(&engine, true, &file);
+        let open = crate::quick_wins::load(&crate::quick_wins::dir(), "watch-win").unwrap();
+        assert_eq!(open.status, "dispatched");
+
+        write("search.json", &search_pr7("merged", "p2"));
+        write(
+            "view.json",
+            r#"{"state":"MERGED","headRefOid":"a1","statusCheckRollup":[],"updatedAt":"p2"}"#,
+        );
+        poll_at(&engine, true, &file);
+        let done = crate::quick_wins::load(&crate::quick_wins::dir(), "watch-win").unwrap();
+        let _ = std::fs::remove_dir_all(&wins);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(done.status, "done");
+        assert_eq!(done.pr, PR7);
     }
 
     #[test]

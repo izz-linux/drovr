@@ -566,6 +566,71 @@ pub fn dismiss_item(item: &Item) -> Result<()> {
     dismiss_win(&dir(), item.payload["win_id"].as_str().unwrap_or(""), "")
 }
 
+/// Runs `f` over each dispatched win under the lock; an error is logged, never
+/// returned, so a hook can't break its caller.
+fn update_dispatched(dir: &Path, what: &str, f: impl Fn(&mut Win) -> bool) {
+    let result = locked(dir, || {
+        for mut w in list_at(dir) {
+            if w.status == "dispatched" && f(&mut w) {
+                save(dir, &w)?;
+            }
+        }
+        Ok(())
+    });
+    if let Err(e) = result {
+        eprintln!("drovr: quick wins: {what}: {e:#}");
+    }
+}
+
+/// The agent a dispatched win started, or one in its group, set a ticket.
+pub fn on_ticket_set(_engine: &Engine, agent: &Agent, key: &str) {
+    on_ticket_set_at(&dir(), agent, key)
+}
+
+fn on_ticket_set_at(dir: &Path, agent: &Agent, key: &str) {
+    update_dispatched(dir, "recording a ticket", |w| {
+        let mine = w.dispatched_agent == agent.name
+            || (!agent.group_name.is_empty() && w.dispatched_group == agent.group_name);
+        if mine && w.ticket != key {
+            w.ticket = key.into();
+        }
+        mine
+    });
+}
+
+/// An agent finished: a dispatched win without a ticket is done.
+pub fn on_report_done(_engine: &Engine, agent: &Agent) {
+    on_report_done_at(&dir(), agent)
+}
+
+fn on_report_done_at(dir: &Path, agent: &Agent) {
+    update_dispatched(dir, "finishing a win", |w| {
+        let done = w.dispatched_agent == agent.name && w.ticket.is_empty();
+        if done {
+            w.status = "done".into();
+        }
+        done
+    });
+}
+
+/// A ticket's PR merged: its dispatched wins are done.
+pub fn on_pr_merged(_engine: &Engine, ticket: &str, pr: &str) {
+    on_pr_merged_at(&dir(), ticket, pr)
+}
+
+fn on_pr_merged_at(dir: &Path, ticket: &str, pr: &str) {
+    update_dispatched(dir, "finishing a win", |w| {
+        let done = !w.ticket.is_empty() && w.ticket.eq_ignore_ascii_case(ticket);
+        if done {
+            w.status = "done".into();
+            if !pr.is_empty() {
+                w.pr = pr.into();
+            }
+        }
+        done
+    });
+}
+
 impl Engine {
     pub fn report_quick_win(&self, me: &Agent, a: &Value) -> Result<Value> {
         self.report_at(&dir(), me, a)
@@ -1365,5 +1430,86 @@ mod tests {
             ..w
         };
         assert!(ticket_notes(&none).contains("working on no ticket:"));
+    }
+
+    fn dispatched(dir: &Path, id: &str, agent: &str, group: &str, ticket: &str) -> Win {
+        let w = Win {
+            id: id.into(),
+            key: id.into(),
+            status: "dispatched".into(),
+            dispatched_agent: agent.into(),
+            dispatched_group: group.into(),
+            ticket: ticket.into(),
+            ..Win::default()
+        };
+        save(dir, &w).unwrap();
+        w
+    }
+
+    fn who(name: &str, group: &str) -> Agent {
+        Agent {
+            name: name.into(),
+            group_name: group.into(),
+            ..Agent::default()
+        }
+    }
+
+    fn only(dir: &Path, id: &str) -> Win {
+        load(dir, id).unwrap()
+    }
+
+    #[test]
+    fn the_dispatched_agents_ticket_is_kept() {
+        let dir = tmp("wins");
+        dispatched(&dir, "w1", "qw-a", "", "");
+        on_ticket_set_at(&dir, &who("qw-a", ""), "SRE-9");
+        assert_eq!(only(&dir, "w1").ticket, "SRE-9");
+    }
+
+    #[test]
+    fn a_groups_lead_or_worker_setting_the_ticket_counts() {
+        let dir = tmp("wins");
+        dispatched(&dir, "w1", "qw-g-lead", "qw-g", "");
+        on_ticket_set_at(&dir, &who("qw-g-worker", "qw-g"), "SRE-10");
+        assert_eq!(only(&dir, "w1").ticket, "SRE-10");
+        on_ticket_set_at(&dir, &who("qw-g-lead", "qw-g"), "SRE-11");
+        assert_eq!(only(&dir, "w1").ticket, "SRE-11");
+    }
+
+    #[test]
+    fn an_unrelated_agents_ticket_changes_nothing() {
+        let dir = tmp("wins");
+        dispatched(&dir, "w1", "qw-a", "qw-g", "");
+        let mut open = dispatched(&dir, "w2", "", "", "");
+        open.status = "open".into();
+        open.dispatched_agent = "other".into();
+        save(&dir, &open).unwrap();
+        on_ticket_set_at(&dir, &who("other", ""), "SRE-1");
+        on_ticket_set_at(&dir, &who("stranger", ""), "SRE-2");
+        assert_eq!(only(&dir, "w1").ticket, "");
+        assert_eq!(only(&dir, "w2").ticket, "");
+    }
+
+    #[test]
+    fn a_ticketed_win_is_done_when_its_pr_merges() {
+        let dir = tmp("wins");
+        dispatched(&dir, "w1", "qw-a", "", "SRE-9");
+        dispatched(&dir, "w2", "qw-b", "", "SRE-8");
+        on_pr_merged_at(&dir, "sre-9", "https://github.com/o/r/pull/3");
+        let w = only(&dir, "w1");
+        assert_eq!(w.status, "done");
+        assert_eq!(w.pr, "https://github.com/o/r/pull/3");
+        assert_eq!(only(&dir, "w2").status, "dispatched");
+    }
+
+    #[test]
+    fn report_done_finishes_only_a_win_without_a_ticket() {
+        let dir = tmp("wins");
+        dispatched(&dir, "plain", "qw-a", "", "");
+        dispatched(&dir, "ticketed", "qw-b", "", "SRE-9");
+        on_report_done_at(&dir, &who("qw-a", ""));
+        on_report_done_at(&dir, &who("qw-b", ""));
+        assert_eq!(only(&dir, "plain").status, "done");
+        assert_eq!(only(&dir, "ticketed").status, "dispatched");
     }
 }
