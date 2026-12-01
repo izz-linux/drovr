@@ -76,6 +76,8 @@ pub struct Win {
     pub dispatched_agent: String,
     pub dispatched_group: String,
     pub ticket: String,
+    /// The dispatch asked the agent to create a ticket, so only its PR finishes the win.
+    pub ticketed: bool,
     pub pr: String,
     /// The Inbox item's id, 0 when none.
     pub item: i64,
@@ -273,7 +275,13 @@ pub(crate) fn add_in(dir: &Path, r: &Report, cwd: &str, finder: Finder) -> Resul
         return Ok((win, outcome));
     }
 
-    let id = format!("{}-{}", compact_stamp(finder.ts), key);
+    let base = format!("{}-{}", compact_stamp(finder.ts), key);
+    let mut id = base.clone();
+    let mut n = 2;
+    while dir.join(&id).exists() {
+        id = format!("{base}-{n}");
+        n += 1;
+    }
     let win = Win {
         id,
         repo,
@@ -553,9 +561,12 @@ fn answer_at(engine: &Engine, dir: &Path, item: &Item, answer: &str) -> Result<(
     let answer = answer.trim();
     if let Some(rest) = answer.strip_prefix("Dismiss") {
         let reason = rest.strip_prefix(':').unwrap_or("").trim();
-        dismiss_win(dir, id, reason)?;
-        engine.store.resolve_item(item.id, "dismissed", answer)?;
-        return Ok(());
+        return dismiss_win(dir, id, reason, || {
+            engine
+                .store
+                .resolve_item(item.id, "dismissed", answer)
+                .map(|_| ())
+        });
     }
     let choice = OPTIONS[..3]
         .iter()
@@ -575,8 +586,10 @@ fn answer_at(engine: &Engine, dir: &Path, item: &Item, answer: &str) -> Result<(
             let lead = start_group(engine, &w, &name, &task, &notes)?;
             w.dispatched_group = name;
             w.dispatched_agent = lead;
+            w.ticketed = true;
         } else {
             let ticket = *choice == OPTIONS[0];
+            w.ticketed = ticket;
             let a = engine.start_agent(NewAgent {
                 name: agent_name(engine, &w.key),
                 role: "solo".into(),
@@ -625,21 +638,43 @@ fn start_group(engine: &Engine, w: &Win, name: &str, task: &str, notes: &str) ->
     }
 }
 
-fn dismiss_win(dir: &Path, id: &str, reason: &str) -> Result<()> {
+/// Dismisses an open win and resolves its Inbox item under one lock, so a
+/// report can't reopen the win in between. A win that can't be read is logged
+/// and the item resolved anyway: Dismiss is the way out.
+fn dismiss_win(
+    dir: &Path,
+    id: &str,
+    reason: &str,
+    resolve: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     locked(dir, || {
-        let mut w = load(dir, id)?;
-        if w.status == "open" {
-            w.status = "dismissed".into();
-            w.dismiss_reason = reason.into();
-            save(dir, &w)?;
+        match load(dir, id) {
+            Ok(mut w) => {
+                if w.status == "open" {
+                    w.status = "dismissed".into();
+                    w.dismiss_reason = reason.into();
+                    save(dir, &w)?;
+                }
+            }
+            Err(e) => eprintln!("drovr: quick wins: dismissing {id}: {e:#}"),
         }
-        Ok(())
+        resolve()
     })
 }
 
 /// The Inbox's own Dismiss on a quick win's item.
-pub fn dismiss_item(item: &Item) -> Result<()> {
-    dismiss_win(&dir(), item.payload["win_id"].as_str().unwrap_or(""), "")
+pub fn dismiss_item(engine: &Engine, item: &Item) -> Result<()> {
+    dismiss_win(
+        &dir(),
+        item.payload["win_id"].as_str().unwrap_or(""),
+        "",
+        || {
+            engine
+                .store
+                .resolve_item(item.id, "dismissed", "")
+                .map(|_| ())
+        },
+    )
 }
 
 /// Runs `f` over each dispatched win under the lock; an error is logged, never
@@ -667,21 +702,22 @@ fn on_ticket_set_at(dir: &Path, agent: &Agent, key: &str) {
     update_dispatched(dir, "recording a ticket", |w| {
         let mine = w.dispatched_agent == agent.name
             || (!agent.group_name.is_empty() && w.dispatched_group == agent.group_name);
-        if mine && w.ticket != key {
+        let set = mine && w.ticket.is_empty();
+        if set {
             w.ticket = key.into();
         }
-        mine
+        set
     });
 }
 
-/// An agent finished: a dispatched win without a ticket is done.
+/// An agent finished: a dispatched win that wasn't asked for a ticket is done.
 pub fn on_report_done(_engine: &Engine, agent: &Agent) {
     on_report_done_at(&dir(), agent)
 }
 
 fn on_report_done_at(dir: &Path, agent: &Agent) {
     update_dispatched(dir, "finishing a win", |w| {
-        let done = w.dispatched_agent == agent.name && w.ticket.is_empty();
+        let done = w.dispatched_agent == agent.name && !w.ticketed;
         if done {
             w.status = "done".into();
         }
@@ -1619,13 +1655,13 @@ mod tests {
     }
 
     #[test]
-    fn a_groups_lead_or_worker_setting_the_ticket_counts() {
+    fn a_groups_first_ticket_is_kept() {
         let dir = tmp("wins");
         dispatched(&dir, "w1", "qw-g-lead", "qw-g", "");
         on_ticket_set_at(&dir, &who("qw-g-worker", "qw-g"), "SRE-10");
         assert_eq!(only(&dir, "w1").ticket, "SRE-10");
         on_ticket_set_at(&dir, &who("qw-g-lead", "qw-g"), "SRE-11");
-        assert_eq!(only(&dir, "w1").ticket, "SRE-11");
+        assert_eq!(only(&dir, "w1").ticket, "SRE-10");
     }
 
     #[test]
@@ -1655,13 +1691,102 @@ mod tests {
     }
 
     #[test]
-    fn report_done_finishes_only_a_win_without_a_ticket() {
+    fn report_done_finishes_only_a_win_that_wasnt_ticketed() {
         let dir = tmp("wins");
         dispatched(&dir, "plain", "qw-a", "", "");
-        dispatched(&dir, "ticketed", "qw-b", "", "SRE-9");
+        let mut t = dispatched(&dir, "ticketless", "qw-c", "", "");
+        t.ticketed = true;
+        save(&dir, &t).unwrap();
+        let mut t = dispatched(&dir, "ticketed", "qw-b", "", "SRE-9");
+        t.ticketed = true;
+        save(&dir, &t).unwrap();
         on_report_done_at(&dir, &who("qw-a", ""));
         on_report_done_at(&dir, &who("qw-b", ""));
+        on_report_done_at(&dir, &who("qw-c", ""));
         assert_eq!(only(&dir, "plain").status, "done");
         assert_eq!(only(&dir, "ticketed").status, "dispatched");
+        assert_eq!(only(&dir, "ticketless").status, "dispatched");
+    }
+
+    #[test]
+    fn a_win_saved_before_ticketed_existed_still_loads() {
+        let dir = tmp("wins");
+        std::fs::create_dir_all(dir.join("old")).unwrap();
+        std::fs::write(
+            dir.join("old").join("win.json"),
+            r#"{"id":"old","status":"dispatched"}"#,
+        )
+        .unwrap();
+        assert!(!only(&dir, "old").ticketed);
+    }
+
+    #[test]
+    fn the_ticket_choices_mark_the_win_ticketed() {
+        let (_r, main, _) = api();
+        let (_d, e) = qw_engine();
+        let dir = tmp("wins");
+        for (key, choice, want) in [
+            ("tk0", OPTIONS[0], true),
+            ("tk1", OPTIONS[1], true),
+            ("tk2", OPTIONS[2], false),
+        ] {
+            let (w, item) = open_win(&e, &dir, &main, key, "small");
+            answer_at(&e, &dir, &item, choice).unwrap();
+            assert_eq!(load(&dir, &w.id).unwrap().ticketed, want, "{choice}");
+        }
+    }
+
+    #[test]
+    fn a_ticket_already_recorded_isnt_overwritten_or_resaved() {
+        let dir = tmp("wins");
+        dispatched(&dir, "w1", "qw-a", "", "SRE-1");
+        let path = dir.join("w1").join("win.json");
+        let before = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        on_ticket_set_at(&dir, &who("qw-a", ""), "SRE-2");
+        assert_eq!(only(&dir, "w1").ticket, "SRE-1");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn two_repos_reporting_one_key_in_one_second_get_two_wins() {
+        let (_r, main_a, _) = api();
+        let (_r2, main_b, _) = repo(Some("https://github.com/acme/web.git"));
+        let dir = tmp("wins");
+        let (a, _) = add(
+            &dir,
+            &main_a,
+            &report(&main_a, "same", &[]),
+            by("a1", "SRE-1", 5.0),
+        );
+        let (b, o) = add(
+            &dir,
+            &main_b,
+            &report(&main_b, "same", &[]),
+            by("a2", "SRE-2", 5.0),
+        );
+        assert_eq!(o, Outcome::New);
+        assert_ne!(a.id, b.id);
+        assert!(b.id.ends_with("-2"), "{}", b.id);
+        for w in [&a, &b] {
+            let h = std::fs::read_to_string(dir.join(&w.id).join("handoff.md")).unwrap();
+            assert!(h.contains(&w.found_by[0].agent), "{}", w.id);
+        }
+        assert_eq!(only(&dir, &a.id).repo, a.repo);
+        assert_eq!(list_at(&dir).len(), 2);
+    }
+
+    #[test]
+    fn dismissing_a_win_with_no_win_json_still_resolves_the_item() {
+        let (_r, main, _) = api();
+        let (_d, e) = qw_engine();
+        let dir = tmp("wins");
+        let (w, item) = open_win(&e, &dir, &main, "gone", "small");
+        std::fs::remove_file(dir.join(&w.id).join("win.json")).unwrap();
+        answer_at(&e, &dir, &item, "Dismiss").unwrap();
+        assert_eq!(e.store.item(w.item).unwrap().unwrap().status, "dismissed");
     }
 }

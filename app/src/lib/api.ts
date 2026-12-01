@@ -88,7 +88,6 @@ export type Message = { id: number; ts: number; sender: string; recipient: strin
 export type TicketRecord = { ticket: string; folder: string; path: string; events: number; updated: number; last_retro: number; last_work: number };
 /** One event in a ticket's record: `ts`, `at`, `ticket`, `kind`, `agent`, … */
 export type RecordEvent = { ts: number; at: string; ticket: string; kind: string; agent?: string; group?: string; role?: string; [k: string]: any };
-/** A ticket in your sprint, as the watcher last saw it. */
 /** A quick win an agent reported (`win.json`). */
 export type QuickWin = {
   id: string; repo: string; checkout: string; key: string; title: string; files: string[];
@@ -96,9 +95,10 @@ export type QuickWin = {
   size: "small" | "medium" | "large"; technology: string;
   status: "open" | "dispatched" | "dismissed" | "done";
   found_by: { agent: string; ticket: string; ts: number }[];
-  dismiss_reason: string; dispatched_agent: string; dispatched_group: string; ticket: string; pr: string;
+  dismiss_reason: string; dispatched_agent: string; dispatched_group: string; ticket: string; ticketed: boolean; pr: string;
   item: number; created: number;
 };
+/** A ticket in your sprint, as the watcher last saw it. */
 export type SprintTicket = {
   key: string; summary: string; status: string; category: string; assignee: string; priority: string; issue_type: string;
   url: string; updated: string; comments: number; last_comment: string;

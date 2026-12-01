@@ -2537,7 +2537,7 @@ Plan the work, spawn workers with spawn_worker (or coordinate the agents already
     pub fn dismiss(&self, id: i64) -> Result<()> {
         if let Some(item) = self.store.item(id)? {
             if item.kind == crate::quick_wins::KIND && item.status == "pending" {
-                crate::quick_wins::dismiss_item(&item)?;
+                crate::quick_wins::dismiss_item(self, &item)?;
             }
         }
         self.store.resolve_item(id, "dismissed", "")?;
