@@ -926,18 +926,34 @@ mod tests {
 
     #[test]
     fn a_merged_pr_finishes_its_quick_win() {
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
         let (engine, dir, file, write) = fake_watch("merged-win");
+        write(
+            "sprint.json",
+            r#"{"issues":[{"key":"SRE-7711","summary":"Own","status":{"name":"To do","statusCategory":{"key":"indeterminate"}},"updated":"u1"}]}"#,
+        );
+        write(
+            "issue.json",
+            r#"{"data":[{"key":"SRE-7711","comment":{"total":0,"comments":[]}}]}"#,
+        );
+        let search =
+            |state: &str, updated: &str| search_pr7(state, updated).replace("SRE-3229", "SRE-7711");
         // Unit tests use a per-process temp data dir, never the real one.
-        let wins = crate::quick_wins::dir().join("watch-win");
+        let _cleanup = Cleanup(crate::quick_wins::dir().join("watch-win"));
         let win = crate::quick_wins::Win {
             id: "watch-win".into(),
             status: "dispatched".into(),
-            ticket: "SRE-3229".into(),
+            ticket: "SRE-7711".into(),
             ..Default::default()
         };
         crate::quick_wins::save(&crate::quick_wins::dir(), &win).unwrap();
         poll_at(&engine, true, &file);
-        write("search.json", &search_pr7("open", "p1"));
+        write("search.json", &search("open", "p1"));
         write(
             "view.json",
             r#"{"state":"OPEN","mergeable":"MERGEABLE","reviewDecision":"","headRefOid":"a1","statusCheckRollup":[]}"#,
@@ -946,14 +962,13 @@ mod tests {
         let open = crate::quick_wins::load(&crate::quick_wins::dir(), "watch-win").unwrap();
         assert_eq!(open.status, "dispatched");
 
-        write("search.json", &search_pr7("merged", "p2"));
+        write("search.json", &search("merged", "p2"));
         write(
             "view.json",
             r#"{"state":"MERGED","headRefOid":"a1","statusCheckRollup":[],"updatedAt":"p2"}"#,
         );
         poll_at(&engine, true, &file);
         let done = crate::quick_wins::load(&crate::quick_wins::dir(), "watch-win").unwrap();
-        let _ = std::fs::remove_dir_all(&wins);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(done.status, "done");
         assert_eq!(done.pr, PR7);
