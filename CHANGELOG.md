@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.20.0](https://github.com/izz-linux/drovr/compare/v0.19.1...v0.20.0) (2026-12-01)
+
+
+### Features
+
+* let agents hand off quick wins and follow them to a merged PR ([#119](https://github.com/izz-linux/drovr/issues/119)) ([b480327](https://github.com/izz-linux/drovr/commit/b480327c2759359fe457fe63d8ab4fb77e9d9d40))
+
 ## [0.19.1](https://github.com/izz-linux/drovr/compare/v0.19.0...v0.19.1) (2026-12-01)
 
 
