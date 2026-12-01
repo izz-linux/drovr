@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.19.1](https://github.com/izz-linux/drovr/compare/v0.19.0...v0.19.1) (2026-12-01)
+
+
+### Bug Fixes
+
+* speed up PR review polls and show their errors ([#117](https://github.com/izz-linux/drovr/issues/117)) ([ca9cec1](https://github.com/izz-linux/drovr/commit/ca9cec12f5a5253f9e6e603ecf9636475afa376a))
+
 ## [0.19.0](https://github.com/izz-linux/drovr/compare/v0.18.1...v0.19.0) (2026-11-30)
 
 
