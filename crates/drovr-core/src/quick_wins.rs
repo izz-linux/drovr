@@ -3,9 +3,9 @@
 //! truth, and `handoff.md`, what a later agent reads to pick it up.
 
 use crate::config::Config;
-use crate::engine::Engine;
+use crate::engine::{slug, Engine, NewAgent, NewGroup};
 use crate::ledger::{self, Lock};
-use crate::store::{now, Agent};
+use crate::store::{now, Agent, Item};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -408,6 +408,164 @@ fn parse_remote(url: &str) -> Option<String> {
     Some(format!("{owner}/{name}").to_lowercase())
 }
 
+/// The finders' tickets, comma-separated, or `no ticket`.
+fn finder_tickets(w: &Win) -> String {
+    let mut seen: Vec<&str> = vec![];
+    for t in w.found_by.iter().map(|f| f.ticket.as_str()) {
+        if !t.is_empty() && !seen.contains(&t) {
+            seen.push(t);
+        }
+    }
+    if seen.is_empty() {
+        "no ticket".into()
+    } else {
+        seen.join(", ")
+    }
+}
+
+/// What the agent is told to do: the handoff, then the scope.
+pub fn task_text(_w: &Win, handoff: &str) -> String {
+    format!(
+        "{}\n\nThis is a quick win found by other agents. Make it a separate branch and PR. Stay within the win's scope.",
+        handoff.trim_end()
+    )
+}
+
+/// What the new ticket should say.
+pub fn ticket_notes(w: &Win) -> String {
+    format!(
+        "A quick win found while working on {}: {}. {}",
+        finder_tickets(w),
+        w.title,
+        w.problem
+    )
+}
+
+/// `qw-<key>`, within `max` characters, with a `-2`, `-3`... suffix while an
+/// agent or group of that name exists.
+fn unique_name(engine: &Engine, key: &str, max: usize) -> String {
+    let taken = |n: &str| {
+        engine.store.agent(n).ok().flatten().is_some()
+            || engine.store.group(n).ok().flatten().is_some()
+    };
+    let cut = |base: &str, suffix: &str| {
+        let room = max.saturating_sub(suffix.len());
+        let base: String = base.chars().take(room).collect();
+        format!("{}{suffix}", base.trim_end_matches(['-', '_']))
+    };
+    let base = format!("qw-{}", slug(key));
+    let mut name = cut(&base, "");
+    let mut n = 2;
+    while taken(&name) {
+        name = cut(&base, &format!("-{n}"));
+        n += 1;
+    }
+    name
+}
+
+fn agent_name(engine: &Engine, key: &str) -> String {
+    unique_name(engine, key, 40)
+}
+
+/// Your answer to a quick win's Inbox item.
+pub fn answer(engine: &Engine, item: &Item, answer: &str) -> Result<()> {
+    answer_at(engine, &dir(), item, answer)
+}
+
+fn answer_at(engine: &Engine, dir: &Path, item: &Item, answer: &str) -> Result<()> {
+    let id = item.payload["win_id"].as_str().unwrap_or("");
+    let answer = answer.trim();
+    if let Some(rest) = answer.strip_prefix("Dismiss") {
+        let reason = rest.strip_prefix(':').unwrap_or("").trim();
+        dismiss_win(dir, id, reason)?;
+        engine.store.resolve_item(item.id, "dismissed", answer)?;
+        return Ok(());
+    }
+    let choice = OPTIONS[..3]
+        .iter()
+        .find(|o| **o == answer)
+        .ok_or_else(|| anyhow!("{answer:?} isn't one of the choices"))?;
+    locked(dir, || {
+        let mut w = load(dir, id)?;
+        if w.status != "open" {
+            bail!("quick win {} is already {}", w.id, w.status);
+        }
+        let handoff =
+            std::fs::read_to_string(dir.join(&w.id).join("handoff.md")).unwrap_or_default();
+        let task = task_text(&w, &handoff);
+        let notes = ticket_notes(&w);
+        if *choice == OPTIONS[1] {
+            let name = unique_name(engine, &w.key, 35);
+            let lead = start_group(engine, &w, &name, &task, &notes)?;
+            w.dispatched_group = name;
+            w.dispatched_agent = lead;
+        } else {
+            let ticket = *choice == OPTIONS[0];
+            let a = engine.start_agent(NewAgent {
+                name: agent_name(engine, &w.key),
+                role: "solo".into(),
+                cwd: w.checkout.clone(),
+                task,
+                create_ticket: ticket,
+                ticket_notes: if ticket { notes } else { String::new() },
+                ..NewAgent::default()
+            })?;
+            w.dispatched_agent = a.name;
+        }
+        w.status = "dispatched".into();
+        save(dir, &w)?;
+        engine.store.resolve_item(
+            item.id,
+            "answered",
+            &format!("{choice}: {}", w.dispatched_agent),
+        )?;
+        Ok(())
+    })
+}
+
+/// A group with a lead that makes its own ticket. A failed start removes the
+/// group again.
+fn start_group(engine: &Engine, w: &Win, name: &str, task: &str, notes: &str) -> Result<String> {
+    engine.create_group(NewGroup {
+        name: name.into(),
+        goal: task.into(),
+        cwd: w.checkout.clone(),
+        lead: false,
+        ..NewGroup::default()
+    })?;
+    let started = engine.lead_spec(name, task, "", "", "").and_then(|spec| {
+        engine.start_agent(NewAgent {
+            create_ticket: true,
+            ticket_notes: notes.into(),
+            ..spec
+        })
+    });
+    match started {
+        Ok(lead) => Ok(lead.name),
+        Err(e) => {
+            let _ = engine.store.remove_group(name);
+            Err(e)
+        }
+    }
+}
+
+fn dismiss_win(dir: &Path, id: &str, reason: &str) -> Result<()> {
+    locked(dir, || {
+        let mut w = load(dir, id)?;
+        if w.status == "open" {
+            w.status = "dismissed".into();
+            w.dismiss_reason = reason.into();
+            save(dir, &w)?;
+        }
+        Ok(())
+    })
+}
+
+/// The Inbox's own Dismiss on a quick win's item.
+pub fn dismiss_item(item: &Item) -> Result<()> {
+    dismiss_win(&dir(), item.payload["win_id"].as_str().unwrap_or(""), "")
+}
+
 impl Engine {
     pub fn report_quick_win(&self, me: &Agent, a: &Value) -> Result<Value> {
         self.report_at(&dir(), me, a)
@@ -459,7 +617,7 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::Engine;
+    use crate::engine::{valid_name, Engine};
     use crate::store::{Agent, Store};
     use serde_json::{json, Value};
     use std::process::Command;
@@ -926,5 +1084,286 @@ mod tests {
         call(&e, &dir, "a1", &report(&main, "k", &[]));
         e.store.remove_agent("a1").unwrap();
         assert_eq!(e.store.items(Some("pending"), 10).unwrap().len(), 1);
+    }
+
+    fn qw_engine() -> (PathBuf, Engine) {
+        let cwd = tmp("default-cwd");
+        engine("qw", |c| {
+            c.claude.command = "true".into();
+            c.defaults.cwd = cwd.display().to_string();
+        })
+    }
+
+    /// An open win in `main`'s repo, and its Inbox item.
+    fn open_win(e: &Engine, dir: &Path, main: &Path, key: &str, size: &str) -> (Win, Item) {
+        let mut r = report(main, key, &[]);
+        r.size = size.into();
+        let me = e.store.agent("a1").unwrap().unwrap();
+        let a = json!({ "repo": r.repo, "key": r.key, "title": r.title, "problem": r.problem, "size": r.size });
+        e.report_at(dir, &me, &a).unwrap();
+        let w = list_at(dir)
+            .into_iter()
+            .find(|w| w.key == slug(key))
+            .unwrap();
+        let item = e.store.item(w.item).unwrap().unwrap();
+        (w, item)
+    }
+
+    /// Everything the agent was prompted with.
+    fn sent(name: &str) -> String {
+        let dir = crate::config::home().join("agents").join(name).join("runs");
+        let mut out = String::new();
+        for f in std::fs::read_dir(dir).unwrap().flatten() {
+            if f.path().extension().is_some_and(|x| x == "prompt") {
+                out.push_str(&std::fs::read_to_string(f.path()).unwrap());
+            }
+        }
+        out
+    }
+
+    fn pending(e: &Engine, w: &Win) -> bool {
+        e.store.item(w.item).unwrap().unwrap().status == "pending"
+    }
+
+    #[test]
+    fn ticket_and_solo_starts_one_agent_that_creates_its_ticket() {
+        let (_r, main, _) = api();
+        let (_d, e) = qw_engine();
+        let dir = tmp("wins");
+        let (w, item) = open_win(&e, &dir, &main, "tsolo", "small");
+        answer_at(&e, &dir, &item, OPTIONS[0]).unwrap();
+        let a = e.store.agent("qw-tsolo").unwrap().unwrap();
+        assert_eq!(a.role, "solo");
+        assert_eq!(a.cwd, w.checkout);
+        let handoff = std::fs::read_to_string(dir.join(&w.id).join("handoff.md")).unwrap();
+        assert_eq!(a.task, task_text(&w, &handoff));
+        assert!(a.task.contains(handoff.trim_end()));
+        assert!(a.task.ends_with(
+            "This is a quick win found by other agents. Make it a separate branch and PR. Stay within the win's scope."
+        ));
+        let got = load(&dir, &w.id).unwrap();
+        assert_eq!(
+            (got.status.as_str(), got.dispatched_agent.as_str()),
+            ("dispatched", "qw-tsolo")
+        );
+        assert_eq!(got.dispatched_group, "");
+        assert!(!pending(&e, &w));
+    }
+
+    #[test]
+    fn the_solo_agent_is_told_to_create_its_ticket() {
+        let (_r, main, _) = api();
+        let (_d, e) = qw_engine();
+        let dir = tmp("wins");
+        let (w, item) = open_win(&e, &dir, &main, "tsolo2", "small");
+        let spec_notes = ticket_notes(&w);
+        assert_eq!(
+            spec_notes,
+            "A quick win found while working on SRE-1: Fix the thing. It is broken"
+        );
+        answer_at(&e, &dir, &item, OPTIONS[0]).unwrap();
+        let a = e.store.agent("qw-tsolo2").unwrap().unwrap();
+        let sent = sent(&a.name);
+        assert!(sent.contains("First: a Jira ticket"), "{sent}");
+        assert!(sent.contains(&spec_notes), "{sent}");
+    }
+
+    #[test]
+    fn ticket_and_group_starts_a_lead_that_creates_its_ticket() {
+        let (_r, main, _) = api();
+        let (_d, e) = qw_engine();
+        let dir = tmp("wins");
+        let (w, item) = open_win(&e, &dir, &main, "tgroup", "large");
+        answer_at(&e, &dir, &item, OPTIONS[1]).unwrap();
+        let g = e.store.group("qw-tgroup").unwrap().unwrap();
+        assert_eq!(g.cwd, w.checkout);
+        let lead = e.store.agent("qw-tgroup-lead").unwrap().unwrap();
+        assert_eq!(
+            (lead.role.as_str(), lead.group_name.as_str()),
+            ("orchestrator", "qw-tgroup")
+        );
+        assert_eq!(lead.cwd, w.checkout);
+        let handoff = std::fs::read_to_string(dir.join(&w.id).join("handoff.md")).unwrap();
+        assert!(lead.task.contains(handoff.trim_end()));
+        assert!(lead.task.contains("Stay within the win's scope."));
+        let sent = sent(&lead.name);
+        assert!(sent.contains("First: a Jira ticket"), "{sent}");
+        assert!(sent.contains(&ticket_notes(&w)), "{sent}");
+        let got = load(&dir, &w.id).unwrap();
+        assert_eq!(got.status, "dispatched");
+        assert_eq!(got.dispatched_group, "qw-tgroup");
+        assert_eq!(got.dispatched_agent, "qw-tgroup-lead");
+        assert!(!pending(&e, &w));
+    }
+
+    #[test]
+    fn solo_without_a_ticket_doesnt_create_one() {
+        let (_r, main, _) = api();
+        let (_d, e) = qw_engine();
+        let dir = tmp("wins");
+        let (w, item) = open_win(&e, &dir, &main, "nosolo", "small");
+        answer_at(&e, &dir, &item, OPTIONS[2]).unwrap();
+        let a = e.store.agent("qw-nosolo").unwrap().unwrap();
+        assert_eq!(a.role, "solo");
+        assert!(!sent(&a.name).contains("First: a Jira ticket"));
+        assert_eq!(load(&dir, &w.id).unwrap().status, "dispatched");
+    }
+
+    #[test]
+    fn an_unknown_checkout_starts_in_the_default_cwd() {
+        let (_d, e) = qw_engine();
+        let dir = tmp("wins");
+        let me = e.store.agent("a1").unwrap().unwrap();
+        let a = json!({ "repo": "acme/web", "key": "nocheckout", "title": "T", "problem": "P", "size": "small" });
+        e.report_at(&dir, &me, &a).unwrap();
+        let w = list_at(&dir).remove(0);
+        assert_eq!(w.checkout, "");
+        let item = e.store.item(w.item).unwrap().unwrap();
+        answer_at(&e, &dir, &item, OPTIONS[2]).unwrap();
+        let cwd = e.store.agent("qw-nocheckout").unwrap().unwrap().cwd;
+        assert_eq!(cwd, e.cfg.default_cwd());
+    }
+
+    #[test]
+    fn dismiss_keeps_the_reason() {
+        let (_r, main, _) = api();
+        let (_d, e) = qw_engine();
+        let dir = tmp("wins");
+        let (w, item) = open_win(&e, &dir, &main, "dis1", "small");
+        answer_at(&e, &dir, &item, "Dismiss: we vendor that chart").unwrap();
+        let got = load(&dir, &w.id).unwrap();
+        assert_eq!(got.status, "dismissed");
+        assert_eq!(got.dismiss_reason, "we vendor that chart");
+        assert_eq!(e.store.item(w.item).unwrap().unwrap().status, "dismissed");
+        assert!(e.store.agent("qw-dis1").unwrap().is_none());
+
+        let (w, item) = open_win(&e, &dir, &main, "dis2", "small");
+        answer_at(&e, &dir, &item, "Dismiss").unwrap();
+        let got = load(&dir, &w.id).unwrap();
+        assert_eq!(
+            (got.status.as_str(), got.dismiss_reason.as_str()),
+            ("dismissed", "")
+        );
+    }
+
+    #[test]
+    fn the_inbox_dismiss_button_dismisses_the_win() {
+        let (_r, main, _) = api();
+        let (_d, e) = qw_engine();
+        let me = e.store.agent("a1").unwrap().unwrap();
+        let a = json!({ "repo": main.to_string_lossy(), "key": "btn", "title": "T", "problem": "P", "size": "small" });
+        e.report_quick_win(&me, &a).unwrap();
+        let w = list().into_iter().find(|w| w.key == "btn").unwrap();
+        e.dismiss(w.item).unwrap();
+        assert_eq!(load(&dir(), &w.id).unwrap().status, "dismissed");
+        assert_eq!(e.store.item(w.item).unwrap().unwrap().status, "dismissed");
+    }
+
+    #[test]
+    fn a_win_that_isnt_open_isnt_dispatched() {
+        let (_r, main, _) = api();
+        let (_d, e) = qw_engine();
+        let dir = tmp("wins");
+        let (mut w, item) = open_win(&e, &dir, &main, "notopen", "small");
+        w.status = "dismissed".into();
+        save(&dir, &w).unwrap();
+        assert!(answer_at(&e, &dir, &item, OPTIONS[0]).is_err());
+        assert!(e.store.agent("qw-notopen").unwrap().is_none());
+        assert!(pending(&e, &w));
+    }
+
+    #[test]
+    fn a_failed_start_leaves_the_item_pending() {
+        let (_r, main, _) = api();
+        let (_d, e) = qw_engine();
+        let dir = tmp("wins");
+        let (mut w, item) = open_win(&e, &dir, &main, "failstart", "small");
+        w.checkout = "/nonexistent/drovr-qw".into();
+        save(&dir, &w).unwrap();
+        for choice in [OPTIONS[0], OPTIONS[1], OPTIONS[2]] {
+            assert!(answer_at(&e, &dir, &item, choice).is_err(), "{choice}");
+            assert_eq!(load(&dir, &w.id).unwrap().status, "open");
+            assert!(pending(&e, &w));
+            assert!(e.store.agent("qw-failstart").unwrap().is_none());
+            assert!(e.store.group("qw-failstart").unwrap().is_none(), "{choice}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_choice_is_refused() {
+        let (_r, main, _) = api();
+        let (_d, e) = qw_engine();
+        let dir = tmp("wins");
+        let (w, item) = open_win(&e, &dir, &main, "badchoice", "small");
+        assert!(answer_at(&e, &dir, &item, "Maybe").is_err());
+        assert!(pending(&e, &w));
+    }
+
+    #[test]
+    fn names_are_unique_and_valid() {
+        let (_r, main, _) = api();
+        let (_r2, web, _) = repo(Some("git@github.com:acme/web.git"));
+        let (_d, e) = qw_engine();
+        let dir = tmp("wins");
+        let other = tmp("wins");
+        let (_, one) = open_win(&e, &dir, &main, "dup", "small");
+        let (_, two) = open_win(&e, &other, &web, "dup", "small");
+        answer_at(&e, &dir, &one, OPTIONS[2]).unwrap();
+        answer_at(&e, &other, &two, OPTIONS[2]).unwrap();
+        assert!(e.store.agent("qw-dup").unwrap().is_some());
+        assert!(e.store.agent("qw-dup-2").unwrap().is_some());
+        assert_eq!(agent_name(&e, "dup"), "qw-dup-3");
+
+        let long = "a".repeat(60);
+        let n = agent_name(&e, &long);
+        assert!(valid_name(&n) && n.len() <= 40, "{n}");
+        e.store
+            .add_agent(&Agent {
+                name: n.clone(),
+                ..Agent::default()
+            })
+            .unwrap();
+        let again = agent_name(&e, &long);
+        assert!(
+            valid_name(&again) && again.len() <= 40 && again != n,
+            "{again}"
+        );
+        assert!(again.ends_with("-2"));
+    }
+
+    #[test]
+    fn a_group_name_leaves_room_for_its_lead() {
+        let (_r, main, _) = api();
+        let (_d, e) = qw_engine();
+        let dir = tmp("wins");
+        let (_, item) = open_win(&e, &dir, &main, &"b".repeat(60), "large");
+        answer_at(&e, &dir, &item, OPTIONS[1]).unwrap();
+        let w = list_at(&dir).remove(0);
+        assert!(valid_name(&format!("{}-lead", w.dispatched_group)));
+        assert!(e.store.agent(&w.dispatched_agent).unwrap().is_some());
+    }
+
+    #[test]
+    fn the_notes_name_every_finders_ticket() {
+        let w = Win {
+            title: "T".into(),
+            problem: "P".into(),
+            found_by: vec![
+                by("a", "SRE-1", 1.0),
+                by("b", "", 2.0),
+                by("c", "SRE-1", 3.0),
+                by("d", "SRE-2", 4.0),
+            ],
+            ..Win::default()
+        };
+        assert_eq!(
+            ticket_notes(&w),
+            "A quick win found while working on SRE-1, SRE-2: T. P"
+        );
+        let none = Win {
+            found_by: vec![by("a", "", 1.0)],
+            ..w
+        };
+        assert!(ticket_notes(&none).contains("working on no ticket:"));
     }
 }

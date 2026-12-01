@@ -2097,7 +2097,7 @@ impl Engine {
     }
 
     /// The orchestrator `add_lead` starts. An empty `model` is the default.
-    fn lead_spec(
+    pub(crate) fn lead_spec(
         &self,
         group: &str,
         goal: &str,
@@ -2432,6 +2432,9 @@ Plan the work, spawn workers with spawn_worker (or coordinate the agents already
             // A newer release than an agent waits for: wait on it, keep
             // waiting, or stop.
             "release_wait" => crate::releases::answer(self, &item, answer)?,
+            // A quick win: start it as a ticket and a solo agent or group, a
+            // solo agent alone, or dismiss it. If it can't start, it stays.
+            "quick_win" => crate::quick_wins::answer(self, &item, answer)?,
             // A PR to review: "Dispatch reviewer" starts one, anything else
             // dismisses it. If the reviewer can't start, the item stays.
             "review" => {
@@ -2531,6 +2534,11 @@ Plan the work, spawn workers with spawn_worker (or coordinate the agents already
     }
 
     pub fn dismiss(&self, id: i64) -> Result<()> {
+        if let Some(item) = self.store.item(id)? {
+            if item.kind == crate::quick_wins::KIND && item.status == "pending" {
+                crate::quick_wins::dismiss_item(&item)?;
+            }
+        }
         self.store.resolve_item(id, "dismissed", "")?;
         self.record_item(id);
         Ok(())
