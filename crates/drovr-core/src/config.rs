@@ -27,6 +27,7 @@ pub struct Config {
     pub workflow: Workflow,
     pub watch: Watch,
     pub review: Review,
+    pub quick_wins: QuickWins,
     pub stages: Stages,
     pub retro: RetroConfig,
     pub insights: InsightsConfig,
@@ -322,6 +323,25 @@ impl Default for Review {
             remove_when_closed: true,
             repos_dir: String::new(),
             owners: vec![],
+        }
+    }
+}
+
+/// Small problems an agent spots outside its task and hands off.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuickWins {
+    /// Offer the quick-win tool to agents (also needs `workflow.enabled`).
+    pub enabled: bool,
+    /// Where a large win goes by default: `group` or `solo`.
+    pub large_default: String,
+}
+
+impl Default for QuickWins {
+    fn default() -> Self {
+        QuickWins {
+            enabled: true,
+            large_default: "group".into(),
         }
     }
 }
@@ -747,6 +767,7 @@ impl Default for Config {
             workflow: Workflow::default(),
             watch: Watch::default(),
             review: Review::default(),
+            quick_wins: QuickWins::default(),
             stages: Stages::default(),
             retro: RetroConfig::default(),
             insights: InsightsConfig::default(),
@@ -1019,6 +1040,16 @@ pub fn personalize(text: &str, you: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::Config;
+
+    #[test]
+    fn quick_wins_config_defaults_and_parses() {
+        let c = Config::default();
+        assert!(c.quick_wins.enabled);
+        assert_eq!(c.quick_wins.large_default, "group");
+        let c: Config = toml::from_str("[quick_wins]\nlarge_default = \"solo\"").unwrap();
+        assert!(c.quick_wins.enabled);
+        assert_eq!(c.quick_wins.large_default, "solo");
+    }
 
     #[test]
     fn names_a_builders_reviewer_within_the_limit() {

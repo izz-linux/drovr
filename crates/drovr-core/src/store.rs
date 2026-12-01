@@ -1053,6 +1053,15 @@ impl Store {
         )?)
     }
 
+    /// Rewrite a pending item's title and body; one already answered keeps its text.
+    pub fn update_item_text(&self, id: i64, title: &str, body: &str) -> Result<()> {
+        self.db.execute(
+            "UPDATE inbox SET title = ?1, body = ?2 WHERE id = ?3 AND status = 'pending'",
+            params![title, body, id],
+        )?;
+        Ok(())
+    }
+
     /// Resolve a pending item. False if it was already resolved.
     pub fn resolve_item(&self, id: i64, status: &str, answer: &str) -> Result<bool> {
         let n = self.db.execute(
@@ -1328,6 +1337,25 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn updates_a_pending_items_text() {
+        let dir = std::env::temp_dir().join(format!("drovr-item-text-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = Store::open(&dir.join("t.db")).unwrap();
+        let a = st
+            .add_item("x", "quick_win", "t", "b", &[], &serde_json::json!({}))
+            .unwrap();
+        let b = st
+            .add_item("x", "quick_win", "t", "b", &[], &serde_json::json!({}))
+            .unwrap();
+        st.resolve_item(b, "answered", "ok").unwrap();
+        st.update_item_text(a, "t2", "b2").unwrap();
+        st.update_item_text(b, "t2", "b2").unwrap();
+        let (a, b) = (st.item(a).unwrap().unwrap(), st.item(b).unwrap().unwrap());
+        assert_eq!((a.title.as_str(), a.body.as_str()), ("t2", "b2"));
+        assert_eq!((b.title.as_str(), b.body.as_str()), ("t", "b"));
+    }
 
     #[test]
     fn queued_messages_until_read() {

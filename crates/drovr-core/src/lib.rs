@@ -16,6 +16,7 @@ pub mod outcomes;
 pub mod pr_review;
 pub mod prompts;
 pub mod push;
+pub mod quick_wins;
 pub mod quota;
 pub mod releases;
 pub mod remote;

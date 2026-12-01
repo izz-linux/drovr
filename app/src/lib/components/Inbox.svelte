@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { api, ago, type Item } from "#lib/api.ts";
+  import { api, ago, type Item, type QuickWin } from "#lib/api.ts";
   import { app, act, select, toast } from "#lib/state.svelte.ts";
   import { md } from "#lib/md.ts";
   import { shq } from "#lib/terminal.svelte.ts";
@@ -24,9 +24,27 @@
   // `review` is legacy: PRs live in the PRs view now; it labels items from before that.
   const kinds: Record<string, string> = {
     decision: "Decision", command: "Command", permission: "Permission", spawn: "Spawn", done: "Finished",
-    watch: "Watcher", jira: "Jira draft", handoff: "Handoff", confluence: "Confluence", review: "PR review", release_wait: "Release",
+    watch: "Watcher", jira: "Jira draft", handoff: "Handoff", confluence: "Confluence", review: "PR review", release_wait: "Release", quick_win: "Quick win",
   };
   let models = $state<Record<number, string>>({});
+
+  // The wins behind the quick_win items, for the card's facts.
+  let wins = $state<Record<string, QuickWin>>({});
+  const winIds = $derived(app.snap.inbox.filter((i) => i.kind === "quick_win").map((i) => String(i.payload.win_id)).sort().join(","));
+  $effect(() => {
+    winIds;
+    if (!winIds) return;
+    api.quickWins().then((all) => (wins = Object.fromEntries(all.map((w) => [w.id, w])))).catch(() => {});
+  });
+
+  /** Dismiss a quick win, with the reason if you typed one. */
+  function dismissWin(item: Item) {
+    const reason = (drafts[item.id] ?? "").trim();
+    return once(item.id, () => api.answer(item.id, reason ? `Dismiss: ${reason}` : "Dismiss"), "Quick win dismissed");
+  }
+  const tickets = (w: QuickWin) => [...new Set(w.found_by.map((f) => f.ticket).filter(Boolean))];
+  const winFacts = (w: QuickWin) =>
+    [w.repo, w.size, w.technology, `found by ${w.found_by.length} agent${w.found_by.length === 1 ? "" : "s"}`].filter(Boolean).join(" · ");
 
   /** Approve a stage's handoff; the next stage runs on the model you leave in the box. */
   function approveHandoff(item: Item) {
@@ -215,6 +233,24 @@
           <button class="danger" onclick={() => once(item.id, () => api.reject(item.id, drafts[item.id] ?? ""), "Sent back with your notes")}>Send back</button>
         </div>
         <div class="muted small">drovr reads the page again before saving: if it changed since this diff, you get the new diff instead. Nothing is published.</div>
+      {:else if item.kind === "quick_win"}
+        {@const w = wins[item.payload.win_id]}
+        <h3>{item.title}</h3>
+        {#if w}
+          <div class="muted small">{winFacts(w)}{#if tickets(w).length} ({#each tickets(w) as t, i}{i ? ", " : ""}<button class="link" title={`Timeline of ${t}`} onclick={() => (app.timeline = t)}>{t}</button>{/each}){/if}</div>
+          {#if w.files.length}<div class="muted small">{w.files.join(", ")}</div>{/if}
+        {/if}
+        {#if item.body}<div class="md">{@html md(item.body)}</div>{/if}
+        <div class="options">
+          {#each item.options.filter((o) => o !== "Dismiss") as opt, i}
+            <button class:primary={opt === item.payload.default} onclick={() => pick(item, opt)}><span class="muted">{i + 1}</span> {opt}</button>
+          {/each}
+        </div>
+        <div class="row actions">
+          <input class="grow" placeholder="Why dismiss it? (optional)" bind:value={drafts[item.id]}
+            onkeydown={(e) => e.key === "Enter" && dismissWin(item)} />
+          <button class="danger" onclick={() => dismissWin(item)}>Dismiss</button>
+        </div>
       {:else if item.kind === "done"}
         <h3>{item.title}</h3>
         <div class="md">{@html md(item.body)}</div>
@@ -279,6 +315,8 @@
   .diff .hunk { color: var(--muted); }
   iframe.confluence { width: 100%; height: 420px; border: 1px solid var(--border); border-radius: 6px; background: #fff; }
   .handoff { margin: 4px 0; max-height: 360px; overflow: auto; }
+  .link { background: none; border: none; padding: 0; color: var(--accent); font-size: inherit; }
+  .k-quick_win { border-left-color: var(--green); }
   .agent { font-weight: 600; padding: 2px 6px; }
   .reason { margin: 6px 0; }
   .options { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }

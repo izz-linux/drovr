@@ -441,6 +441,21 @@ The proposal says **failed**, with the reason, and **Approve again** starts a ne
 2. **Tell the agent where:** the page to update (a blank page you made works), or a page or folder to create it under.
 3. **Review it in the Inbox:** the diff against the live draft and the full page. **Save as draft in Confluence**, or **Send back** with notes. drovr reads the page again before saving; nothing is ever published, so you publish it in Confluence.
 
+### From a quick win to a PR
+
+When an agent spots a small problem outside its task, a **Quick win** item appears in the Inbox with the repo, the files, the size and what the finders wrote. Pick one:
+
+- **Ticket + solo agent:** one agent starts in the repo's main checkout (or `defaults.cwd` when drovr doesn't know the checkout), writes a Jira ticket for the win and takes it with `set_ticket`, then fixes it on its own branch and PR. Preselected for small and medium wins.
+- **Ticket + group with lead:** a group named `qw-<key>` starts with a lead that makes the ticket and plans the work. Preselected for a large win when `quick_wins.large_default` is `"group"` (the default); set it to `"solo"` to preselect the solo agent instead.
+- **Solo agent, no ticket:** the same solo agent, with no ticket.
+- **Dismiss:** drops the win. Type `Dismiss: <why>` to keep a reason, for example `Dismiss: we vendor that chart`. The Inbox's own Dismiss button works too, with no reason. A dismissed win comes back only when an agent working on a different ticket reports it again.
+
+The card's primary button is the preselected option; type a reason in the box beside **Dismiss** to send `Dismiss: <reason>`. **Pipeline** (⌘9, with `workflow.enabled`) has a **Quick wins** section under your sprint listing every win with its status (`open`, `dispatched`, `dismissed`, `done`), its agent (click to open it) and its PR once it merges. A win started with a ticket shows `done` when that ticket's PR merges, which drovr follows even if the ticket isn't in your sprint; one started with no ticket shows `done` when its agent reports done. Dismissing always works, even if the win's file is gone. Use the repo and technology chips to filter it.
+
+The agent is told to keep to the win's scope and make a separate branch and PR. Agents run on your normal work setup, never the personal profile. If the agent can't start (say, the checkout is gone), the item stays in the Inbox with the error. A win that has been dispatched or dismissed can't be dispatched again.
+
+A dispatched win follows its work: the ticket the agent (or any agent in its group) sets is recorded on the win, and the win is marked done when a PR for that ticket merges. A win with no ticket is marked done when its agent reports done.
+
 ### Choose models
 
 Claude Code agents use `defaults.model`, or your Claude Code default when it's empty; Codex agents use `codex.model`, or Codex's default. To pick another for one agent, fill in **Model** in **New agent** or **Dispatch**, or **Lead's model** in **New group**. Workers a lead starts without asking run on the lead's model; workers you approve (the **Spawn** box) and stages (the handoff box) default to their configured model, and you can change it there. Lookups use `agent_queries.model`, which is `haiku` by default. With the ticket workflow, each stage can have its own (`stages.models.<stage>`, or the box on a handoff), and so can the retro (`retro.model`). To use Opus for the work and Haiku for searching, set this in **Settings**:

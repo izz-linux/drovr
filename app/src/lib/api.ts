@@ -88,6 +88,16 @@ export type Message = { id: number; ts: number; sender: string; recipient: strin
 export type TicketRecord = { ticket: string; folder: string; path: string; events: number; updated: number; last_retro: number; last_work: number };
 /** One event in a ticket's record: `ts`, `at`, `ticket`, `kind`, `agent`, … */
 export type RecordEvent = { ts: number; at: string; ticket: string; kind: string; agent?: string; group?: string; role?: string; [k: string]: any };
+/** A quick win an agent reported (`win.json`). */
+export type QuickWin = {
+  id: string; repo: string; checkout: string; key: string; title: string; files: string[];
+  problem: string; fix: string; verify: string; notes: string;
+  size: "small" | "medium" | "large"; technology: string;
+  status: "open" | "dispatched" | "dismissed" | "done";
+  found_by: { agent: string; ticket: string; ts: number }[];
+  dismiss_reason: string; dispatched_agent: string; dispatched_group: string; ticket: string; ticketed: boolean; pr: string;
+  item: number; created: number;
+};
 /** A ticket in your sprint, as the watcher last saw it. */
 export type SprintTicket = {
   key: string; summary: string; status: string; category: string; assignee: string; priority: string; issue_type: string;
@@ -245,6 +255,8 @@ export const api = {
   openPath: (path: string) => invoke<void>("open_path", { path }),
   records: () => invoke<TicketRecord[]>("records"),
   timeline: (ticket: string) => invoke<RecordEvent[]>("timeline", { ticket }),
+  quickWins: () => invoke<QuickWin[]>("quick_wins"),
+  quickWin: (id: string) => invoke<QuickWin>("quick_win", { id }),
   watchState: () => invoke<WatchState>("watch_state"),
   /** Read Jira and GitHub now (can take a while). */
   watchNow: () => invoke<WatchState>("watch_now"),

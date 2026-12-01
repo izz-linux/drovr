@@ -27,8 +27,8 @@ const WORKFLOW_TOOLS: &[&str] = &[
 const STAGE_TOOLS: &[&str] = &["handoff", "checkpoint"];
 
 /// `staged`: the agent's group works its ticket in stages (see
-/// `Engine::staged`).
-fn tools(cfg: &crate::config::Config, staged: bool) -> Value {
+/// `Engine::staged`). `retro`: it's a retro agent.
+fn tools(cfg: &crate::config::Config, staged: bool, retro: bool) -> Value {
     let mut all = base_tools();
     let Some(list) = all.as_array_mut() else {
         return all;
@@ -41,6 +41,9 @@ fn tools(cfg: &crate::config::Config, staged: bool) -> Value {
     // These belong to the ticket workflow.
     if !cfg.workflow.enabled {
         list.retain(|t| !WORKFLOW_TOOLS.contains(&t["name"].as_str().unwrap_or("")));
+    }
+    if !cfg.workflow.enabled || !cfg.quick_wins.enabled || retro {
+        list.retain(|t| t["name"] != "suggest_quick_win");
     }
     if !staged {
         list.retain(|t| !STAGE_TOOLS.contains(&t["name"].as_str().unwrap_or("")));
@@ -147,6 +150,19 @@ fn base_tools() -> Value {
               "agent": { "type": "string", "description": "Orchestrators only: the worker in your group whose wait this is. Defaults to you." },
               "clear": { "type": "boolean", "description": "Stop waiting on this repo instead." }
           }), &["repo"]) },
+        { "name": "suggest_quick_win", "description": "Report a small problem you noticed outside your own task (a bug, a flaky test, dead code, a missing check) so someone can fix it later. Only report problems outside your task, and don't fix them in your PR. It returns straight away: carry on with your work. Reporting nothing is fine. The same problem reported twice is merged, so report it even if you think others have seen it.",
+          "inputSchema": s(json!({
+              "repo": { "type": "string", "description": "owner/name, or the path of the repo's checkout." },
+              "key": { "type": "string", "description": "A short stable slug for the problem, e.g. `null-check-in-parse`, so repeat reports merge." },
+              "title": { "type": "string" },
+              "files": { "type": "array", "items": { "type": "string" }, "description": "Files involved, relative to the repo." },
+              "problem": { "type": "string", "description": "What's wrong and why it matters." },
+              "fix": { "type": "string", "description": "How you'd fix it." },
+              "verify": { "type": "string", "description": "How to check the fix." },
+              "notes": { "type": "string" },
+              "size": { "type": "string", "enum": ["small", "medium", "large"] },
+              "technology": { "type": "string", "description": "The language or stack, e.g. rust, terraform." } }),
+              &["repo", "key", "title", "problem", "fix", "size"]) },
         { "name": "stop_agent", "description": "Orchestrators only: stop a worker in your group.",
           "inputSchema": s(json!({ "name": { "type": "string" } }), &["name"]) },
         { "name": "publish_report", "description": "Publish an HTML page for the human to review: findings, plans, designs, comparisons, summaries, anything richer than a short message. It is saved to their plans folder (in your group's subfolder) and shows up in drovr's Reports view. Pass either `html` (a complete, self-contained document with inline CSS, with light and dark colors through `prefers-color-scheme`) or `path` to an .html file you wrote, which is copied there. Publishing a title that's already in the folder, whoever published it, replaces that report and deletes any older copies, so revise a plan or runbook under the same title rather than a new one. Set `keep_versions` only when the human explicitly asks you to keep the earlier version.",
@@ -451,8 +467,18 @@ impl Server {
         } else if self.builder() {
             builder_tools(&self.engine.cfg)
         } else {
-            tools(&self.engine.cfg, self.staged())
+            tools(&self.engine.cfg, self.staged(), self.retro())
         }
+    }
+
+    /// Whether this agent is a retro agent.
+    fn retro(&self) -> bool {
+        self.engine
+            .store
+            .agent(&self.me)
+            .ok()
+            .flatten()
+            .is_some_and(|a| a.stage == "retro")
     }
 
     /// Whether this agent's group works its ticket in stages.
@@ -735,6 +761,15 @@ impl Server {
             "handoff" | "checkpoint" | "submit_proposals" if !self.engine.cfg.workflow.enabled => {
                 bail!("{tool} is off: the ticket workflow isn't enabled")
             }
+            "suggest_quick_win" => {
+                if !self.engine.cfg.workflow.enabled || !self.engine.cfg.quick_wins.enabled {
+                    bail!("suggest_quick_win is off: set quick_wins.enabled and workflow.enabled");
+                }
+                if me.stage == "retro" {
+                    bail!("suggest_quick_win isn't available to retro agents");
+                }
+                self.engine.report_quick_win(&me, a)
+            }
             "handoff" => self.engine.handoff(&me, a),
             "checkpoint" => self.engine.checkpoint(&me, a),
             "submit_proposals" => self.engine.submit_proposals(&me, a),
@@ -823,6 +858,7 @@ impl Server {
                 )?;
                 self.engine.record_item(id);
                 crate::self_improve::on_report_done(&self.engine, &me);
+                crate::quick_wins::on_report_done(&self.engine, &me);
                 if me.role == "worker" {
                     if let Some(lead) = st
                         .agents(Some(&me.group_name))?
@@ -1068,6 +1104,111 @@ mod tests {
     use crate::store::{Agent, Store};
     use serde_json::{json, Value};
 
+    fn names(cfg: &Config, retro: bool) -> Vec<String> {
+        super::tools(cfg, false, retro)
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn quick_wins_are_offered_with_the_workflow_and_the_setting() {
+        for (workflow, setting, want) in [
+            (true, true, true),
+            (true, false, false),
+            (false, true, false),
+            (false, false, false),
+        ] {
+            let mut cfg = Config::default();
+            cfg.workflow.enabled = workflow;
+            cfg.quick_wins.enabled = setting;
+            let has = names(&cfg, false).contains(&"suggest_quick_win".to_string());
+            assert_eq!(has, want, "workflow {workflow}, setting {setting}");
+        }
+    }
+
+    fn quick_server(case: &str, cfg: Config) -> (std::path::PathBuf, Engine) {
+        let dir = std::env::temp_dir().join(format!("drovr-mcp-{case}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("t.db")).unwrap();
+        for (name, stage) in [
+            ("retro-a", "retro"),
+            ("self-b", crate::self_improve::STAGE),
+            ("api", ""),
+        ] {
+            store
+                .add_agent(&Agent {
+                    name: name.into(),
+                    role: "solo".into(),
+                    stage: stage.into(),
+                    ..Agent::default()
+                })
+                .unwrap();
+        }
+        (dir.clone(), Engine::with(store, cfg, "drovr".into()))
+    }
+
+    #[test]
+    fn retro_and_builder_agents_dont_get_quick_wins() {
+        let mut cfg = Config::default();
+        cfg.workflow.enabled = true;
+        assert!(!names(&cfg, true).contains(&"suggest_quick_win".to_string()));
+        let (dir, engine) = quick_server("qwretro", cfg.clone());
+        let list = |me: &str| -> Vec<String> {
+            let e = Engine::with(
+                Store::open(&dir.join("t.db")).unwrap(),
+                cfg.clone(),
+                "drovr".into(),
+            );
+            Server::new(e, me.into())
+                .handle(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+                .unwrap()["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert!(list("api").contains(&"suggest_quick_win".to_string()));
+        for who in ["retro-a", "self-b"] {
+            assert!(
+                !list(who).contains(&"suggest_quick_win".to_string()),
+                "{who}"
+            );
+            let err = Server::new(
+                Engine::with(
+                    Store::open(&dir.join("t.db")).unwrap(),
+                    cfg.clone(),
+                    "drovr".into(),
+                ),
+                who.into(),
+            )
+            .call("suggest_quick_win", &json!({}))
+            .unwrap_err();
+            assert!(!err.to_string().is_empty());
+        }
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_call_with_the_feature_off_is_refused() {
+        for (workflow, setting) in [(true, false), (false, true)] {
+            let mut cfg = Config::default();
+            cfg.workflow.enabled = workflow;
+            cfg.quick_wins.enabled = setting;
+            let (dir, engine) = quick_server("qwoff", cfg);
+            let err = Server::new(engine, "api".into())
+                .call("suggest_quick_win", &json!({}))
+                .unwrap_err();
+            assert!(err.to_string().contains("quick_wins.enabled"), "{err}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     #[test]
     fn publish_report_asks_for_light_and_dark() {
         let tools = super::base_tools();
@@ -1093,7 +1234,7 @@ mod tests {
         cfg.defaults.auto_wake = false;
         // Off, agents don't get record_decision.
         let names = |cfg: &Config| -> Vec<String> {
-            super::tools(cfg, false)
+            super::tools(cfg, false, false)
                 .as_array()
                 .unwrap()
                 .iter()
@@ -1105,7 +1246,7 @@ mod tests {
         assert!(names(&cfg).contains(&"record_decision".to_string()));
         // Handoffs and checkpoints only in a group that works in stages.
         assert!(!names(&cfg).contains(&"handoff".to_string()));
-        let staged: Vec<String> = super::tools(&cfg, true)
+        let staged: Vec<String> = super::tools(&cfg, true, false)
             .as_array()
             .unwrap()
             .iter()

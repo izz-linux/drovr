@@ -437,6 +437,14 @@ Each change of state is a line in the retro's `decisions.jsonl` and in its ticke
 - **Enterprise managed settings** (`/Library/Application Support/ClaudeCode/managed-settings.json`) still apply to the builder, and nothing can turn them off.
 - **You review every PR before merging it.** Nothing merges or releases on its own; release-please and the signed release flow stay the only way to ship.
 
+### Quick wins
+
+Small problems an agent notices outside its own task (a bug, a flaky test, a missing check) are quick wins. Instead of fixing them in the PR it's working on, the agent calls `suggest_quick_win` and carries on. It needs `workflow.enabled` and `quick_wins.enabled`, and retro agents and self-improvement builders never get it.
+
+Each win is a folder under `quick-wins/` in drovr's data folder, with `win.json` and a `handoff.md` of what the finder found. A win reported again (same key, or at least half the files in common, in the same repo) is merged: the finder is added and its notes are appended to `handoff.md`. Each new win posts a **Quick win** item to the Inbox, owned by `quick-wins` so removing the finder doesn't dismiss it; a merge updates that item in place. The options are **Ticket + solo agent**, **Ticket + group with lead**, **Solo agent, no ticket** and **Dismiss**, and a large win starts on the one `quick_wins.large_default` names. Nothing starts without your approval there: the first three start an agent (or a group with a lead) in the repo's checkout with the handoff as its task, and **Dismiss** (optionally `Dismiss: <reason>`) drops the win. See [From a quick win to a PR](USAGE.md#from-a-quick-win-to-a-pr). The card shows the repo, size, technology and how many agents found it (their tickets open the timeline), the files and the handoff, with the preselected option as the primary button and a reason box beside **Dismiss**. Pipeline lists every win in a **Quick wins** section under your sprint (with `workflow.enabled`), with its status, agent and PR, and filters by repo and technology. Each report is also written to the finder's ticket record as `quick_win_reported`. A dispatched win keeps the first ticket its agent (or anyone in its group) sets, and the watcher follows that ticket's PRs even when it isn't in your sprint. A win dispatched with a ticket is marked `done` only when that ticket's PR merges, even if the PR was opened and merged between two polls or while drovr was closed (if the agent never set one, it stays `dispatched`); a **Solo agent, no ticket** win is marked `done` when its agent reports done. Two wins reported in the same second never share a folder: the later one's id gets a `-2`, `-3`, … suffix.
+
+The retro learns from them. Its `evidence.json` lists the quick wins found on the retro's tickets, and counts every win found since the last retro by technology and key, with the repos, outcomes and dismissal reasons. When the same convention shows up in two or more wins, the retro can propose a skill for that technology (a `new_skill` or `skill_edit`); when you dismissed the same kind of win twice or more, it can propose a "don't suggest" line in that skill, naming the repo if they all came from one. This is read-only history, so it's included even with `quick_wins.enabled` off.
+
 ### Pipeline (the watcher)
 
 Part of the ticket workflow (`workflow.enabled`). **Pipeline** (⌘9) shows your sprint: each ticket's Jira status, the agents on it, its pull requests (CI ✓ ✗ ●, review state, conflicts, drafts), what's waiting for you in the Inbox, and what it's cost. Tickets no agent has picked up have **Dispatch…**; the rest have **Timeline**. Tickets agents are on that aren't in the sprint are listed too, and done tickets fold at the bottom.
@@ -763,6 +771,7 @@ Agents read text other people write (tickets, pages, Slack messages), and that t
 | `record_decision` | Record a decision the agent made itself (question, options, choice, why) in the ticket's record. Only with `workflow.enabled` |
 | `draft_jira_update` | Draft a Jira comment or status move for you to edit and post. Only with `workflow.enabled` |
 | `wait_for_release` | Wait for a release of `owner/repo` and be woken when it's published (see [Releases agents wait for](#releases-agents-wait-for)); `clear` stops waiting. Orchestrators can set a worker's wait with `agent`. Only with `workflow.enabled` |
+| `suggest_quick_win` | Report a small problem found outside the agent's task, without fixing it in its PR (see [Quick wins](#quick-wins)). Only with `workflow.enabled` and `quick_wins.enabled`; never for retro agents or self-improvement builders |
 | `approve` | The permission prompt used by headless runs (OpenCode's plugin reaches the same check through `drovr hook permission`) |
 
 A self-improvement builder gets only `ask_human`, `set_status`, `report_ready` and `report_done`, plus `approve` as its permission prompt.
@@ -802,6 +811,8 @@ drovr reads `~/.config/drovr/config.toml`. Every key is optional, and [`config.e
 | `remote.tls_cert` | `""` | Serve HTTPS with this certificate and its chain (a PEM file, like Let's Encrypt's `fullchain.pem`); set with `remote.tls_key` |
 | `remote.tls_key` | `""` | The certificate's private key (a PEM file, like `privkey.pem`) |
 | `workflow.enabled` | `false` | The ticket workflow: each ticket's record, the timeline, `record_decision`, the watcher and Pipeline. Off, drovr works as before (see [The record](#the-record-timeline)) |
+| `quick_wins.enabled` | `true` | Offer agents `suggest_quick_win` (also needs `workflow.enabled`; see [Quick wins](#quick-wins)) |
+| `quick_wins.large_default` | `"group"` | Which option a large quick win's Inbox item starts on: `"group"` (ticket + group with lead) or `"solo"` (ticket + solo agent) |
 | `watch.jql` | your open sprint | The tickets the watcher follows |
 | `watch.github_repos` | `[]` | Where to look for their PRs: `owner/repo` or `owner/*` |
 | `watch.jira_poll_secs` | `300` | How often the watcher reads Jira. A retro can propose changing it |
