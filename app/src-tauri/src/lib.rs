@@ -488,10 +488,11 @@ async fn pr_refresh() -> Res<()> {
     .await
 }
 
-/// Whether PR polling is waiting on GitHub's API quota.
+/// How PR polling is going: when it last ran, what went wrong, and whether
+/// it's waiting on GitHub's API quota.
 #[tauri::command]
-async fn pr_hold() -> Res<drovr_core::quota::Hold> {
-    Ok(drovr_core::pr_review::hold())
+async fn pr_status() -> Res<drovr_core::pr_review::Status> {
+    Ok(drovr_core::pr_review::status())
 }
 
 #[tauri::command]
@@ -1054,14 +1055,32 @@ pub fn run() {
     });
     // PRs to review ([review] in the config). Its own thread: a slow Slack
     // read mustn't hold up the watcher above.
-    std::thread::spawn(|| loop {
-        path_ready();
-        if let Ok(e) = Engine::open() {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                drovr_core::pr_review::poll(&e, false)
-            }));
+    // It logs why it can't open the engine, once per new reason.
+    std::thread::spawn(|| {
+        let mut last_err = String::new();
+        loop {
+            path_ready();
+            match Engine::open() {
+                Ok(e) => {
+                    last_err.clear();
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        drovr_core::pr_review::poll(&e, false)
+                    }))
+                    .is_err()
+                    {
+                        eprintln!("drovr: PR review polling panicked");
+                    }
+                }
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    if msg != last_err {
+                        eprintln!("drovr: PR review polling can't start: {msg}");
+                        last_err = msg;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_secs(15));
         }
-        std::thread::sleep(Duration::from_secs(15));
     });
     // The phone page and push notifications ([remote] in the config).
     if let Ok(cfg) = drovr_core::Config::load() {
@@ -1133,7 +1152,7 @@ pub fn run() {
             pr_dispatch,
             pr_dismiss,
             pr_refresh,
-            pr_hold,
+            pr_status,
             run_command,
             bus,
             send_message,

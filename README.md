@@ -618,7 +618,8 @@ drovr can watch Slack channels for GitHub PR links and your GitHub teams for rev
 - **Removing it** deletes its worktree and its branch, even with uncommitted files. With `review.remove_when_closed`, a reviewer that isn't working is removed once its PR merges or closes, including ones you started with `drovr review <url>`, as long as `review.poll_secs` isn't 0.
 - **What's skipped:** closed PRs and your own. While drovr can't tell your GitHub login it offers nothing, and tries again on the next poll. Your own PRs already under **New** are removed when they're refreshed. A draft requested from your team is offered once it's ready; one linked in Slack is skipped. Each PR is offered once. A PR you dismissed comes back if someone posts it in a watched channel after you dismissed it. The first poll looks back one day, and never more than 7.
 - **GitHub's quota:** polls, including the Slack read, slow down and pause as your GitHub API quota runs low, as in [Pipeline](#pipeline-the-watcher). **Refresh** and `drovr review poll` still run unless a quota is empty.
-- **Slack** is read through the configured [Slack provider](#jira-confluence-and-slack-lookups). With `provider = "agent"`, each poll is a short `claude -p` run, so it costs a little each time.
+- **Slack** is read through the configured [Slack provider](#jira-confluence-and-slack-lookups). With `provider = "agent"`, each poll is a short `claude -p` run, so it costs a little each time. It asks only for each message's PR links, not the whole message, and runs at `agent_queries.effort`.
+- **When a poll goes wrong:** the PRs header shows when polling last checked, and a line under it says what went wrong in the last poll (a Slack read, a `gh` lookup, your GitHub login) and when the last clean one ran. It clears after the next clean poll. The same problems go to the app's stderr as `drovr: …` lines.
 
 ### Phone access
 
@@ -851,6 +852,7 @@ drovr reads `~/.config/drovr/config.toml`. Every key is optional, and [`config.e
 | `jira`, `confluence`, `slack` | `provider = "agent"` | How lookups reach each service (see below) |
 | `jira.default_query` | your open tickets | The JQL the Jira view lists when its search box is empty. Jira only: Confluence and Slack don't use it |
 | `agent_queries.model`, `.timeout_seconds` | `"haiku"`, `180` | The one-shot agent that runs lookups. A retro can propose changing the model |
+| `agent_queries.effort` | `"low"` | Claude Code's `--effort` for lookups; `low` skips thinking. Empty leaves the flag off, for a Claude Code without it |
 | `terminal.shell` | `""` | The terminal's shell; empty means `$SHELL`, else `/bin/zsh`. It always runs as a login shell. |
 | `terminal.font_family`, `.font_size` | `""`, `13` | The terminal's font; empty means the app's monospace font. Set a Nerd Font such as `"MesloLGS NF"` if your prompt (powerlevel10k, starship) uses its symbols. |
 | `terminal.option_as_meta` | `false` | Option sends Esc+, like iTerm2's "Esc+" setting, for Option-arrow word jumps in zsh |

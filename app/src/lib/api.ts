@@ -100,6 +100,8 @@ export type WatchedPr = {
 };
 /** Polling that's waiting on GitHub's API quota: until when (0: it isn't), and whether the last poll was skipped. */
 export type Hold = { until: number; paused: boolean };
+/** PR review polling: when it last ran, when it last went through cleanly, and what went wrong. */
+export type PrStatus = { last_poll: number; since: number; error: string; hold: Hold };
 export type WatchState = {
   jira: { at: number; error: string }; github: { at: number; error: string; hold: Hold };
   tickets: Record<string, SprintTicket>; prs: Record<string, WatchedPr>;
@@ -208,7 +210,7 @@ export const api = {
   prDismiss: (key: string) => invoke<void>("pr_dismiss", { key }),
   /** A forced poll: look for new PRs and refresh the open ones now. */
   prRefresh: () => invoke<void>("pr_refresh"),
-  prHold: () => invoke<Hold>("pr_hold"),
+  prStatus: () => invoke<PrStatus>("pr_status"),
   runCommand: (id: number, target: string, command: string) => invoke<string>("run_command", { id, target, command }),
   bus: (group: string) => invoke<{ messages: Message[]; notes: Note[] }>("bus", { group }),
   send: (to: string, group: string, body: string) => invoke<void>("send_message", { to, group, body }),

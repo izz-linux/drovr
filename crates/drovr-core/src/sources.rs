@@ -389,10 +389,7 @@ impl<'a> Sources<'a> {
     ) -> Result<Vec<SlackMessage>> {
         let day = crate::ledger::iso(since - 86_400.0)[..10].to_string();
         if !matches!(self.cfg.slack.provider.as_str(), "rest" | "command") {
-            let list = channels.join(", ");
-            let v = self.ask_agent(&format!(
-                "Use your Slack MCP tools to find messages posted in these Slack channels (by name) since {day}: {list}\nReturn only messages that contain GitHub pull request links (https://github.com/<owner>/<repo>/pull/<n>). Give each message's full text verbatim, with every link in it, and its channel by name, as a JSON array of objects shaped like {SLACK_SHAPE}. If there are none, reply with []."
-            ))?;
+            let v = self.ask_agent(&slack_pr_prompt(&day, channels))?;
             return parse_slack_reply(v);
         }
         let mut out = vec![];
@@ -417,24 +414,7 @@ impl<'a> Sources<'a> {
         // permissions go to drovr's lookup policy: read-only tools are
         // approved and anything that writes is denied, whatever the servers
         // are called.
-        let mcp = lookup_mcp_config()?;
-        let mut args: Vec<String> = [
-            "-p",
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--mcp-config",
-        ]
-        .map(String::from)
-        .to_vec();
-        args.push(mcp.display().to_string());
-        args.extend([
-            "--permission-prompt-tool".into(),
-            "mcp__drovr__approve".into(),
-        ]);
-        if !q.model.is_empty() {
-            args.extend(["--model".into(), q.model.clone()]);
-        }
+        let args = lookup_args(q, &lookup_mcp_config()?);
         let dir = cwd
             .map(std::path::PathBuf::from)
             .unwrap_or_else(crate::config::user_home);
@@ -550,6 +530,39 @@ impl<'a> Sources<'a> {
         }
         Ok(v)
     }
+}
+
+/// Asks for each message's PR links only. Copying whole messages back out
+/// verbatim made a busy channel's poll take minutes.
+fn slack_pr_prompt(day: &str, channels: &[String]) -> String {
+    let list = channels.join(", ");
+    format!(
+        "Use your Slack MCP tools to read the messages posted in these Slack channels (by name) since {day}: {list}\nReturn only messages that contain GitHub pull request links (https://github.com/<owner>/<repo>/pull/<n>), with each one's channel by name, as a JSON array of objects shaped like {SLACK_SHAPE}. In \"text\", put only that message's pull request links, separated by spaces, not the rest of the message. If there are none, reply with []."
+    )
+}
+
+fn lookup_args(q: &crate::config::AgentQueries, mcp: &std::path::Path) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--mcp-config",
+    ]
+    .map(String::from)
+    .to_vec();
+    args.push(mcp.display().to_string());
+    args.extend([
+        "--permission-prompt-tool".into(),
+        "mcp__drovr__approve".into(),
+    ]);
+    if !q.model.is_empty() {
+        args.extend(["--model".into(), q.model.clone()]);
+    }
+    if !q.effort.is_empty() {
+        args.extend(["--effort".into(), q.effort.clone()]);
+    }
+    args
 }
 
 /// Slack messages from an agent's reply: a bare array, or `{"messages": [...]}`.
@@ -858,6 +871,32 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn the_slack_pr_prompt_asks_for_links_not_whole_messages() {
+        let p = slack_pr_prompt("2026-11-30", &["#a".into(), "#b".into()]);
+        assert!(p.contains("since 2026-11-30: #a, #b"));
+        assert!(p.contains("only that message's pull request links"));
+        assert!(!p.contains("verbatim"));
+    }
+
+    #[test]
+    fn lookups_run_at_the_configured_effort() {
+        let mcp = std::path::Path::new("/tmp/lookup-mcp.json");
+        let mut q = crate::config::AgentQueries::default();
+        let args = lookup_args(&q, mcp);
+        let at = args.iter().position(|a| a == "--effort").unwrap();
+        assert_eq!(args[at + 1], "low");
+        assert!(args.windows(2).any(|w| w == ["--model", "haiku"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--mcp-config", "/tmp/lookup-mcp.json"]));
+
+        q.effort.clear();
+        q.model.clear();
+        let args = lookup_args(&q, mcp);
+        assert!(!args.iter().any(|a| a == "--effort" || a == "--model"));
+    }
 
     #[test]
     fn ticket_notes_name_you() {

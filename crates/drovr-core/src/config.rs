@@ -698,6 +698,9 @@ pub struct AgentQueries {
     /// Model for lookups. Fetching and formatting tickets doesn't need a big
     /// model, and a small one answers several times faster.
     pub model: String,
+    /// Claude Code's `--effort` for lookups. `low` skips thinking, which a
+    /// lookup doesn't need. Empty: the CLI's default.
+    pub effort: String,
     pub timeout_seconds: u64,
     /// Extra tools lookups may use without asking, beyond the read-only MCP
     /// tools drovr recognises by name. A trailing `*` matches a prefix.
@@ -863,6 +866,7 @@ impl Default for AgentQueries {
     fn default() -> Self {
         AgentQueries {
             model: "haiku".into(),
+            effort: "low".into(),
             timeout_seconds: 180,
             auto_allow: vec![],
             servers: vec![],
@@ -1070,6 +1074,13 @@ mod tests {
         assert_eq!(cfg.display_name("human"), "Izz");
         assert_eq!(cfg.display_name("pay-api-lead"), "pay-api-lead");
         assert!(cfg.is_you("izz"));
+    }
+
+    #[test]
+    fn lookup_effort_defaults_low_and_can_be_cleared() {
+        assert_eq!(super::parse("").unwrap().agent_queries.effort, "low");
+        let c = super::parse("[agent_queries]\neffort = \"\"\n").unwrap();
+        assert_eq!(c.agent_queries.effort, "");
     }
 
     #[test]

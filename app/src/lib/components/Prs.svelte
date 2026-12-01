@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { api, ago, holdText, type Hold, type ReportFile, type ReviewPr } from "#lib/api.ts";
+  import { api, ago, holdText, type PrStatus, type ReportFile, type ReviewPr } from "#lib/api.ts";
   import { app, act, select, toast } from "#lib/state.svelte.ts";
 
   // PRs waiting on your review, from the poll to the merge. New ones wait for
@@ -7,15 +7,15 @@
   let busy = $state<Record<string, boolean>>({});
   let refreshing = $state(false);
   let reports = $state<ReportFile[]>([]);
-  let hold = $state<Hold | null>(null);
+  let status = $state<PrStatus | null>(null);
 
   async function loadReports() {
     try { reports = (await api.reports()).files; } catch {}
   }
-  async function loadHold() {
-    try { hold = await api.prHold(); } catch {}
+  async function loadStatus() {
+    try { status = await api.prStatus(); } catch {}
   }
-  const load = () => { loadReports(); loadHold(); };
+  const load = () => { loadReports(); loadStatus(); };
   $effect(() => {
     load();
     const t = setInterval(load, 5000);
@@ -74,7 +74,7 @@
     if (refreshing) return;
     refreshing = true;
     try { await api.prRefresh(); } catch (e) { toast(String(e)); }
-    await loadHold();
+    await loadStatus();
     await act(async () => {});
     refreshing = false;
   }
@@ -117,9 +117,13 @@
 <div class="page scroll">
   <div class="row top">
     <h2 class="grow">PRs</h2>
-    {#if holdText(hold)}<span class="muted small">{holdText(hold)}</span>{/if}
+    {#if holdText(status?.hold)}<span class="muted small">{holdText(status?.hold)}</span>
+    {:else if status?.last_poll}<span class="muted small">checked {ago(status.last_poll)} ago</span>{/if}
     <button onclick={refreshNow} disabled={refreshing}>{refreshing ? "Refreshing…" : "Refresh"}</button>
   </div>
+  {#if status?.error}
+    <div class="problem warn small" role="status">Last poll: {status.error}. Last clean poll {ago(status.since)} ago.</div>
+  {/if}
 
   {#if !rows.length}
     <div class="empty muted">No PRs waiting on you.</div>
@@ -152,4 +156,5 @@
   .ci.c-pending { color: var(--cyan); }
   .busy .actions button { opacity: .45; pointer-events: none; }
   .empty { padding: 24px 0; }
+  .problem { margin: 0 0 10px; max-width: 980px; overflow-wrap: anywhere; }
 </style>
