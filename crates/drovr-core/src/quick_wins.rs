@@ -1,0 +1,669 @@
+//! Quick wins: small problems an agent spots outside its task and hands off.
+//! Each is a folder under `quick-wins/` holding `win.json`, the source of
+//! truth, and `handoff.md`, what a later agent reads to pick it up.
+
+// The MCP tool, Inbox item and dispatch that call this land in later tasks.
+#![allow(dead_code)]
+
+use crate::ledger::{self, Lock};
+use anyhow::{anyhow, bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+const SIZES: [&str; 3] = ["small", "medium", "large"];
+
+/// What an agent reports.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Report {
+    pub repo: String,
+    pub key: String,
+    pub title: String,
+    pub files: Vec<String>,
+    pub problem: String,
+    pub fix: String,
+    pub verify: String,
+    pub notes: String,
+    pub size: String,
+    pub technology: String,
+}
+
+/// Who found a win, and when.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Finder {
+    pub agent: String,
+    pub ticket: String,
+    pub ts: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Win {
+    pub id: String,
+    /// `owner/name`, or the main checkout's path when there's no origin.
+    pub repo: String,
+    /// The repo's main checkout.
+    pub checkout: String,
+    pub key: String,
+    pub title: String,
+    pub files: Vec<String>,
+    pub problem: String,
+    pub fix: String,
+    pub verify: String,
+    pub notes: String,
+    pub size: String,
+    pub technology: String,
+    /// `open`, `dispatched`, `dismissed` or `done`.
+    pub status: String,
+    pub found_by: Vec<Finder>,
+    pub dismiss_reason: String,
+    pub dispatched_agent: String,
+    pub dispatched_group: String,
+    pub ticket: String,
+    pub pr: String,
+    /// The Inbox item's id, 0 when none.
+    pub item: i64,
+    pub created: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    New,
+    Merged,
+    MergedDismissed,
+    Reopened,
+}
+
+pub fn dir() -> PathBuf {
+    crate::config::home().join("quick-wins")
+}
+
+pub fn list() -> Vec<Win> {
+    list_at(&dir())
+}
+
+/// Every readable win, newest first.
+pub fn list_at(dir: &Path) -> Vec<Win> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return vec![];
+    };
+    let mut wins: Vec<Win> = entries
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| load(dir, &e.file_name().to_string_lossy()).ok())
+        .collect();
+    wins.sort_by(|a, b| b.created.total_cmp(&a.created).then(b.id.cmp(&a.id)));
+    wins
+}
+
+pub(crate) fn load(dir: &Path, id: &str) -> Result<Win> {
+    let path = dir.join(id).join("win.json");
+    let text = std::fs::read_to_string(&path).with_context(|| format!("reading {path:?}"))?;
+    Ok(serde_json::from_str(&text)?)
+}
+
+pub(crate) fn save(dir: &Path, w: &Win) -> Result<()> {
+    let folder = dir.join(&w.id);
+    std::fs::create_dir_all(&folder)?;
+    let tmp = folder.join("win.json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(w)?)?;
+    std::fs::rename(&tmp, folder.join("win.json"))?;
+    Ok(())
+}
+
+/// Runs `f` holding the folder's lock; every read-modify-write goes through
+/// it. Not reentrant: a nested lock from the same process deadlocks.
+pub(crate) fn locked<T>(dir: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::fs::create_dir_all(dir)?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(".lock"))?;
+    let _lock = Lock::exclusive(&file);
+    f()
+}
+
+pub(crate) fn add_at(dir: &Path, r: &Report, cwd: &str, finder: Finder) -> Result<(Win, Outcome)> {
+    locked(dir, || add_in(dir, r, cwd, finder))
+}
+
+/// `add_at` for a caller that already holds the lock.
+pub(crate) fn add_in(dir: &Path, r: &Report, cwd: &str, finder: Finder) -> Result<(Win, Outcome)> {
+    let key = crate::engine::slug(&r.key);
+    if r.key.trim().is_empty() || key.is_empty() {
+        bail!("a quick win needs a key");
+    }
+    if r.title.trim().is_empty() {
+        bail!("a quick win needs a title");
+    }
+    if r.problem.trim().is_empty() {
+        bail!("a quick win needs a problem");
+    }
+    if !SIZES.contains(&r.size.as_str()) {
+        bail!("size must be small, medium or large, not {:?}", r.size);
+    }
+    let (repo, checkout) = resolve_repo(&r.repo, cwd)?;
+    let files = normalize_files(&r.files, &checkout, cwd);
+
+    let candidates: Vec<Win> = list_at(dir)
+        .into_iter()
+        .filter(|w| w.repo == repo && w.status != "done")
+        .filter(|w| ["open", "dispatched", "dismissed"].contains(&w.status.as_str()))
+        .collect();
+    let found = candidates
+        .iter()
+        .find(|w| w.key == key)
+        .or_else(|| candidates.iter().find(|w| overlaps(&w.files, &files)))
+        .cloned();
+
+    if let Some(mut win) = found {
+        let seen = win.found_by.iter().any(|f| f.ticket == finder.ticket);
+        let outcome = match (win.status.as_str(), seen) {
+            ("dismissed", false) => {
+                win.status = "open".into();
+                win.dismiss_reason.clear();
+                Outcome::Reopened
+            }
+            ("dismissed", true) => Outcome::MergedDismissed,
+            _ => Outcome::Merged,
+        };
+        let section = section(r, &files, &finder);
+        win.found_by.push(finder);
+        save(dir, &win)?;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join(&win.id).join("handoff.md"))?;
+        write!(f, "\n{section}")?;
+        return Ok((win, outcome));
+    }
+
+    let id = format!("{}-{}", compact_stamp(finder.ts), key);
+    let win = Win {
+        id,
+        repo,
+        checkout,
+        key,
+        title: r.title.trim().to_string(),
+        files: files.clone(),
+        problem: r.problem.clone(),
+        fix: r.fix.clone(),
+        verify: r.verify.clone(),
+        notes: r.notes.clone(),
+        size: r.size.clone(),
+        technology: r.technology.clone(),
+        status: "open".into(),
+        created: finder.ts,
+        found_by: vec![finder.clone()],
+        ..Win::default()
+    };
+    save(dir, &win)?;
+    std::fs::write(
+        dir.join(&win.id).join("handoff.md"),
+        section(r, &files, &finder),
+    )?;
+    Ok((win, Outcome::New))
+}
+
+fn compact_stamp(ts: f64) -> String {
+    ledger::iso(ts)
+        .replace([':', '-'], "")
+        .replace('T', "-")
+        .trim_end_matches('Z')
+        .to_string()
+}
+
+fn section(r: &Report, files: &[String], f: &Finder) -> String {
+    let ticket = if f.ticket.is_empty() {
+        "no ticket"
+    } else {
+        &f.ticket
+    };
+    let mut out = format!(
+        "## Found by {} ({ticket}), {}\n",
+        f.agent,
+        ledger::iso(f.ts)
+    );
+    let list = files
+        .iter()
+        .map(|p| format!("- {p}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for (label, body) in [
+        ("Problem", r.problem.as_str()),
+        ("Fix", &r.fix),
+        ("Verify", &r.verify),
+        ("Files", &list),
+        ("Notes", &r.notes),
+    ] {
+        if !body.trim().is_empty() {
+            out.push_str(&format!("\n**{label}**\n\n{}\n", body.trim()));
+        }
+    }
+    out
+}
+
+fn overlaps(a: &[String], b: &[String]) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let a: BTreeSet<_> = a.iter().collect();
+    let b: BTreeSet<_> = b.iter().collect();
+    2 * a.intersection(&b).count() >= a.len().min(b.len())
+}
+
+fn normalize_files(files: &[String], checkout: &str, cwd: &str) -> Vec<String> {
+    let mut prefixes: Vec<String> = vec![];
+    for p in [checkout, cwd] {
+        let p = crate::config::expand_tilde(p);
+        if p.is_empty() {
+            continue;
+        }
+        if let Ok(c) = std::fs::canonicalize(&p) {
+            prefixes.push(c.to_string_lossy().into_owned());
+        }
+        prefixes.push(p);
+    }
+    let mut out: Vec<String> = vec![];
+    for f in files {
+        let mut f = f.trim();
+        if let Some((head, tail)) = f.rsplit_once(':') {
+            if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
+                f = head;
+            }
+        }
+        for p in &prefixes {
+            if let Some(rest) = f.strip_prefix(p.trim_end_matches('/')) {
+                if let Some(rest) = rest.strip_prefix('/') {
+                    f = rest;
+                    break;
+                }
+            }
+        }
+        while let Some(rest) = f.strip_prefix("./") {
+            f = rest;
+        }
+        if !f.is_empty() && !out.iter().any(|o| o == f) {
+            out.push(f.to_string());
+        }
+    }
+    out
+}
+
+fn is_owner_name(s: &str) -> bool {
+    !s.starts_with(['/', '~', '.'])
+        && s.matches('/').count() == 1
+        && !s.contains(char::is_whitespace)
+}
+
+/// The repo's identity and its main checkout. `repo` is `owner/name` or a
+/// path; an `owner/name` takes its checkout from `cwd`, when that's a repo.
+fn resolve_repo(repo: &str, cwd: &str) -> Result<(String, String)> {
+    let repo = repo.trim();
+    if is_owner_name(repo) {
+        let checkout = main_checkout(cwd).map(|p| p.to_string_lossy().into_owned());
+        return Ok((repo.to_lowercase(), checkout.unwrap_or_default()));
+    }
+    let path = crate::config::expand_tilde(repo);
+    let checkout = main_checkout(&path).ok_or_else(|| anyhow!("{path} isn't a git repo"))?;
+    let checkout_str = checkout.to_string_lossy().into_owned();
+    let name = git(&checkout_str, "remote get-url origin")
+        .and_then(|url| parse_remote(&url))
+        .unwrap_or_else(|| checkout_str.clone());
+    Ok((name, checkout_str))
+}
+
+fn git(dir: &str, args: &str) -> Option<String> {
+    let script = format!("git -C {} {args}", crate::shell::quote(dir));
+    let out = crate::shell::sh(&script, None, None, Duration::from_secs(10)).ok()?;
+    out.ok().then(|| out.stdout.trim().to_string())
+}
+
+fn main_checkout(path: &str) -> Option<PathBuf> {
+    if path.is_empty() {
+        return None;
+    }
+    let common = git(path, "rev-parse --git-common-dir")?;
+    let common = Path::new(path).join(common);
+    std::fs::canonicalize(common)
+        .ok()?
+        .parent()
+        .map(Path::to_path_buf)
+}
+
+fn parse_remote(url: &str) -> Option<String> {
+    let path = match url.split_once("://") {
+        Some((_, rest)) => rest.split_once('/')?.1,
+        None => url.split_once(':')?.1,
+    };
+    let path = path.trim_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    let [.., owner, name] = parts.as_slice() else {
+        return None;
+    };
+    Some(format!("{owner}/{name}").to_lowercase())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    type Tweak = fn(&mut Report);
+
+    fn tmp(label: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("drovr-qw-{label}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::canonicalize(d).unwrap()
+    }
+
+    fn run(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+
+    /// A repo whose origin is `url`, and a worktree of it.
+    fn repo(url: Option<&str>) -> (PathBuf, PathBuf, PathBuf) {
+        let root = tmp("repo");
+        let main = root.join("main");
+        std::fs::create_dir_all(&main).unwrap();
+        run(&main, &["init", "-q"]);
+        if let Some(url) = url {
+            run(&main, &["remote", "add", "origin", url]);
+        }
+        run(&main, &["commit", "-q", "--allow-empty", "-m", "i"]);
+        let wt = root.join("wt");
+        run(&main, &["worktree", "add", "-q", wt.to_str().unwrap()]);
+        (root, main, wt)
+    }
+
+    fn api() -> (PathBuf, PathBuf, PathBuf) {
+        repo(Some("https://github.com/acme/api.git"))
+    }
+
+    fn report(repo: &Path, key: &str, files: &[&str]) -> Report {
+        Report {
+            repo: repo.to_string_lossy().into(),
+            key: key.into(),
+            title: "Fix the thing".into(),
+            files: files.iter().map(|s| s.to_string()).collect(),
+            problem: "It is broken".into(),
+            fix: "Mend it".into(),
+            verify: "Run it".into(),
+            size: "small".into(),
+            ..Report::default()
+        }
+    }
+
+    fn by(agent: &str, ticket: &str, ts: f64) -> Finder {
+        Finder {
+            agent: agent.into(),
+            ticket: ticket.into(),
+            ts,
+        }
+    }
+
+    fn add(dir: &Path, main: &Path, r: &Report, f: Finder) -> (Win, Outcome) {
+        add_at(dir, r, main.to_str().unwrap(), f).unwrap()
+    }
+
+    #[test]
+    fn the_same_key_merges() {
+        let (_r, main, _) = api();
+        let dir = tmp("wins");
+        let r = report(&main, "null-check", &[]);
+        let (a, o) = add(&dir, &main, &r, by("a1", "SRE-1", 1.0));
+        assert_eq!(o, Outcome::New);
+        let (b, o) = add(&dir, &main, &r, by("a2", "SRE-2", 2.0));
+        assert_eq!(o, Outcome::Merged);
+        assert_eq!(b.id, a.id);
+        assert_eq!(b.found_by.len(), 2);
+        assert_eq!(list_at(&dir).len(), 1);
+    }
+
+    #[test]
+    fn overlapping_files_merge() {
+        let (_r, main, _) = api();
+        let dir = tmp("wins");
+        add(
+            &dir,
+            &main,
+            &report(&main, "one", &["a.rs:3", "b.rs"]),
+            by("a1", "T-1", 1.0),
+        );
+        let (w, o) = add(
+            &dir,
+            &main,
+            &report(&main, "two", &["./a.rs", "c.rs"]),
+            by("a2", "T-2", 2.0),
+        );
+        assert_eq!(o, Outcome::Merged);
+        assert_eq!(w.files, ["a.rs", "b.rs"]);
+    }
+
+    #[test]
+    fn files_under_half_overlap_dont_merge() {
+        let (_r, main, _) = api();
+        let dir = tmp("wins");
+        add(
+            &dir,
+            &main,
+            &report(&main, "one", &["a", "b", "c"]),
+            by("a1", "T-1", 1.0),
+        );
+        let (_, o) = add(
+            &dir,
+            &main,
+            &report(&main, "two", &["a", "d", "e", "f"]),
+            by("a2", "T-2", 2.0),
+        );
+        assert_eq!(o, Outcome::New);
+        assert_eq!(list_at(&dir).len(), 2);
+    }
+
+    #[test]
+    fn absolute_paths_in_the_checkout_are_made_relative() {
+        let (_r, main, wt) = api();
+        let dir = tmp("wins");
+        let abs = format!("{}/src/a.rs:9", wt.display());
+        let (w, _) = add_at(
+            &dir,
+            &report(&main, "k", &[&abs]),
+            wt.to_str().unwrap(),
+            by("a", "T", 1.0),
+        )
+        .unwrap();
+        assert_eq!(w.files, ["src/a.rs"]);
+    }
+
+    #[test]
+    fn a_different_repo_doesnt_merge() {
+        let (_r, main, _) = api();
+        let (_r2, web, _) = repo(Some("git@github.com:acme/web.git"));
+        let dir = tmp("wins");
+        add(&dir, &main, &report(&main, "k", &[]), by("a1", "T-1", 1.0));
+        let (w, o) = add(&dir, &web, &report(&web, "k", &[]), by("a2", "T-2", 2.0));
+        assert_eq!(o, Outcome::New);
+        assert_eq!(w.repo, "acme/web");
+    }
+
+    #[test]
+    fn worktrees_of_one_repo_merge() {
+        let (_r, main, wt) = api();
+        let dir = tmp("wins");
+        add(&dir, &main, &report(&main, "k", &[]), by("a1", "T-1", 1.0));
+        let (w, o) = add(&dir, &main, &report(&wt, "k", &[]), by("a2", "T-2", 2.0));
+        assert_eq!(o, Outcome::Merged);
+        assert_eq!(w.repo, "acme/api");
+        assert_eq!(w.checkout, main.to_string_lossy());
+    }
+
+    #[test]
+    fn a_repo_without_origin_is_its_main_checkout() {
+        let (_r, main, wt) = repo(None);
+        let dir = tmp("wins");
+        let (w, _) = add(&dir, &main, &report(&wt, "k", &[]), by("a1", "T-1", 1.0));
+        assert_eq!(w.repo, main.to_string_lossy());
+    }
+
+    #[test]
+    fn a_path_that_isnt_a_repo_is_an_error() {
+        let plain = tmp("plain");
+        let dir = tmp("wins");
+        let err = add_at(&dir, &report(&plain, "k", &[]), "", by("a", "T", 1.0)).unwrap_err();
+        assert!(err.to_string().contains(plain.to_str().unwrap()), "{err}");
+    }
+
+    #[test]
+    fn owner_slash_name_is_used_as_given() {
+        let dir = tmp("wins");
+        let mut r = report(Path::new("Acme/API"), "k", &[]);
+        r.repo = "Acme/API".into();
+        let (w, _) = add_at(&dir, &r, "", by("a", "T", 1.0)).unwrap();
+        assert_eq!(w.repo, "acme/api");
+    }
+
+    #[test]
+    fn a_dismissed_win_reopens_only_for_a_new_ticket() {
+        let (_r, main, _) = api();
+        let dir = tmp("wins");
+        let r = report(&main, "k", &[]);
+        let (mut w, _) = add(&dir, &main, &r, by("a1", "T-1", 1.0));
+        w.status = "dismissed".into();
+        w.dismiss_reason = "not now".into();
+        save(&dir, &w).unwrap();
+
+        let (w, o) = add(&dir, &main, &r, by("a2", "T-1", 2.0));
+        assert_eq!(o, Outcome::MergedDismissed);
+        assert_eq!(w.status, "dismissed");
+        assert_eq!(w.found_by.len(), 2);
+
+        let (w, o) = add(&dir, &main, &r, by("a3", "T-9", 3.0));
+        assert_eq!(o, Outcome::Reopened);
+        assert_eq!(w.status, "open");
+        assert_eq!(w.found_by.len(), 3);
+    }
+
+    #[test]
+    fn done_wins_dont_take_merges() {
+        let (_r, main, _) = api();
+        let dir = tmp("wins");
+        let r = report(&main, "k", &[]);
+        let (mut w, _) = add(&dir, &main, &r, by("a1", "T-1", 1.0));
+        w.status = "done".into();
+        save(&dir, &w).unwrap();
+        let (n, o) = add(&dir, &main, &r, by("a2", "T-2", 2.0));
+        assert_eq!(o, Outcome::New);
+        assert_ne!(n.id, w.id);
+    }
+
+    #[test]
+    fn handoff_gets_one_section_per_finder() {
+        let (_r, main, _) = api();
+        let dir = tmp("wins");
+        let mut r = report(&main, "k", &["a.rs"]);
+        r.notes = "careful".into();
+        let (w, _) = add(&dir, &main, &r, by("a1", "SRE-1", 1.0));
+        let path = dir.join(&w.id).join("handoff.md");
+        let first = std::fs::read_to_string(&path).unwrap();
+        assert!(first.starts_with("## Found by a1 (SRE-1), "), "{first}");
+        for part in [
+            "**Problem**",
+            "**Fix**",
+            "**Verify**",
+            "**Files**",
+            "- a.rs",
+            "**Notes**",
+        ] {
+            assert!(first.contains(part), "{part} in {first}");
+        }
+        add(
+            &dir,
+            &main,
+            &report(&main, "k", &[]),
+            by("a2", "SRE-2", 2.0),
+        );
+        let all = std::fs::read_to_string(&path).unwrap();
+        assert!(all.starts_with(&first));
+        assert!(all.contains("## Found by a2 (SRE-2), "));
+        assert_eq!(all.matches("## Found by").count(), 2);
+    }
+
+    #[test]
+    fn bad_reports_are_refused() {
+        let (_r, main, _) = api();
+        let dir = tmp("wins");
+        let good = report(&main, "k", &[]);
+        let cases: [(&str, Tweak); 5] = [
+            ("key", |r| r.key.clear()),
+            ("title", |r| r.title.clear()),
+            ("problem", |r| r.problem = "  ".into()),
+            ("size", |r| r.size = "huge".into()),
+            ("no size", |r| r.size.clear()),
+        ];
+        for (what, mutate) in cases {
+            let mut r = good.clone();
+            mutate(&mut r);
+            assert!(add_at(&dir, &r, "", by("a", "T", 1.0)).is_err(), "{what}");
+        }
+        assert!(list_at(&dir).is_empty());
+    }
+
+    #[test]
+    fn concurrent_reports_make_one_win() {
+        let (_r, main, _) = api();
+        let dir = tmp("wins");
+        let handles: Vec<_> = ["a1", "a2"]
+            .into_iter()
+            .map(|agent| {
+                let (dir, main) = (dir.clone(), main.clone());
+                std::thread::spawn(move || {
+                    let r = report(&main, "k", &[]);
+                    add_at(&dir, &r, main.to_str().unwrap(), by(agent, agent, 1.0)).unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let wins = list_at(&dir);
+        assert_eq!(wins.len(), 1);
+        assert_eq!(wins[0].found_by.len(), 2);
+    }
+
+    #[test]
+    fn list_is_newest_first_and_skips_unreadable() {
+        let (_r, main, _) = api();
+        let dir = tmp("wins");
+        add(&dir, &main, &report(&main, "old", &[]), by("a", "T", 1.0));
+        add(&dir, &main, &report(&main, "new", &[]), by("a", "T", 99.0));
+        std::fs::create_dir_all(dir.join("broken")).unwrap();
+        std::fs::write(dir.join("broken/win.json"), "{").unwrap();
+        let keys: Vec<_> = list_at(&dir).into_iter().map(|w| w.key).collect();
+        assert_eq!(keys, ["new", "old"]);
+        assert!(list_at(&dir.join("missing")).is_empty());
+    }
+
+    #[test]
+    fn remotes_parse_in_every_form() {
+        for url in [
+            "https://github.com/Acme/Api.git",
+            "git@github.com:acme/api.git",
+            "ssh://git@github.com/acme/api",
+        ] {
+            assert_eq!(parse_remote(url).as_deref(), Some("acme/api"), "{url}");
+        }
+        assert_eq!(parse_remote("nonsense"), None);
+    }
+}
