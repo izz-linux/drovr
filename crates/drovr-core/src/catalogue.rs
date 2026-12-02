@@ -97,6 +97,63 @@ pub fn efforts(m: &Models, model: &str) -> Option<Vec<String>> {
     find(m, model).and_then(|x| x.efforts.clone())
 }
 
+/// Levels set in the config that the model they're for doesn't have, as
+/// lines to show when you save it. Only models whose levels the catalogue
+/// knows are checked; `[effort]` prefixes against every model they match.
+pub fn effort_warnings(cfg: &crate::config::Config, m: &Models) -> Vec<String> {
+    let mut out = vec![];
+    let bad = |levels: Vec<Vec<String>>, level: &str| {
+        let known: Vec<&Vec<String>> = levels.iter().filter(|l| !l.is_empty()).collect();
+        (!known.is_empty() && !known.iter().any(|l| l.iter().any(|x| x == level)))
+            .then(|| known[0].join(", "))
+    };
+    for (prefix, level) in &cfg.effort {
+        let matching: Vec<Vec<String>> = m
+            .iter()
+            .filter(|(id, _)| {
+                id.starts_with(prefix.as_str())
+                    || id
+                        .rsplit('/')
+                        .next()
+                        .is_some_and(|b| b.starts_with(prefix.as_str()))
+            })
+            .filter_map(|(_, x)| x.efforts.clone())
+            .collect();
+        if let Some(have) = bad(matching, level.trim()) {
+            out.push(format!(
+                "[effort] \"{prefix}\" = \"{level}\": those models' levels are {have}"
+            ));
+        }
+    }
+    let mut one = |key: String, model: &str, level: &str| {
+        if model.trim().is_empty() || level.trim().is_empty() {
+            return;
+        }
+        if let Some(have) = bad(efforts(m, model).into_iter().collect(), level.trim()) {
+            out.push(format!("{key} = \"{level}\": {model}'s levels are {have}"));
+        }
+    };
+    for (stage, level) in &cfg.stages.efforts {
+        one(
+            format!("stages.efforts.{stage}"),
+            cfg.stages.model(stage),
+            level,
+        );
+    }
+    one(
+        "defaults.effort".into(),
+        &cfg.defaults.model,
+        &cfg.defaults.effort,
+    );
+    one(
+        "opencode.effort".into(),
+        &cfg.opencode.model,
+        &cfg.opencode.effort,
+    );
+    one("codex.effort".into(), &cfg.codex.model, &cfg.codex.effort);
+    out
+}
+
 pub fn read(dir: &Path) -> Models {
     std::fs::read_to_string(dir.join(FILE))
         .ok()
@@ -261,6 +318,36 @@ mod tests {
         assert!(refresh_with(&dir, || Ok(json!({}))).is_err());
         assert_eq!(read(&dir).len(), 6);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn warns_about_effort_levels_a_model_doesnt_have() {
+        let m = models_from(&api());
+        let mut cfg = crate::config::Config::default();
+        assert!(effort_warnings(&cfg, &m).is_empty());
+        cfg.effort.insert("gpt-6.2".into(), "hihg".into());
+        cfg.effort.insert("gpt-6.2-sol".into(), "xhigh".into());
+        cfg.effort.insert("mystery".into(), "whatever".into());
+        cfg.stages
+            .models
+            .insert("research".into(), "gw/openai/gpt-6.2-sol".into());
+        cfg.stages.efforts.insert("research".into(), "max".into());
+        cfg.stages.efforts.insert("build".into(), "max".into());
+        cfg.opencode.model = "cloudflare-ai-gateway/openai/gpt-6.2-sol".into();
+        cfg.opencode.effort = "low".into();
+        let w = effort_warnings(&cfg, &m);
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(
+            w[0].contains("[effort] \"gpt-6.2\" = \"hihg\"")
+                && w[0].contains("none, low, high, xhigh"),
+            "{}",
+            w[0]
+        );
+        assert!(
+            w[1].contains("stages.efforts.research = \"max\""),
+            "{}",
+            w[1]
+        );
     }
 
     #[test]

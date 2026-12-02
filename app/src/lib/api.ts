@@ -273,7 +273,8 @@ export const api = {
   installCli: () => invoke<string>("install_cli"),
   cleanupNow: () => invoke<{ archived: [string, string][]; inbox_deleted: number; errors: string[] }>("cleanup_now"),
   configInfo: () => invoke<{ path: string; home: string; text: string; effective: string; self_improve: SelfImproveConfig }>("config_info"),
-  saveConfig: (text: string) => invoke<void>("save_config", { text }),
+  /** Returns effort levels the config sets that their model doesn't have (it's saved anyway). */
+  saveConfig: (text: string) => invoke<string[]>("save_config", { text }),
   remoteInfo: () => invoke<RemoteInfo>("remote_info"),
   reports: () => invoke<{ dir: string; files: ReportFile[] }>("reports"),
   reportSeen: (path: string) => invoke<void>("report_seen", { path }),

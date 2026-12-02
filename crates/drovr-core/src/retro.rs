@@ -37,6 +37,7 @@ pub const KINDS: &[&str] = &[
 /// change by hand.
 const KEYS: &[&str] = &[
     "stages.models.",
+    "stages.efforts.",
     "stages.order",
     "context.limit_tokens",
     "stages.build_checkpoint_usd",
@@ -1071,6 +1072,10 @@ mod tests {
 
     #[test]
     fn only_some_changes_are_allowed() {
+        assert!(check_change(
+            &json!({ "config": { "key": "stages.efforts.build", "value": "high" } })
+        )
+        .is_ok());
         assert!(
             check_change(&json!({ "config": { "key": "stages.models.build", "value": "m" } }))
                 .is_ok()

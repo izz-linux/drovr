@@ -1053,16 +1053,19 @@ fn toml_string(cfg: &drovr_core::Config) -> String {
         .unwrap_or_default()
 }
 
+/// Saves the config, returning effort levels it sets that their model
+/// doesn't have (saved anyway: the catalogue may be behind the CLI).
 #[tauri::command]
-async fn save_config(text: String) -> Res<()> {
+async fn save_config(text: String) -> Res<Vec<String>> {
     blocking(move |_| {
-        drovr_core::config::parse(&text)?;
+        let cfg = drovr_core::config::parse(&text)?;
         let path = config::config_path();
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
         std::fs::write(path, text)?;
-        Ok(())
+        let models = drovr_core::catalogue::cached(&config::home());
+        Ok(drovr_core::catalogue::effort_warnings(&cfg, &models))
     })
     .await
 }
