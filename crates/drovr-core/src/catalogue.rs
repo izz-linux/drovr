@@ -1,42 +1,69 @@
-//! Models' context windows from models.dev, the public catalogue OpenCode
-//! itself reads. drovr keeps only `provider/model → context` from it, in
-//! its data folder, and the app refreshes that once a day.
+//! Models from models.dev, the public catalogue OpenCode itself reads.
+//! drovr keeps only each model's context window and effort levels, by
+//! `provider/model`, in its data folder, and the app refreshes that once a
+//! day.
 
 use anyhow::{bail, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
 pub const URL: &str = "https://models.dev/api.json";
-pub const FILE: &str = "model-windows.json";
+pub const FILE: &str = "models.json";
 const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
-pub type Windows = BTreeMap<String, u64>;
+/// What drovr keeps of one model.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Model {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<u64>,
+    /// Its effort levels: None when the catalogue doesn't say, empty when
+    /// it doesn't reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub efforts: Option<Vec<String>>,
+}
 
-/// `provider/model → context` for every model that gives one.
-pub fn windows_from(api: &Value) -> Windows {
-    let mut out = Windows::new();
+pub type Models = BTreeMap<String, Model>;
+
+/// `provider/model` for every model with a window or a word on reasoning.
+pub fn models_from(api: &Value) -> Models {
+    let mut out = Models::new();
     for (provider, p) in api.as_object().into_iter().flatten() {
         for (id, m) in p["models"].as_object().into_iter().flatten() {
-            if let Some(ctx) = m["limit"]["context"].as_u64().filter(|c| *c > 0) {
-                out.insert(format!("{provider}/{id}"), ctx);
+            let context = m["limit"]["context"].as_u64().filter(|c| *c > 0);
+            let efforts = m["reasoning"].as_bool().map(|reasons| {
+                if !reasons {
+                    return vec![];
+                }
+                m["reasoning_options"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|o| o["type"] == "effort")
+                    .flat_map(|o| o["values"].as_array().cloned().unwrap_or_default())
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            });
+            if context.is_some() || efforts.is_some() {
+                out.insert(format!("{provider}/{id}"), Model { context, efforts });
             }
         }
     }
     out
 }
 
-/// A model's window by its full id (`gateway/maker/model`), else by its bare
-/// name, preferring the entry under the model's own maker.
-pub fn lookup(w: &Windows, model: &str) -> Option<u64> {
+/// A model by its full id (`gateway/maker/model`), else by its bare name,
+/// preferring the entry under the model's own maker.
+pub fn find<'a>(m: &'a Models, model: &str) -> Option<&'a Model> {
     // Claude Code's `[1m]` and OpenCode's `#variant` are the same model.
     let model = model.split(['[', '#']).next().unwrap_or("").trim();
     if model.is_empty() {
         return None;
     }
-    if let Some(v) = w.get(model) {
-        return Some(*v);
+    if let Some(v) = m.get(model) {
+        return Some(v);
     }
     let bare = model.rsplit('/').next().unwrap_or(model);
     let maker = |k: &str| {
@@ -52,17 +79,25 @@ pub fn lookup(w: &Windows, model: &str) -> Option<u64> {
             "meta",
         ]
         .into_iter()
-        .find(|m| k.starts_with(m))
+        .find(|mk| k.starts_with(mk))
     };
-    let mut hits: Vec<(&String, &u64)> = w
+    let mut hits: Vec<(&String, &Model)> = m
         .iter()
         .filter(|(k, _)| k.rsplit('/').next() == Some(bare))
         .collect();
     hits.sort_by_key(|(k, _)| maker(k).is_none());
-    hits.first().map(|(_, v)| **v)
+    hits.first().map(|(_, v)| *v)
 }
 
-pub fn read(dir: &Path) -> Windows {
+pub fn window(m: &Models, model: &str) -> Option<u64> {
+    find(m, model).and_then(|x| x.context)
+}
+
+pub fn efforts(m: &Models, model: &str) -> Option<Vec<String>> {
+    find(m, model).and_then(|x| x.efforts.clone())
+}
+
+pub fn read(dir: &Path) -> Models {
     std::fs::read_to_string(dir.join(FILE))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -71,10 +106,10 @@ pub fn read(dir: &Path) -> Windows {
 
 /// `read`, kept in memory until the file changes: the hook and the agent
 /// list ask on every step and every refresh.
-pub fn cached(dir: &Path) -> Windows {
+pub fn cached(dir: &Path) -> Models {
     use std::sync::Mutex;
     use std::time::SystemTime;
-    static CACHE: Mutex<Option<(std::path::PathBuf, Option<SystemTime>, Windows)>> =
+    static CACHE: Mutex<Option<(std::path::PathBuf, Option<SystemTime>, Models)>> =
         Mutex::new(None);
     let stamp = std::fs::metadata(dir.join(FILE))
         .and_then(|m| m.modified())
@@ -99,12 +134,12 @@ pub fn due(dir: &Path) -> bool {
         .is_none_or(|age| age > MAX_AGE)
 }
 
-/// Fetches the catalogue and saves its windows. A failed or empty fetch
+/// Fetches the catalogue and saves its models. A failed or empty fetch
 /// leaves the saved copy as it was.
 pub fn refresh_with(dir: &Path, fetch: impl FnOnce() -> Result<Value>) -> Result<usize> {
-    let w = windows_from(&fetch()?);
+    let w = models_from(&fetch()?);
     if w.is_empty() {
-        bail!("models.dev returned no context windows");
+        bail!("models.dev returned no models");
     }
     let tmp = dir.join(format!("{FILE}.tmp"));
     std::fs::write(&tmp, serde_json::to_vec(&w)?)?;
@@ -129,9 +164,14 @@ mod tests {
     fn api() -> serde_json::Value {
         json!({
             "cloudflare-ai-gateway": { "models": {
-                "openai/gpt-6.2-sol": { "limit": { "context": 1050000, "input": 922000, "output": 128000 } },
+                "openai/gpt-6.2-sol": { "limit": { "context": 1050000, "input": 922000, "output": 128000 },
+                    "reasoning": true,
+                    "reasoning_options": [{ "type": "toggle" }, { "type": "effort", "values": ["none", "low", "high", "xhigh"] }] },
+                "openai/gpt-4o": { "limit": { "context": 128000 }, "reasoning": false },
                 "anthropic/claude-opus-5.5": { "limit": { "context": 1000000, "output": 128000 } },
                 "cloudflare/auto": { "limit": {} },
+                "google/no-window": { "limit": {}, "reasoning": true,
+                    "reasoning_options": [{ "type": "effort", "values": ["low", "high"] }] },
             } },
             "anthropic": { "models": {
                 "claude-opus-5-5": { "limit": { "context": 1000000 } },
@@ -144,34 +184,59 @@ mod tests {
     }
 
     #[test]
-    fn keeps_each_models_context_by_provider_and_id() {
-        let w = windows_from(&api());
+    fn keeps_each_models_context_and_efforts_by_provider_and_id() {
+        let m = models_from(&api());
         assert_eq!(
-            w.get("cloudflare-ai-gateway/openai/gpt-6.2-sol"),
-            Some(&1_050_000)
+            m["cloudflare-ai-gateway/openai/gpt-6.2-sol"].context,
+            Some(1_050_000)
         );
-        assert_eq!(w.get("anthropic/claude-opus-5-5"), Some(&1_000_000));
-        assert!(!w.contains_key("cloudflare-ai-gateway/cloudflare/auto"));
-        assert_eq!(w.len(), 4);
+        assert_eq!(m["anthropic/claude-opus-5-5"].context, Some(1_000_000));
+        assert!(!m.contains_key("cloudflare-ai-gateway/cloudflare/auto"));
+        // Kept for its efforts though it has no window.
+        assert_eq!(m["cloudflare-ai-gateway/google/no-window"].context, None);
+        assert_eq!(m.len(), 6);
+    }
+
+    #[test]
+    fn a_models_efforts_are_its_own_levels() {
+        let m = models_from(&api());
+        let levels = |s: &[&str]| Some(s.iter().map(|l| l.to_string()).collect::<Vec<_>>());
+        assert_eq!(
+            efforts(&m, "cloudflare-ai-gateway/openai/gpt-6.2-sol"),
+            levels(&["none", "low", "high", "xhigh"])
+        );
+        assert_eq!(
+            efforts(&m, "gpt-6.2-sol#high"),
+            levels(&["none", "low", "high", "xhigh"])
+        );
+        // No reasoning: no levels to pick.
+        assert_eq!(
+            efforts(&m, "cloudflare-ai-gateway/openai/gpt-4o"),
+            Some(vec![])
+        );
+        // Not said: unknown.
+        assert_eq!(efforts(&m, "claude-opus-5-5"), None);
+        assert_eq!(efforts(&m, "mystery"), None);
     }
 
     #[test]
     fn finds_a_model_by_its_full_id_or_its_bare_name() {
-        let w = windows_from(&api());
+        let m = models_from(&api());
         assert_eq!(
-            lookup(&w, "cloudflare-ai-gateway/openai/gpt-6.2-sol"),
+            window(&m, "cloudflare-ai-gateway/openai/gpt-6.2-sol"),
             Some(1_050_000)
         );
         // Claude Code's ids have no provider: the model's maker wins.
-        assert_eq!(lookup(&w, "claude-opus-5-5"), Some(1_000_000));
-        assert_eq!(lookup(&w, "claude-opus-5-5[1m]"), Some(1_000_000));
+        assert_eq!(window(&m, "claude-opus-5-5"), Some(1_000_000));
+        assert_eq!(window(&m, "claude-opus-5-5[1m]"), Some(1_000_000));
         assert_eq!(
-            lookup(&w, "cloudflare-ai-gateway/openai/gpt-6.2-sol#xhigh"),
+            window(&m, "cloudflare-ai-gateway/openai/gpt-6.2-sol#xhigh"),
             Some(1_050_000)
         );
-        assert_eq!(lookup(&w, "cloudflare-ai-gateway/openai/mystery"), None);
-        assert_eq!(lookup(&w, "mystery"), None);
-        assert_eq!(lookup(&w, ""), None);
+        assert_eq!(window(&m, "cloudflare-ai-gateway/google/no-window"), None);
+        assert_eq!(window(&m, "cloudflare-ai-gateway/openai/mystery"), None);
+        assert_eq!(window(&m, "mystery"), None);
+        assert_eq!(window(&m, ""), None);
     }
 
     fn temp() -> std::path::PathBuf {
@@ -181,20 +246,20 @@ mod tests {
     }
 
     #[test]
-    fn a_refresh_writes_the_windows_and_a_failed_one_keeps_them() {
+    fn a_refresh_writes_the_models_and_a_failed_one_keeps_them() {
         let dir = temp();
         assert!(due(&dir));
-        assert_eq!(refresh_with(&dir, || Ok(api())).unwrap(), 4);
+        assert_eq!(refresh_with(&dir, || Ok(api())).unwrap(), 6);
         assert!(!due(&dir));
         assert_eq!(
-            read(&dir).get("anthropic/claude-opus-5-5"),
-            Some(&1_000_000)
+            window(&read(&dir), "anthropic/claude-opus-5-5"),
+            Some(1_000_000)
         );
         assert!(refresh_with(&dir, || anyhow::bail!("offline")).is_err());
-        assert_eq!(read(&dir).len(), 4);
+        assert_eq!(read(&dir).len(), 6);
         // An empty catalogue doesn't replace a good one.
         assert!(refresh_with(&dir, || Ok(json!({}))).is_err());
-        assert_eq!(read(&dir).len(), 4);
+        assert_eq!(read(&dir).len(), 6);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
