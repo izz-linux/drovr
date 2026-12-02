@@ -39,7 +39,10 @@ CREATE TABLE IF NOT EXISTS agents (
     created REAL NOT NULL,
     updated REAL NOT NULL,
     stage TEXT NOT NULL DEFAULT '',
-    model TEXT NOT NULL DEFAULT ''
+    model TEXT NOT NULL DEFAULT '',
+    context_tokens INTEGER NOT NULL DEFAULT 0,
+    context_window INTEGER NOT NULL DEFAULT 0,
+    context_baseline INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -224,6 +227,12 @@ pub struct Agent {
     pub stage: String,
     /// The model it runs on; empty for the harness's configured default.
     pub model: String,
+    /// The context its session carried last time drovr looked, in tokens.
+    pub context_tokens: i64,
+    /// Its model's context window, in tokens; 0 when unknown.
+    pub context_window: i64,
+    /// The context its current session started with, in tokens.
+    pub context_baseline: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -369,6 +378,9 @@ fn agent_row(r: &Row) -> rusqlite::Result<Agent> {
         updated: r.get("updated")?,
         stage: r.get("stage")?,
         model: r.get("model")?,
+        context_tokens: r.get("context_tokens")?,
+        context_window: r.get("context_window")?,
+        context_baseline: r.get("context_baseline")?,
     })
 }
 
@@ -470,6 +482,19 @@ impl Store {
             if !has {
                 db.execute_batch(&format!(
                     "ALTER TABLE agents ADD COLUMN {column} TEXT NOT NULL DEFAULT ''"
+                ))?;
+            }
+        }
+        // Databases from before drovr kept each agent's context.
+        for column in ["context_tokens", "context_window", "context_baseline"] {
+            let has = db
+                .prepare(&format!(
+                    "SELECT 1 FROM pragma_table_info('agents') WHERE name = '{column}'"
+                ))?
+                .exists([])?;
+            if !has {
+                db.execute_batch(&format!(
+                    "ALTER TABLE agents ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"
                 ))?;
             }
         }
@@ -616,6 +641,29 @@ impl Store {
         self.db.execute(
             &format!("UPDATE agents SET {column} = ?1, updated = ?2 WHERE name = ?3"),
             params![value, now(), name],
+        )?;
+        Ok(())
+    }
+
+    /// The context an agent's session carries now, and its model's window
+    /// when known (None keeps the one stored). The first figure of a session
+    /// is its starting point.
+    pub fn set_context(&self, name: &str, tokens: u64, window: Option<u64>) -> Result<()> {
+        self.db.execute(
+            "UPDATE agents SET context_tokens = ?1, \
+             context_window = COALESCE(?2, context_window), \
+             context_baseline = CASE WHEN context_baseline = 0 THEN ?1 ELSE context_baseline END \
+             WHERE name = ?3",
+            params![tokens as i64, window.map(|w| w as i64), name],
+        )?;
+        Ok(())
+    }
+
+    /// A fresh session: no context yet.
+    pub fn reset_context(&self, name: &str) -> Result<()> {
+        self.db.execute(
+            "UPDATE agents SET context_tokens = 0, context_window = 0, context_baseline = 0 WHERE name = ?1",
+            params![name],
         )?;
         Ok(())
     }
@@ -1355,6 +1403,67 @@ mod tests {
         let (a, b) = (st.item(a).unwrap().unwrap(), st.item(b).unwrap().unwrap());
         assert_eq!((a.title.as_str(), a.body.as_str()), ("t2", "b2"));
         assert_eq!((b.title.as_str(), b.body.as_str()), ("t", "b"));
+    }
+
+    fn temp_store(name: &str) -> (Store, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("drovr-{name}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        (Store::open(&dir.join("t.db")).unwrap(), dir)
+    }
+
+    #[test]
+    fn a_database_from_before_context_gets_its_columns() {
+        let dir = std::env::temp_dir().join(format!("drovr-old-ctx-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.db");
+        {
+            let db = rusqlite::Connection::open(&path).unwrap();
+            db.execute_batch(
+                "CREATE TABLE agents (name TEXT PRIMARY KEY, group_name TEXT NOT NULL DEFAULT '', \
+                 role TEXT NOT NULL DEFAULT 'solo', backend TEXT NOT NULL DEFAULT 'headless', \
+                 harness TEXT NOT NULL DEFAULT 'claude', run_state TEXT NOT NULL DEFAULT 'idle', \
+                 status TEXT NOT NULL DEFAULT '', cwd TEXT NOT NULL DEFAULT '', session_id TEXT NOT NULL DEFAULT '', \
+                 pane TEXT NOT NULL DEFAULT '', ticket TEXT NOT NULL DEFAULT '', task TEXT NOT NULL DEFAULT '', \
+                 pid INTEGER NOT NULL DEFAULT 0, runs INTEGER NOT NULL DEFAULT 0, cost_usd REAL NOT NULL DEFAULT 0, \
+                 created REAL NOT NULL, updated REAL NOT NULL, stage TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT ''); \
+                 INSERT INTO agents (name, created, updated) VALUES ('old', 0, 0);",
+            )
+            .unwrap();
+        }
+        let st = Store::open(&path).unwrap();
+        let a = st.agent("old").unwrap().unwrap();
+        assert_eq!(
+            (a.context_tokens, a.context_window, a.context_baseline),
+            (0, 0, 0)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn context_keeps_the_sessions_starting_point_until_reset() {
+        let (st, dir) = temp_store("ctx");
+        st.add_agent(&Agent {
+            name: "api".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        st.set_context("api", 40_000, Some(1_000_000)).unwrap();
+        st.set_context("api", 90_000, None).unwrap();
+        let a = st.agent("api").unwrap().unwrap();
+        assert_eq!(
+            (a.context_tokens, a.context_window, a.context_baseline),
+            (90_000, 1_000_000, 40_000)
+        );
+        st.reset_context("api").unwrap();
+        let a = st.agent("api").unwrap().unwrap();
+        assert_eq!(
+            (a.context_tokens, a.context_window, a.context_baseline),
+            (0, 0, 0)
+        );
+        st.set_context("api", 12_000, Some(200_000)).unwrap();
+        let a = st.agent("api").unwrap().unwrap();
+        assert_eq!((a.context_tokens, a.context_baseline), (12_000, 12_000));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

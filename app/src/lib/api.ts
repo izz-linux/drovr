@@ -9,6 +9,12 @@ export type Agent = {
   stage: string;
   /** The model it runs on; empty for the configured default. */
   model: string;
+  /** The context its session carries, in tokens, as of the last turn or step. */
+  context_tokens: number;
+  /** Its model's context window in tokens; 0 when unknown. */
+  context_window: number;
+  /** The context its current session started with. */
+  context_baseline: number;
   /** Your messages it hasn't read yet. */
   queued: Message[];
   /** The releases it waits for (wait_for_release, drovr wait). */

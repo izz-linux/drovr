@@ -312,6 +312,7 @@ impl Engine {
             return Ok(None);
         }
         let _ = std::fs::remove_file(dir.join("resumed"));
+        self.store.reset_context(&agent.name)?;
         let id = if crate::harness::of(agent).picks_session_id() {
             uuid::Uuid::new_v4().to_string()
         } else {

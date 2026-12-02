@@ -87,6 +87,9 @@ impl Harness for Claude {
             context_tokens: tokens("input_tokens")
                 + tokens("cache_creation_input_tokens")
                 + tokens("cache_read_input_tokens"),
+            context_window: status["context_window"]["context_window_size"]
+                .as_u64()
+                .filter(|w| *w > 0),
             model: status["model"]["id"].as_str().unwrap_or("").to_string(),
         })
     }
@@ -522,6 +525,7 @@ mod tests {
                     session: "s1".into(),
                     total_cost_usd: 0.0,
                     context_tokens: 0,
+                    context_window: None,
                     model: "claude-haiku-5-5".into(),
                 }),
             ),
@@ -531,7 +535,18 @@ mod tests {
                     session: "s1".into(),
                     total_cost_usd: 0.25,
                     context_tokens: 44738,
+                    context_window: None,
                     model: "claude-haiku-5-5".into(),
+                }),
+            ),
+            (
+                r#"{"session_id":"s1","cost":{"total_cost_usd":0.25},"model":{"id":"claude-opus-5-5"},"context_window":{"context_window_size":1000000,"current_usage":{"input_tokens":10}}}"#,
+                Some(Live {
+                    session: "s1".into(),
+                    total_cost_usd: 0.25,
+                    context_tokens: 10,
+                    context_window: Some(1_000_000),
+                    model: "claude-opus-5-5".into(),
                 }),
             ),
             (r#"{"session_id":"s1"}"#, None),

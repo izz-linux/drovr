@@ -1545,6 +1545,27 @@ impl Engine {
         Ok((env, true))
     }
 
+    /// Keep the context an agent's session carries now. A sharp drop within
+    /// the same session means its CLI compacted it.
+    pub fn note_context(
+        &self,
+        agent: &Agent,
+        tokens: u64,
+        reported_window: Option<u64>,
+    ) -> Result<()> {
+        let model = harness::model_of(harness::of(agent), agent, &self.cfg);
+        let window = crate::context::window_for(&self.cfg, &model, reported_window);
+        let before = agent.context_tokens.max(0) as u64;
+        if before > 0 && tokens < before / 2 {
+            self.record(
+                &agent.name,
+                "compacted",
+                json!({ "from": before, "to": tokens }),
+            );
+        }
+        self.store.set_context(&agent.name, tokens, window)
+    }
+
     /// Called by the run wrapper when a headless run exits.
     pub fn finished(&self, name: &str) -> Result<()> {
         let agent = self.agent(name)?;
@@ -1617,9 +1638,18 @@ impl Engine {
                 end["total_cost_usd"] = json!(total);
             }
         }
+        let context = end["context_tokens"]
+            .as_u64()
+            .or_else(|| harness::of(&agent).context_tokens(log.as_deref().unwrap_or("")));
+        if let Some(tokens) = context {
+            self.note_context(&agent, tokens, None)?;
+        }
+        let stored = self.agent(name)?;
         let event = json!({
             "run": agent.runs,
             "state": next,
+            "context_tokens": context,
+            "context_window": (stored.context_window > 0).then_some(stored.context_window),
             "exit": exit,
             "cost_usd": (total - agent.cost_usd).max(0.0),
             "duration_ms": end["duration_ms"],
@@ -2869,6 +2899,19 @@ Plan the work, spawn workers with spawn_worker (or coordinate the agents already
                     .then(|| harness.session_live(&self.cfg, &agent.session_id))
                     .flatten()
             });
+        // Only the agent's current session: a stale status line from the one
+        // before a checkpoint would undo the fresh start.
+        let current = |l: &&harness::Live| {
+            l.context_tokens > 0 && (l.session.is_empty() || l.session == agent.session_id)
+        };
+        if let Some(live) = live.as_ref().filter(current) {
+            if live.context_tokens != agent.context_tokens.max(0) as u64 {
+                let window = live
+                    .context_window
+                    .or_else(|| crate::context::window_for(&self.cfg, &live.model, None));
+                self.note_context(&agent, live.context_tokens, window)?;
+            }
+        }
         if let Some(live) = &live {
             // A lower total means a new count (a new or forked session).
             let added = if live.session == run.session && live.total_cost_usd >= run.total {
@@ -2925,6 +2968,8 @@ Plan the work, spawn workers with spawn_worker (or coordinate the agents already
             "turns": null,
             "tokens": null,
             "models": model.filter(|m| !m.is_empty()).map(|m| vec![m]),
+            "context_tokens": live.as_ref().map(|l| l.context_tokens),
+            "context_window": live.as_ref().and_then(|l| l.context_window),
         });
         self.log_spend(agent, n, live.is_some(), &event);
         self.record(&agent.name, "run_end", event);
@@ -4921,6 +4966,19 @@ esac
     }
 
     #[test]
+    fn a_herdr_agents_context_follows_its_current_session_only() {
+        let (engine, name, _) = engine_with_herdr_agent("ctx", |_| {});
+        // The session before a checkpoint, still in the status line.
+        status_line(&name, "old", 1.0);
+        engine.herdr_track_cost(&name).unwrap();
+        assert_eq!(engine.agent(&name).unwrap().context_tokens, 0);
+        status_line(&name, "s1", 1.0);
+        engine.herdr_track_cost(&name).unwrap();
+        let a = engine.agent(&name).unwrap();
+        assert_eq!((a.context_tokens, a.context_window), (1000, 200_000));
+    }
+
+    #[test]
     fn a_herdr_run_is_recorded_with_its_cost_and_model() {
         let (engine, name, dir) = engine_with_herdr_agent("record", |_| {});
         status_line(&name, "s1", 1.0);
@@ -5036,6 +5094,87 @@ esac
         assert!(calls.contains("pane close w1:p1"), "{calls}");
         assert!(calls.contains("--session-id"), "{calls}");
         assert!(calls.contains("agent prompt w1:p2"), "{calls}");
+    }
+
+    fn context_engine(case: &str, model: &str) -> (Engine, String, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("drovr-ctx-{case}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = Config::default();
+        cfg.workflow.enabled = true;
+        cfg.reports.dir = dir.join("plans").display().to_string();
+        let engine = Engine::with(Store::open(&dir.join("t.db")).unwrap(), cfg, "drovr".into());
+        let name = format!("ctx-{case}-{}", std::process::id());
+        engine
+            .store
+            .add_agent(&Agent {
+                name: name.clone(),
+                role: "solo".into(),
+                backend: "headless".into(),
+                harness: "claude".into(),
+                run_state: "idle".into(),
+                ticket: "SRE-1".into(),
+                model: model.into(),
+                ..Agent::default()
+            })
+            .unwrap();
+        (engine, name, dir)
+    }
+
+    #[test]
+    fn a_headless_run_end_records_the_context() {
+        let (engine, name, dir) = context_engine("end", "claude-opus-5-5");
+        let runs = engine.agent_dir(&name).join("runs");
+        let log = [
+            json!({ "type": "assistant", "message": { "usage": { "input_tokens": 2, "cache_read_input_tokens": 22487, "cache_creation_input_tokens": 22249 } } }),
+            json!({ "type": "result", "session_id": "s", "total_cost_usd": 0.5 }),
+        ]
+        .map(|v| v.to_string())
+        .join("\n");
+        std::fs::write(runs.join("1.jsonl"), log).unwrap();
+        std::fs::write(runs.join("1.exit"), "0").unwrap();
+        assert_eq!(engine.store.claim_run(&name).unwrap(), Some(1));
+        engine.finished(&name).unwrap();
+        let a = engine.agent(&name).unwrap();
+        assert_eq!((a.context_tokens, a.context_window), (44_738, 1_000_000));
+        let end = ledger::timeline(&engine.cfg, "SRE-1")
+            .into_iter()
+            .find(|e| e["kind"] == "run_end")
+            .unwrap();
+        assert_eq!(end["context_tokens"], 44_738);
+        assert_eq!(end["context_window"], 1_000_000);
+        let _ = std::fs::remove_dir_all(engine.agent_dir(&name));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_sharp_drop_in_context_is_recorded_as_compacted() {
+        let (engine, name, dir) = context_engine("compact", "claude-opus-5-5");
+        let compacted = |e: &Engine| {
+            ledger::timeline(&e.cfg, "SRE-1")
+                .into_iter()
+                .filter(|e| e["kind"] == "compacted")
+                .collect::<Vec<_>>()
+        };
+        engine
+            .note_context(&engine.agent(&name).unwrap(), 100_000, None)
+            .unwrap();
+        engine
+            .note_context(&engine.agent(&name).unwrap(), 30_000, None)
+            .unwrap();
+        let got = compacted(&engine);
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            (got[0]["from"].clone(), got[0]["to"].clone()),
+            (json!(100_000), json!(30_000))
+        );
+        // A fresh session starts from nothing: no compaction to report.
+        engine.store.reset_context(&name).unwrap();
+        engine
+            .note_context(&engine.agent(&name).unwrap(), 30_000, None)
+            .unwrap();
+        assert_eq!(compacted(&engine).len(), 1);
+        let _ = std::fs::remove_dir_all(engine.agent_dir(&name));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

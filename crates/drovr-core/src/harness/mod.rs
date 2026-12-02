@@ -325,6 +325,8 @@ pub struct Live {
     pub session: String,
     pub total_cost_usd: f64,
     pub context_tokens: u64,
+    /// The model's context window, when the CLI says.
+    pub context_window: Option<u64>,
     pub model: String,
 }
 
