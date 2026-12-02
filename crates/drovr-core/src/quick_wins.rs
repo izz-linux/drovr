@@ -622,13 +622,15 @@ fn start_group(engine: &Engine, w: &Win, name: &str, task: &str, notes: &str) ->
         lead: false,
         ..NewGroup::default()
     })?;
-    let started = engine.lead_spec(name, task, "", "", "").and_then(|spec| {
-        engine.start_agent(NewAgent {
-            create_ticket: true,
-            ticket_notes: notes.into(),
-            ..spec
-        })
-    });
+    let started = engine
+        .lead_spec(name, task, "", "", "", "")
+        .and_then(|spec| {
+            engine.start_agent(NewAgent {
+                create_ticket: true,
+                ticket_notes: notes.into(),
+                ..spec
+            })
+        });
     match started {
         Ok(lead) => Ok(lead.name),
         Err(e) => {

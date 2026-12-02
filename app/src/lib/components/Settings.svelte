@@ -90,7 +90,9 @@
   const dirty = $derived(!!info && text !== (info.text || ""));
 
   async function save() {
-    const ok = await act(async () => { await api.saveConfig(text); return true; }, "Saved. New agents and lookups use it immediately.");
+    let warnings: string[] = [];
+    const ok = await act(async () => { warnings = await api.saveConfig(text); return true; }, "Saved. New agents and lookups use it immediately.");
+    if (ok && warnings.length) toast(`Saved, but check these effort levels:\n${warnings.join("\n")}`);
     // The window's own settings (cost warning, the ticket workflow) too.
     if (ok) api.defaults().then((d) => { app.you = d.your_name; app.defaults = d; }).catch(() => {});
     // Show what the saved file now resolves to.

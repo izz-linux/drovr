@@ -22,6 +22,13 @@ export type Agent = {
   restart_pending: boolean;
   /** Its current session started over the warning line (a big prompt or checkpoint). */
   context_started_high: boolean;
+  /** The effort picked for it (or its stage's or job's); empty for the default. */
+  effort: string;
+  /** The effort it runs at, and where that comes from; empty for its CLI's own. */
+  run_effort: string;
+  effort_source: "agent" | "effort" | "cli" | "model" | "";
+  /** Why its CLI can't take that effort, if it can't. */
+  effort_skipped: string | null;
   /** Your messages it hasn't read yet. */
   queued: Message[];
   /** The releases it waits for (wait_for_release, drovr wait). */
@@ -59,7 +66,7 @@ export type Group = {
   /** Created with the ticket workflow on: its lead runs the ticket in stages. */
   workflow: boolean;
 };
-export type NewGroup = { name: string; goal: string; ticket: string; cwd: string; backend: string; harness: string; plans_dir: string; lead: boolean; model?: string };
+export type NewGroup = { name: string; goal: string; ticket: string; cwd: string; backend: string; harness: string; plans_dir: string; lead: boolean; model?: string; effort?: string };
 export type Defaults = {
   cwd: string; backend: string; harness: string; model: string; codex_model: string; opencode_model: string; permission_mode: string; worktrees: boolean; plans_dir: string; your_name: string;
   notify: boolean; cost_warning_usd: number; copy_on_select: boolean;
@@ -182,7 +189,11 @@ export type NewAgent = {
   ticket_notes?: string;
   /** The model to run on; empty for the configured default. */
   model?: string;
+  /** The effort to run at; empty for the stage's, the model's or the CLI's. */
+  effort?: string;
 };
+/** What a new agent's Effort picker offers: the model's levels (empty: it doesn't reason; null: unknown, type one), and what Default means. */
+export type EffortChoices = { levels: string[] | null; default: string; source: "agent" | "effort" | "cli" | "" };
 export type ClaudeSession = { id: string; cwd: string; first_prompt: string; modified: number };
 
 export interface CliStatus { installed: boolean; target: string; points_to: string | null; on_path: string | null; shadowed: boolean }
@@ -196,6 +207,7 @@ export const api = {
   newAgent: (spec: NewAgent) => invoke<Agent>("new_agent", { spec }),
   createGroup: (spec: NewGroup) => invoke<Agent | null>("create_group", { spec }),
   addLead: (group: string, goal: string, backend: string, harness = "") => invoke<Agent>("add_lead", { group, goal, backend, harness }),
+  effortChoices: (harness: string, model: string, stage = "") => invoke<EffortChoices>("effort_choices", { harness, model, stage }),
   defaults: () => invoke<Defaults>("defaults"),
   /** Recent saved sessions of a harness (claude or opencode). */
   sessions: (harness: string) => invoke<ClaudeSession[]>("sessions", { harness }),
@@ -243,8 +255,8 @@ export const api = {
   send: (to: string, group: string, body: string) => invoke<void>("send_message", { to, group, body }),
   jiraSearch: (query: string) => invoke<Ticket[]>("jira_search", { query }),
   jiraGet: (key: string) => invoke<Ticket>("jira_get", { key }),
-  dispatch: (ticket: Ticket, mode: string, name: string, cwd: string, backend: string, harness: string, notes: string, group = "", target = "", model = "") =>
-    invoke<Agent>("dispatch_ticket", { ticket, mode, name, cwd, backend, harness, notes, group, target, model }),
+  dispatch: (ticket: Ticket, mode: string, name: string, cwd: string, backend: string, harness: string, notes: string, group = "", target = "", model = "", effort = "") =>
+    invoke<Agent>("dispatch_ticket", { ticket, mode, name, cwd, backend, harness, notes, group, target, model, effort }),
   confluenceSearch: (query: string) => invoke<Page[]>("confluence_search", { query }),
   confluenceGet: (id: string) => invoke<Page>("confluence_get", { id }),
   cancelLookups: () => invoke<number>("cancel_lookups"),
@@ -261,7 +273,8 @@ export const api = {
   installCli: () => invoke<string>("install_cli"),
   cleanupNow: () => invoke<{ archived: [string, string][]; inbox_deleted: number; errors: string[] }>("cleanup_now"),
   configInfo: () => invoke<{ path: string; home: string; text: string; effective: string; self_improve: SelfImproveConfig }>("config_info"),
-  saveConfig: (text: string) => invoke<void>("save_config", { text }),
+  /** Returns effort levels the config sets that their model doesn't have (it's saved anyway). */
+  saveConfig: (text: string) => invoke<string[]>("save_config", { text }),
   remoteInfo: () => invoke<RemoteInfo>("remote_info"),
   reports: () => invoke<{ dir: string; files: ReportFile[] }>("reports"),
   reportSeen: (path: string) => invoke<void>("report_seen", { path }),

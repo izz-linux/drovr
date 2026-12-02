@@ -342,6 +342,9 @@
         </div>
         <div class="meta muted">
           <span>{current.role}{current.stage ? ` · ${current.stage} stage` : ""}{current.model ? ` · ${current.model}` : ""}</span>
+          {#if current.run_effort}<span class="pill" class:ctx-warn={!!current.effort_skipped}
+            title={current.effort_skipped ?? `Effort ${current.run_effort}, from ${({ agent: "its own pick, stage or job", effort: "[effort] for its model", cli: "its CLI's setting", model: "the variant in its model name" } as Record<string, string>)[current.effort_source] ?? current.effort_source}`}
+            >effort {current.run_effort}{current.effort_skipped ? " (skipped)" : ""}</span>{/if}
           <span>{current.harness === "codex" ? "Codex · " : current.harness === "opencode" ? "OpenCode · " : ""}{current.backend}{current.pane ? ` · ${current.pane}` : ""}</span>
           {#if current.ticket}<span>{current.ticket}</span>{/if}
           <span title={current.cwd}>{current.cwd.replace(/^.*\/(.+\/.+)$/, "…/$1")}</span>

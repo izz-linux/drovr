@@ -172,7 +172,7 @@ The Agents view shows each agent's output as it runs: text, tool calls with thei
 - **Jira ticket:** the ticket the agent's work tracks. Or check **Create a Jira ticket for this**, with optional notes ("a bug, assigned to me, in the current sprint"): the agent first writes a ticket for its task, following `jira.ticket_skill` if set, and creates it. Its create command comes to the Inbox for you to allow like any other. It then calls `set_ticket`, and the new key becomes its ticket (and its group's, when it leads a group without one).
 - **Group:** putting the agent in a group means it coordinates with the group's other agents. Its prompt files and reports then come from the group's plans folder.
 - **Run with:** Claude Code, OpenCode (when `opencode` is installed), or Codex (experimental, when `codex` is installed). See [Harnesses](#harnesses-claude-code-opencode-and-codex).
-- **Model:** the model this agent runs on, e.g. `claude-opus-5-5`. Empty uses the default (`defaults.model`, `opencode.model` for OpenCode, or `codex.model` for Codex), shown as the placeholder. OpenCode models are `provider/model`, e.g. `anthropic/claude-sonnet-5-5`. **New group** with a lead and **Dispatch** have the same box, as **Lead's model** when they start a group: it sets the lead's model. Workers that start without asking run on it too; workers you approve in the Inbox and stage agents get their own defaults, which you can change there.
+- **Model:** the model this agent runs on, e.g. `claude-opus-5-5`. Empty uses the default (`defaults.model`, `opencode.model` for OpenCode, or `codex.model` for Codex), shown as the placeholder. OpenCode models are `provider/model`, e.g. `anthropic/claude-sonnet-5-5`. **Effort**, beside it, lists that model's own levels (from models.dev); its first choice, **Default**, says what the config gives and from where. See [Effort](#effort). **New group** with a lead and **Dispatch** have the same box, as **Lead's model** when they start a group: it sets the lead's model. Workers that start without asking run on it too; workers you approve in the Inbox and stage agents get their own defaults, which you can change there.
 - **Closing the dialog:** once you've typed a task, Esc or a click outside asks first: do it again within a few seconds to discard the typing. **Cancel** and **✕** close it straight away.
 
 ### Starting from an existing Claude Code session
@@ -298,11 +298,24 @@ drovr records what each run cost, in its database (`drovr.db` in its state folde
 - **Models go by one name,** however the run was started (`opus`, or a gateway's path in OpenCode); the name it was started with is kept too.
 - **Earlier runs** are added once, from the tickets' records, the first time the app runs with the log. Records don't say whether a zero cost was reported, so those count as unknown.
 
+### Effort
+
+Each agent can run at a chosen effort: how hard its model thinks. You pick it from the model's own levels when you start the agent (**Effort** in New agent, New group, Dispatch, and beside the model when you approve a worker in the Inbox), or set it in the config. The most specific setting wins:
+
+1. The agent's own pick, or its stage's (`stages.efforts.<stage>`), or its job's (`retro.effort`, `self_improve.effort`).
+2. Its model's, from `[effort]` by prefix of the model id.
+3. Its CLI's: `defaults.effort` (Claude Code), `opencode.effort`, `codex.effort`.
+4. None: the CLI's own default, as before.
+
+How each CLI takes it: Claude Code `--effort <level>`; Codex `-c model_reasoning_effort=<level>`; OpenCode as the model's variant, `-m provider/model#<level>` (in herdr, the same value as the `model` in the pane's `opencode.json`). An OpenCode agent with no model set in drovr has nothing to attach a variant to, so its effort is skipped, and its header says so. A model you write with its variant already (`…/gpt-6.2-sol#high`) is left as it is, and counts as the same model for context and Insights.
+
+The levels come from [models.dev](https://models.dev)'s `reasoning_options`, in the same daily download as the context windows (`models.json`). A model that doesn't reason shows no Effort choice; one the catalogue doesn't know, or that reasons without listing levels, takes Claude Code's levels for Claude agents and a typed level otherwise. A model you write with its own variant (`#low`) runs at that one, and the header says so; a self-improvement builder runs only at `self_improve.effort`. drovr doesn't check levels when it passes them: a CLI that rejects one says so in the agent's output. Saving the config in **Settings** warns about levels a model doesn't have. The agent's header shows the effort it runs at (`effort high`).
+
 ### Context budget
 
 Every step of a turn sends the agent's whole session to the model again, so an agent carrying 400k tokens of context pays for about 400k tokens on each tool call. drovr keeps each agent under a budget and has it continue in a fresh session before it gets there.
 
-- **The budget** is `context.limit_percent` (60) of the model's context window or `context.limit_tokens` (150,000), whichever is lower; `0` turns either off. The window comes from the CLI when it reports one (Claude Code's status line and each run's result), then from your `context.windows`, then from [models.dev](https://models.dev), the public model catalogue OpenCode itself uses. The app downloads that catalogue once a day (a plain download that sends nothing about you or your agents), keeps each model's context window in `model-windows.json` in its data folder, and keeps using the last copy when it's offline. Models are found by their full id, such as `cloudflare-ai-gateway/openai/gpt-6.2-sol`, or by bare name; an OpenCode `#variant` on the end (its effort, `…/gpt-6.2-sol#high`) is ignored, here and in Insights. A model with no known window uses only `context.limit_tokens`.
+- **The budget** is `context.limit_percent` (60) of the model's context window or `context.limit_tokens` (150,000), whichever is lower; `0` turns either off. The window comes from the CLI when it reports one (Claude Code's status line and each run's result), then from your `context.windows`, then from [models.dev](https://models.dev), the public model catalogue OpenCode itself uses. The app downloads that catalogue once a day (a plain download that sends nothing about you or your agents), keeps each model's context window and effort levels in `models.json` in its data folder, and keeps using the last copy when it's offline. Models are found by their full id, such as `cloudflare-ai-gateway/openai/gpt-6.2-sol`, or by bare name; an OpenCode `#variant` on the end (its effort, `…/gpt-6.2-sol#high`) is ignored, here and in Insights. A model with no known window uses only `context.limit_tokens`.
 - **Per stage:** a ticket stage can have its own `limit_percent`, `limit_tokens` and `warn_at_percent_of_limit` under `[context.stages.<stage>]`. What it leaves out comes from `[context]`, and agents with no stage (most workers and builders, leads, solo agents) use `[context]`. Setting both limits to `0` means agents in that stage are never warned or asked to checkpoint, and aren't told about a budget. Their context still shows, and **Checkpoint & restart** still works.
 - **Agents know it.** Each agent's instructions give its limit and where it'll be warned, and ask it to checkpoint at a natural boundary (after a commit, a review round, a finished subtask) once it's past about half.
 - **Warned mid-turn (Claude Code).** After every tool call, a `PostToolUse` hook (`drovr hook context`) reads the session's context. Past `context.warn_at_percent_of_limit` (80%) of the limit, the agent is told once to finish its step and checkpoint; past the limit, it's told on every step to checkpoint now. The hook never blocks a tool call: it gives up after 2 seconds (a locked database, say), and anything wrong goes to its stderr. It goes quiet once the agent has written its checkpoint. A `--settings` in `claude.extra_args`, or `disableAllHooks` in your Claude Code settings, can switch it off; self-improvement builders don't get it. OpenCode and Codex have no such hook in drovr, so they're checked only when a run ends.
@@ -801,6 +814,7 @@ drovr reads `~/.config/drovr/config.toml`. Every key is optional, and [`config.e
 | `defaults.copy_on_select` | `true` | Selecting text in an agent's output copies it (`terminal.copy_on_select` covers the terminal) |
 | `defaults.cwd` | home folder | Where new agents start when you don't give a directory |
 | `defaults.model` | your Claude Code default | Model for agents |
+| `defaults.effort` | `""` | Claude Code's `--effort` for its agents; empty for its own default. See [Effort](#effort) |
 | `defaults.permission_mode` | `"acceptEdits"` | Claude Code permission mode for agents; OpenCode agents follow it too |
 | `defaults.worktrees` | `false` | Give each agent its own `git worktree` on a `drovr/<name>` branch. Only when the working directory is a git repo; an agent started above your repos makes its own. A retro's agent always works in its retro's folder. |
 | `defaults.auto_wake` | `true` | Re-prompt idle agents when a message or answer arrives |
@@ -811,6 +825,7 @@ drovr reads `~/.config/drovr/config.toml`. Every key is optional, and [`config.e
 | `defaults.your_name` | `""` | What agents call you: "Notes from Izz", "Izz answered #3", and the tool they ask you with, `ask_izz`. Their tool descriptions and instructions use the name instead of "the human". Empty, it's "the human" and `ask_human`, so a config you share names nobody. Agents that learned the tool under an earlier name can still call it. |
 | `claude.command`, `claude.extra_args` | `"claude"`, `[]` | How agents are launched |
 | `opencode.command`, `opencode.model`, `opencode.agent`, `opencode.extra_args` | `"opencode"`, `""`, `""`, `[]` | How OpenCode agents are launched (OpenCode 2); the model is `provider/model`, and empty ones are OpenCode's defaults. `extra_args` go to headless runs only |
+| `opencode.effort`, `codex.effort` | `""` | Those CLIs' effort for their agents: OpenCode's as the model's variant (`model#variant`), Codex's as `model_reasoning_effort` |
 | `codex.command`, `codex.model`, `codex.sandbox`, `codex.extra_args` | `"codex"`, `""`, `"workspace-write"`, `[]` | How Codex agents are launched; an empty model is Codex's default |
 | `notifications.enabled` | `true` | A macOS notification when something new lands in the Inbox while drovr is in the background |
 | `remote.enabled` | `false` | Serve the phone page while the app runs (see [Phone access](#phone-access)) |
@@ -839,6 +854,8 @@ drovr reads `~/.config/drovr/config.toml`. Every key is optional, and [`config.e
 | `jira.ticket_skill` | `""` | The skill an agent follows to write a ticket for its own task (New agent → **Create a Jira ticket**), e.g. `"~/.claude/skills/ticket-writing/SKILL.md"`; empty asks for a summary, description and acceptance criteria |
 | `stages.order` | triage, research, blueprint, build, close | The ticket workflow's stages, in order |
 | `stages.models.<stage>` | none | The model a stage's agent runs on (e.g. `stages.models.triage = "claude-haiku-5-5"`); `stages.models.review` is also the model of build reviewers and PR reviewers |
+| `stages.efforts.<stage>` | none | The effort a stage's agent runs at (e.g. `stages.efforts.blueprint = "xhigh"`) |
+| `effort.<prefix>` | none | Effort by model, by prefix of the model id (the longest prefix wins; an OpenCode `provider/` in front is ignored), over each CLI's effort |
 | `context.limit_percent` | `60` | Every agent writes a checkpoint and starts fresh once its context passes this share of its model's window; at most `90`, `0` turns it off |
 | `context.limit_tokens` | `150000` | …or this many tokens, whichever comes first; `0` turns it off. Before `[context]` this was `stages.build_checkpoint_tokens`, which is still read when `context.limit_tokens` isn't set |
 | `context.warn_at_percent_of_limit` | `80` | Warn the agent mid-turn this far toward its limit |
@@ -849,10 +866,12 @@ drovr reads `~/.config/drovr/config.toml`. Every key is optional, and [`config.e
 | `stages.review` | `false` | Pair each build agent with a reviewer that runs alongside it, can't edit files, and proposes diffs to it (see [Reviews alongside the build](#stages)); its model is `stages.models.review` |
 | `stages.review_skill` | `""` | A SKILL.md the build reviewers and PR reviewers follow, e.g. `"~/.claude/skills/code-review/SKILL.md"`; empty, they review on their own |
 | `retro.model` | `""` | The retro agent's model; empty for the default |
+| `retro.effort` | `""` | The retro agent's effort; empty for its model's or its CLI's |
 | `retro.skills_dir` | `"~/.claude/skills"` | Where approved skill proposals are written |
 | `retro.hide_decided` | `true` | Hide a ticket from the retro picker once you've decided every proposal of its retros, until there's new work on it |
 | `self_improve.source_dir` | `""` | Your drovr checkout. Retros may read it, and a `drovr_change` is built from its `origin/main` and published to its `origin`, which must be on GitHub. Empty turns `drovr_change` off (see [Self-improvement](#self-improvement)) |
 | `self_improve.model` | `""` | The builder's model; empty for Claude Code's default |
+| `self_improve.effort` | `""` | The builder's effort; empty for Claude Code's default (your `[effort]` and `defaults.effort` don't apply to it) |
 | `self_improve.max_budget_usd` | `10` | The most one builder run may spend (`--max-budget-usd`); `defaults.max_budget_usd` doesn't apply to it |
 | `self_improve.git_email` | `""` | The builder's commit email, set in its folder and drovr's publish clone only |
 | `self_improve.signing_key` | `""` | The key drovr signs the builder's commits with, outside the sandbox: a path to an SSH key, or a GPG key id. Pushed commits are always signed |

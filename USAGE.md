@@ -483,6 +483,28 @@ model = "claude-opus-5-5"
 model = "haiku"
 ```
 
+### Pick an effort
+
+1. **When you start an agent,** pick **Effort** beside **Model** in New agent, New group (the lead's) or Dispatch. Its choices are that model's own levels; leave it on **Default** to use the config's, which the choice names (for example "Default: xhigh (from [effort])"). Change the model and the list follows.
+2. **When you approve a worker** in the Inbox, the same choice sits beside its model.
+3. **In Settings,** set it once by model, by stage or by CLI:
+
+   ```toml
+   [effort]
+   "gpt-6.2-sol" = "xhigh"
+   "claude-haiku" = "low"
+
+   [stages.efforts]
+   triage = "low"
+   blueprint = "xhigh"
+
+   [opencode]
+   effort = "high"
+   ```
+
+   Saving warns about a level the model doesn't have.
+4. **Check it** in the agent's header: `effort high`. An OpenCode agent with no model set shows `effort high (skipped)`, because OpenCode takes effort as the model's variant.
+
 ## CLI reference
 
 The `drovr` CLI does what the app does, from a shell, a herdr pane, or a script. It uses the same database, so the app shows whatever the CLI does. Put it on your PATH with **drovr → Install Command Line Tool…** (or Settings → Command line tool), which links `/usr/local/bin/drovr` to the app's bundled CLI and may ask for your password. From source, use `cargo install --path crates/drovr-cli`.
@@ -515,7 +537,7 @@ Agent and group names are lowercase letters, digits, `-` and `_`, starting with 
 | `drovr log <agent> [lines] [--pane]` | Show an agent's output. A herdr agent's is its session, as for a headless agent; `--pane` shows its pane's screen |
 | `drovr attach <agent>` | Print a command that opens the agent's session in a terminal |
 | `drovr inbox` | List everything waiting for you: decisions, commands, permission requests, worker requests, and with the ticket workflow, Watcher items, Jira drafts, handoffs and Confluence pages |
-| `drovr answer <id> <answer…>` | Answer an item: a decision's answer; `allow` / `deny` a permission request; `Send to <agent>` a Watcher item; `Approve [model=<model>]` or `Send back: <notes>` a handoff; the text to post for a Jira draft; `approve` a Confluence page |
+| `drovr answer <id> <answer…>` | Answer an item: a decision's answer; `allow` / `deny` a permission request; `Send to <agent>` a Watcher item; `Approve [model=<model>]` or `Send back: <notes>` a handoff; `approve [model=<model>] [effort=<level>]` a worker to spawn; the text to post for a Jira draft; `approve` a Confluence page |
 | `drovr reject <id> [reason…]` | Reject an inbox item |
 | `drovr ran <id> [output…]` | Mark a proposed command as run by you; the agent gets the output or note |
 | `drovr run <id> [local\|herdr]` | Run a proposed command; with `local`, the output goes back to the agent |

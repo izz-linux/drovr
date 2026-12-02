@@ -19,6 +19,7 @@ use crate::config::Config;
 use crate::engine::truncate;
 use crate::sessions::SavedSession;
 use crate::shell::quote;
+use crate::store::Agent;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -47,6 +48,10 @@ impl Harness for OpenCode {
 
     fn command<'a>(&self, cfg: &'a Config) -> &'a str {
         &cfg.opencode.command
+    }
+
+    fn default_effort<'a>(&self, cfg: &'a Config) -> &'a str {
+        &cfg.opencode.effort
     }
 
     fn model<'a>(&self, cfg: &'a Config) -> &'a str {
@@ -160,6 +165,32 @@ impl Harness for OpenCode {
         Ok(args)
     }
 
+    /// A model written with its variant (`model#low`) runs at that one.
+    fn effort(&self, agent: &Agent, cfg: &Config) -> (String, &'static str) {
+        let model = super::model_of(self, agent, cfg);
+        match model.split_once('#') {
+            Some((_, variant)) if !variant.trim().is_empty() => {
+                (variant.trim().to_string(), "model")
+            }
+            _ => super::effort_of(self, agent, cfg),
+        }
+    }
+
+    fn effort_skipped(&self, agent: &Agent, cfg: &Config) -> Option<String> {
+        let (effort, _) = super::effort_of(self, agent, cfg);
+        if let Some((_, variant)) = super::model_of(self, agent, cfg).split_once('#') {
+            return (!effort.is_empty() && effort != variant.trim()).then(|| {
+                format!(
+                    "effort {effort} not used: the model names its own variant (#{})",
+                    variant.trim()
+                )
+            });
+        }
+        (!effort.is_empty() && super::model_of(self, agent, cfg).is_empty()).then(|| {
+            format!("effort {effort} skipped: OpenCode takes it as the model's variant (model#{effort}), and this agent has no model set in drovr (opencode.model, its stage's or its own)")
+        })
+    }
+
     fn herdr_env(&self, run: &Run) -> Result<Vec<(String, String)>> {
         Ok(vec![(
             "OPENCODE_CONFIG".into(),
@@ -256,11 +287,23 @@ impl Harness for OpenCode {
     }
 }
 
+/// The model to run on, with the agent's effort as its variant
+/// (`model#variant`). A model already naming its variant is left as it is.
+fn model_arg(run: &Run) -> String {
+    let model = super::model_of(&OpenCode, run.agent, run.cfg);
+    let (effort, _) = super::effort_of(&OpenCode, run.agent, run.cfg);
+    if model.is_empty() || effort.is_empty() || model.contains('#') {
+        model
+    } else {
+        format!("{model}#{effort}")
+    }
+}
+
 /// A headless run's model, OpenCode agent and your extra arguments.
 fn opencode_common(run: &Run) -> Vec<String> {
     let cfg = run.cfg;
     let mut args = vec![];
-    let model = super::model_of(&OpenCode, run.agent, cfg);
+    let model = model_arg(run);
     if !model.is_empty() {
         args.extend(["-m".into(), model]);
     }
@@ -292,7 +335,8 @@ fn config(run: &Run) -> Value {
         },
         "instructions": [run.system_prompt.display().to_string()],
     });
-    let model = super::model_of(&OpenCode, run.agent, run.cfg);
+    // The TUI takes its model, and its effort as the variant, from here.
+    let model = model_arg(run);
     if !model.is_empty() {
         cfg["model"] = json!(model);
     }
@@ -1028,6 +1072,54 @@ mod tests {
             ["-m", "anthropic/claude-sonnet-5-5", "--agent", "build"]
         );
         assert!(with(&agent(""), Session::Resume, |r| OpenCode.attach_command(r)).is_err());
+    }
+
+    #[test]
+    fn opencode_gets_its_effort_as_the_models_variant() {
+        use crate::harness::testing::with_config;
+        let m = |args: &[String]| {
+            args.iter()
+                .position(|a| a == "-m")
+                .map(|i| args[i + 1].clone())
+        };
+        let mut cfg = Config::default();
+        cfg.opencode.effort = "high".into();
+        let a = agent("ses_1");
+        // No model in drovr: nothing to attach it to, and it says so.
+        let args = with_config(&a, Session::Resume, cfg.clone(), |r| {
+            OpenCode.headless_args(r).unwrap()
+        });
+        assert_eq!(m(&args), None);
+        let note = OpenCode.effort_skipped(&a, &cfg);
+        assert!(note.unwrap().contains("no model set"));
+        // With one: headless on the command line, in herdr in the TUI's config.
+        cfg.opencode.model = "gw/openai/gpt-6.2-sol".into();
+        let args = with_config(&a, Session::Resume, cfg.clone(), |r| {
+            OpenCode.headless_args(r).unwrap()
+        });
+        assert_eq!(m(&args).as_deref(), Some("gw/openai/gpt-6.2-sol#high"));
+        let path = with_config(&a, Session::Resume, cfg.clone(), |r| {
+            attach_config(r).unwrap()
+        });
+        let tui: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(tui["model"], "gw/openai/gpt-6.2-sol#high");
+        assert_eq!(OpenCode.effort_skipped(&a, &cfg), None);
+        // A model already written with its variant is left as it is.
+        let picked = Agent {
+            model: "gw/openai/gpt-6.2-sol#low".into(),
+            ..a.clone()
+        };
+        let args = with_config(&picked, Session::Resume, cfg.clone(), |r| {
+            OpenCode.headless_args(r).unwrap()
+        });
+        assert_eq!(m(&args).as_deref(), Some("gw/openai/gpt-6.2-sol#low"));
+        // ...and that variant is the effort it's shown and recorded at, with a
+        // note that the config's isn't used.
+        assert_eq!(OpenCode.effort(&picked, &cfg), ("low".to_string(), "model"));
+        assert!(OpenCode
+            .effort_skipped(&picked, &cfg)
+            .unwrap()
+            .contains("its own variant"));
     }
 
     #[test]

@@ -1486,6 +1486,7 @@ fn spawn_builder(engine: &Engine, meta: &BuildMeta, p: &Proposal) -> Result<Agen
             task: task_text(p, &meta.branch),
             stage: STAGE.into(),
             model: engine.cfg.self_improve.model.clone(),
+            effort: engine.cfg.self_improve.effort.clone(),
             ..NewAgent::default()
         })?;
         let result = format!("Started {} on {}", agent.name, meta.branch);

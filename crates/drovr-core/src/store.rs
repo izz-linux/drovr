@@ -42,7 +42,8 @@ CREATE TABLE IF NOT EXISTS agents (
     model TEXT NOT NULL DEFAULT '',
     context_tokens INTEGER NOT NULL DEFAULT 0,
     context_window INTEGER NOT NULL DEFAULT 0,
-    context_baseline INTEGER NOT NULL DEFAULT 0
+    context_baseline INTEGER NOT NULL DEFAULT 0,
+    effort TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -234,6 +235,9 @@ pub struct Agent {
     /// The context its current session started with, in tokens: 0 for a
     /// session drovr didn't start fresh, -1 until a fresh one's first figure.
     pub context_baseline: i64,
+    /// The effort picked for it, or its stage's or job's; empty for its
+    /// model's or its CLI's (see `harness::effort_of`).
+    pub effort: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -382,6 +386,7 @@ fn agent_row(r: &Row) -> rusqlite::Result<Agent> {
         context_tokens: r.get("context_tokens")?,
         context_window: r.get("context_window")?,
         context_baseline: r.get("context_baseline")?,
+        effort: r.get("effort")?,
     })
 }
 
@@ -474,7 +479,7 @@ impl Store {
             )?;
         }
         // Databases from before stages and per-agent models.
-        for column in ["stage", "model"] {
+        for column in ["stage", "model", "effort"] {
             let has = db
                 .prepare(&format!(
                     "SELECT 1 FROM pragma_table_info('agents') WHERE name = '{column}'"
@@ -611,11 +616,11 @@ impl Store {
         let t = now();
         self.db.execute(
             "INSERT INTO agents (name, group_name, role, backend, harness, run_state, status, cwd, session_id, pane, \
-             ticket, task, pid, runs, cost_usd, created, updated, stage, model) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, 0, 0, ?13, ?13, ?14, ?15)",
+             ticket, task, pid, runs, cost_usd, created, updated, stage, model, effort) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, 0, 0, ?13, ?13, ?14, ?15, ?16)",
             params![
                 a.name, a.group_name, a.role, a.backend, a.harness, a.run_state, a.status, a.cwd, a.session_id, a.pane,
-                a.ticket, a.task, t, a.stage, a.model
+                a.ticket, a.task, t, a.stage, a.model, a.effort
             ],
         )?;
         Ok(())
@@ -1437,6 +1442,14 @@ mod tests {
             (a.context_tokens, a.context_window, a.context_baseline),
             (0, 0, 0)
         );
+        assert_eq!(a.effort, "");
+        st.add_agent(&Agent {
+            name: "new".into(),
+            effort: "high".into(),
+            ..Agent::default()
+        })
+        .unwrap();
+        assert_eq!(st.agent("new").unwrap().unwrap().effort, "high");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

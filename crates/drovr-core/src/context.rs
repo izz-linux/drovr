@@ -28,7 +28,7 @@ pub fn window_in(
     cfg: &Config,
     model: &str,
     reported: Option<u64>,
-    catalogue: &crate::catalogue::Windows,
+    catalogue: &crate::catalogue::Models,
 ) -> Option<u64> {
     if let Some(w) = reported.filter(|w| *w > 0) {
         return Some(w);
@@ -43,7 +43,7 @@ pub fn window_in(
     };
     lookup(model)
         .or_else(|| lookup(model.rsplit('/').next().unwrap_or("")))
-        .or_else(|| crate::catalogue::lookup(catalogue, model))
+        .or_else(|| crate::catalogue::window(catalogue, model))
 }
 
 /// The default budget, for an agent with no stage.
@@ -247,12 +247,18 @@ mod tests {
     fn a_models_window_comes_from_the_cli_then_your_overrides_then_models_dev() {
         let mut c = Config::default();
         assert!(c.context.windows.is_empty(), "no built-in guesses");
-        let cat: std::collections::BTreeMap<String, u64> = [
+        let cat: crate::catalogue::Models = [
             ("cloudflare-ai-gateway/openai/gpt-6.2-sol", 1_050_000),
             ("anthropic/claude-haiku-5-5", 1_000_000),
         ]
         .into_iter()
-        .map(|(k, v)| (k.to_string(), v))
+        .map(|(k, v)| {
+            let m = crate::catalogue::Model {
+                context: Some(v),
+                efforts: None,
+            };
+            (k.to_string(), m)
+        })
         .collect();
         let w =
             |c: &Config, model: &str, reported: Option<u64>| window_in(c, model, reported, &cat);
