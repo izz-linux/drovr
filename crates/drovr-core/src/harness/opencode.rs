@@ -165,8 +165,27 @@ impl Harness for OpenCode {
         Ok(args)
     }
 
+    /// A model written with its variant (`model#low`) runs at that one.
+    fn effort(&self, agent: &Agent, cfg: &Config) -> (String, &'static str) {
+        let model = super::model_of(self, agent, cfg);
+        match model.split_once('#') {
+            Some((_, variant)) if !variant.trim().is_empty() => {
+                (variant.trim().to_string(), "model")
+            }
+            _ => super::effort_of(self, agent, cfg),
+        }
+    }
+
     fn effort_skipped(&self, agent: &Agent, cfg: &Config) -> Option<String> {
         let (effort, _) = super::effort_of(self, agent, cfg);
+        if let Some((_, variant)) = super::model_of(self, agent, cfg).split_once('#') {
+            return (!effort.is_empty() && effort != variant.trim()).then(|| {
+                format!(
+                    "effort {effort} not used: the model names its own variant (#{})",
+                    variant.trim()
+                )
+            });
+        }
         (!effort.is_empty() && super::model_of(self, agent, cfg).is_empty()).then(|| {
             format!("effort {effort} skipped: OpenCode takes it as the model's variant (model#{effort}), and this agent has no model set in drovr (opencode.model, its stage's or its own)")
         })
@@ -1094,6 +1113,13 @@ mod tests {
             OpenCode.headless_args(r).unwrap()
         });
         assert_eq!(m(&args).as_deref(), Some("gw/openai/gpt-6.2-sol#low"));
+        // ...and that variant is the effort it's shown and recorded at, with a
+        // note that the config's isn't used.
+        assert_eq!(OpenCode.effort(&picked, &cfg), ("low".to_string(), "model"));
+        assert!(OpenCode
+            .effort_skipped(&picked, &cfg)
+            .unwrap()
+            .contains("its own variant"));
     }
 
     #[test]

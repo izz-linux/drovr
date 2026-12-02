@@ -23,6 +23,10 @@ impl Harness for Codex {
         &cfg.codex.command
     }
 
+    fn effort(&self, agent: &crate::store::Agent, cfg: &Config) -> (String, &'static str) {
+        super::effort_of(self, agent, cfg)
+    }
+
     fn default_effort<'a>(&self, cfg: &'a Config) -> &'a str {
         &cfg.codex.effort
     }

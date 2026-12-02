@@ -26,6 +26,19 @@ impl Harness for Claude {
         &cfg.claude.command
     }
 
+    /// A self-improvement builder gets only its own (`self_improve.effort`),
+    /// never your work setup's.
+    fn effort(&self, agent: &crate::store::Agent, cfg: &Config) -> (String, &'static str) {
+        if agent.stage == crate::self_improve::STAGE {
+            match agent.effort.trim() {
+                "" => (String::new(), ""),
+                e => (e.to_string(), "agent"),
+            }
+        } else {
+            super::effort_of(self, agent, cfg)
+        }
+    }
+
     fn default_effort<'a>(&self, cfg: &'a Config) -> &'a str {
         &cfg.defaults.effort
     }
@@ -515,10 +528,16 @@ mod tests {
             Claude.headless_args(r).unwrap()
         });
         assert_eq!(effort(&args), None);
+        // What it's shown and recorded as matches what it gets.
+        let mut work = Config::default();
+        work.defaults.effort = "high".into();
+        work.effort.insert("claude".into(), "max".into());
+        assert_eq!(Claude.effort(&builder, &work), (String::new(), ""));
         let builder = Agent {
             effort: "low".into(),
             ..builder
         };
+        assert_eq!(Claude.effort(&builder, &work), ("low".to_string(), "agent"));
         let args = with_config(&builder, Session::New, cfg, |r| {
             Claude.headless_args(r).unwrap()
         });

@@ -145,6 +145,10 @@ pub trait Harness: Sync {
     /// Its effort for agents with none of their own or by model.
     fn default_effort<'a>(&self, cfg: &'a Config) -> &'a str;
 
+    /// The effort this agent's runs actually get, and where it comes from:
+    /// what its header shows and its runs record.
+    fn effort(&self, agent: &Agent, cfg: &Config) -> (String, &'static str);
+
     /// Why this agent's runs can't get its effort, when they can't.
     fn effort_skipped(&self, _agent: &Agent, _cfg: &Config) -> Option<String> {
         None

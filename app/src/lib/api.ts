@@ -26,7 +26,7 @@ export type Agent = {
   effort: string;
   /** The effort it runs at, and where that comes from; empty for its CLI's own. */
   run_effort: string;
-  effort_source: "agent" | "effort" | "cli" | "";
+  effort_source: "agent" | "effort" | "cli" | "model" | "";
   /** Why its CLI can't take that effort, if it can't. */
   effort_skipped: string | null;
   /** Your messages it hasn't read yet. */

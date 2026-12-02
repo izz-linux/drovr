@@ -1488,7 +1488,7 @@ impl Engine {
                 "run": run,
                 "harness": harness.name(),
                 "model": harness::model_of(harness, agent, &self.cfg),
-                "effort": harness::effort_of(harness, agent, &self.cfg).0,
+                "effort": harness.effort(agent, &self.cfg).0,
                 "effort_skipped": harness.effort_skipped(agent, &self.cfg),
                 "session": format!("{session:?}").to_lowercase(),
                 "prompt": truncate(text, 4000),

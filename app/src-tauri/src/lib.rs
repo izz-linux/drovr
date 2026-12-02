@@ -98,7 +98,7 @@ async fn snapshot() -> Res<Snapshot> {
             .map(|a| {
                 let budget = e.budget_of(&a);
                 let h = drovr_core::harness::of(&a);
-                let (run_effort, effort_source) = drovr_core::harness::effort_of(h, &a, &e.cfg);
+                let (run_effort, effort_source) = h.effort(&a, &e.cfg);
                 AgentView {
                     run_effort,
                     effort_source: effort_source.into(),

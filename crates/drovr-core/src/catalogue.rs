@@ -33,19 +33,23 @@ pub fn models_from(api: &Value) -> Models {
     for (provider, p) in api.as_object().into_iter().flatten() {
         for (id, m) in p["models"].as_object().into_iter().flatten() {
             let context = m["limit"]["context"].as_u64().filter(|c| *c > 0);
-            let efforts = m["reasoning"].as_bool().map(|reasons| {
-                if !reasons {
-                    return vec![];
+            // No reasoning: no levels. Reasoning with levels: those. Reasoning
+            // without (only a token budget, say): unknown, so it can be typed.
+            let efforts = match m["reasoning"].as_bool() {
+                Some(false) => Some(vec![]),
+                Some(true) => {
+                    let levels: Vec<String> = m["reasoning_options"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|o| o["type"] == "effort")
+                        .flat_map(|o| o["values"].as_array().cloned().unwrap_or_default())
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect();
+                    (!levels.is_empty()).then_some(levels)
                 }
-                m["reasoning_options"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|o| o["type"] == "effort")
-                    .flat_map(|o| o["values"].as_array().cloned().unwrap_or_default())
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect()
-            });
+                None => None,
+            };
             if context.is_some() || efforts.is_some() {
                 out.insert(format!("{provider}/{id}"), Model { context, efforts });
             }
@@ -227,6 +231,8 @@ mod tests {
                 "openai/gpt-4o": { "limit": { "context": 128000 }, "reasoning": false },
                 "anthropic/claude-opus-5.5": { "limit": { "context": 1000000, "output": 128000 } },
                 "cloudflare/auto": { "limit": {} },
+                "anthropic/budget-only": { "limit": { "context": 200000 }, "reasoning": true,
+                    "reasoning_options": [{ "type": "budget_tokens" }] },
                 "google/no-window": { "limit": {}, "reasoning": true,
                     "reasoning_options": [{ "type": "effort", "values": ["low", "high"] }] },
             } },
@@ -251,7 +257,7 @@ mod tests {
         assert!(!m.contains_key("cloudflare-ai-gateway/cloudflare/auto"));
         // Kept for its efforts though it has no window.
         assert_eq!(m["cloudflare-ai-gateway/google/no-window"].context, None);
-        assert_eq!(m.len(), 6);
+        assert_eq!(m.len(), 7);
     }
 
     #[test]
@@ -273,6 +279,11 @@ mod tests {
         );
         // Not said: unknown.
         assert_eq!(efforts(&m, "claude-opus-5-5"), None);
+        // It reasons but names no levels: unknown too, not "doesn't reason".
+        assert_eq!(
+            efforts(&m, "cloudflare-ai-gateway/anthropic/budget-only"),
+            None
+        );
         assert_eq!(efforts(&m, "mystery"), None);
     }
 
@@ -306,17 +317,17 @@ mod tests {
     fn a_refresh_writes_the_models_and_a_failed_one_keeps_them() {
         let dir = temp();
         assert!(due(&dir));
-        assert_eq!(refresh_with(&dir, || Ok(api())).unwrap(), 6);
+        assert_eq!(refresh_with(&dir, || Ok(api())).unwrap(), 7);
         assert!(!due(&dir));
         assert_eq!(
             window(&read(&dir), "anthropic/claude-opus-5-5"),
             Some(1_000_000)
         );
         assert!(refresh_with(&dir, || anyhow::bail!("offline")).is_err());
-        assert_eq!(read(&dir).len(), 6);
+        assert_eq!(read(&dir).len(), 7);
         // An empty catalogue doesn't replace a good one.
         assert!(refresh_with(&dir, || Ok(json!({}))).is_err());
-        assert_eq!(read(&dir).len(), 6);
+        assert_eq!(read(&dir).len(), 7);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
