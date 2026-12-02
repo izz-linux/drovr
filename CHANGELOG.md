@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.21.0](https://github.com/izz-linux/drovr/compare/v0.20.0...v0.21.0) (2026-12-02)
+
+
+### Features
+
+* give every agent a context budget and show context next to cost ([#127](https://github.com/izz-linux/drovr/issues/127)) ([082cc9b](https://github.com/izz-linux/drovr/commit/082cc9b53bdbb6d547c29d6acdd5e2513c681c20))
+* let every agent run at an effort picked from its model's levels ([#129](https://github.com/izz-linux/drovr/issues/129)) ([499c6fa](https://github.com/izz-linux/drovr/commit/499c6fa8837cd983476e0b41f7650350a4129898))
+
 ## [0.20.0](https://github.com/izz-linux/drovr/compare/v0.19.1...v0.20.0) (2026-12-01)
 
 
