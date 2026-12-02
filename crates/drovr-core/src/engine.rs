@@ -816,6 +816,16 @@ impl Engine {
                 &self.cfg.your_name(),
             );
         }
+        let window = (agent.context_window > 0)
+            .then_some(agent.context_window as u64)
+            .or_else(|| {
+                crate::context::window_for(
+                    &self.cfg,
+                    &harness::model_of(harness::of(agent), agent, &self.cfg),
+                    None,
+                )
+            });
+        text += &prompts::budget_prompt(agent, crate::context::budget(&self.cfg, window).as_ref());
         // A builder hears nothing of your work setup.
         let builder = agent.stage == crate::self_improve::STAGE;
         if self.cfg.datadog.pup && !builder {

@@ -163,6 +163,23 @@ Start from the previous stage's handoff if your task names one. When your stage 
     crate::config::personalize(&(s + &coordination), you)
 }
 
+/// What an agent is told about its context budget; empty when the limits
+/// are off.
+pub fn budget_prompt(agent: &Agent, budget: Option<&crate::context::Budget>) -> String {
+    let Some(b) = budget else {
+        return String::new();
+    };
+    let mut s = format!(
+        "\n## Context budget\n\nKeep your context under {limit} tokens. drovr warns you at {warn}. Past about half the limit, checkpoint at a natural boundary (after a commit, a review round, a finished subtask) rather than waiting for the warning: call `checkpoint` with what's done, what's left, the state of the branch, PR and tests, decisions, and what's in flight, then end your turn. drovr continues you in a fresh session from it.\n",
+        limit = b.limit,
+        warn = b.warn,
+    );
+    if agent.role == "orchestrator" {
+        s += "\nA worker that restarts from a checkpoint keeps its name, messages and assignments.\n";
+    }
+    s
+}
+
 /// How a lead, a build agent and its reviewer work with `stages.review` on:
 /// `pair` is the build agent's reviewer, or the reviewer's build agent.
 /// Empty for anyone else.
@@ -299,6 +316,30 @@ mod tests {
         let skilled = review_prompt(&a("worker", crate::config::REVIEW), "g-api", "~/s/SKILL.md");
         assert!(skilled.contains("the skill at `~/s/SKILL.md`"));
         assert_eq!(review_prompt(&a("worker", "research"), "x", ""), "");
+    }
+
+    #[test]
+    fn agents_are_told_their_context_budget() {
+        let b = crate::context::Budget {
+            limit: 150_000,
+            warn: 120_000,
+            window: None,
+        };
+        let worker = Agent {
+            role: "worker".into(),
+            ..Agent::default()
+        };
+        let lead = Agent {
+            role: "orchestrator".into(),
+            ..Agent::default()
+        };
+        let w = budget_prompt(&worker, Some(&b));
+        assert!(w.contains("## Context budget"), "{w}");
+        assert!(w.contains("Keep your context under 150000 tokens"), "{w}");
+        assert!(w.contains("warns you at 120000"), "{w}");
+        assert!(!w.contains("keeps its name"));
+        assert!(budget_prompt(&lead, Some(&b)).contains("keeps its name"));
+        assert_eq!(budget_prompt(&worker, None), "");
     }
 
     #[test]
