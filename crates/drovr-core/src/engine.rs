@@ -816,16 +816,7 @@ impl Engine {
                 &self.cfg.your_name(),
             );
         }
-        let window = (agent.context_window > 0)
-            .then_some(agent.context_window as u64)
-            .or_else(|| {
-                crate::context::window_for(
-                    &self.cfg,
-                    &harness::model_of(harness::of(agent), agent, &self.cfg),
-                    None,
-                )
-            });
-        text += &prompts::budget_prompt(agent, crate::context::budget(&self.cfg, window).as_ref());
+        text += &prompts::budget_prompt(agent, self.budget_of(agent).as_ref());
         // A builder hears nothing of your work setup.
         let builder = agent.stage == crate::self_improve::STAGE;
         if self.cfg.datadog.pup && !builder {
@@ -1553,6 +1544,25 @@ impl Engine {
             &agent.name,
         )?);
         Ok((env, true))
+    }
+
+    /// An agent's context window: the one stored from its CLI, else its
+    /// model's from your overrides or models.dev.
+    pub fn known_window(&self, agent: &Agent) -> Option<u64> {
+        (agent.context_window > 0)
+            .then_some(agent.context_window as u64)
+            .or_else(|| {
+                crate::context::window_for(
+                    &self.cfg,
+                    &harness::model_of(harness::of(agent), agent, &self.cfg),
+                    None,
+                )
+            })
+    }
+
+    /// An agent's budget: its stage's under `context.stages`, else the default.
+    pub fn budget_of(&self, agent: &Agent) -> Option<crate::context::Budget> {
+        crate::context::budget_for(&self.cfg, &agent.stage, self.known_window(agent))
     }
 
     /// Keep the context an agent's session carries now. A sharp drop within
@@ -2682,6 +2692,7 @@ Plan the work, spawn workers with spawn_worker (or coordinate the agents already
         let mut skip = total.saturating_sub(max_lines);
         let mut lines = Vec::with_capacity(total - skip);
         let mut costs = Costs::default();
+        let window = self.known_window(&agent);
         let mut push = |line: &dyn Fn() -> Line| {
             if skip > 0 {
                 skip -= 1;
@@ -2704,7 +2715,7 @@ Plan the work, spawn workers with spawn_worker (or coordinate the agents already
                 match item {
                     Rendered::Line(l) => push(&|| l.clone()),
                     Rendered::Result(v) => {
-                        let line = result_line(v, harness, &mut costs);
+                        let line = result_line(v, harness, &mut costs, window);
                         push(&|| line.clone());
                     }
                 }
@@ -3086,6 +3097,7 @@ Plan the work, spawn workers with spawn_worker (or coordinate the agents already
         };
         let prompts = self.agent_dir(&agent.name).join("prompts");
         let mut costs = Costs::default();
+        let window = self.known_window(agent);
         let mut lines: Vec<Line> = items
             .iter()
             .map(|item| match item {
@@ -3094,7 +3106,7 @@ Plan the work, spawn workers with spawn_worker (or coordinate the agents already
                     text: prompt_from_file(&l.text, &prompts).unwrap_or_else(|| l.text.clone()),
                 },
                 Rendered::Line(l) => l.clone(),
-                Rendered::Result(v) => result_line(v, harness, &mut costs),
+                Rendered::Result(v) => result_line(v, harness, &mut costs, window),
             })
             .collect();
         if self.herdr_load_run(&agent.name).status == "blocked" {
@@ -3339,7 +3351,9 @@ pub fn capitalize(s: &str) -> String {
 /// The line for the end of a run (a harness's `Event::End`): how it ended,
 /// how long it took, and what it cost (which depends on the runs before it,
 /// through `costs`) or the tokens it used, as far as the harness says.
-fn result_line(v: &Value, harness: &dyn Harness, costs: &mut Costs) -> Line {
+/// `window` is the agent's known context window, for a run that doesn't
+/// report its own.
+fn result_line(v: &Value, harness: &dyn Harness, costs: &mut Costs, window: Option<u64>) -> Line {
     let mut text = String::from(if v["is_error"] == true {
         "failed"
     } else {
@@ -3359,6 +3373,9 @@ fn result_line(v: &Value, harness: &dyn Harness, costs: &mut Costs) -> Line {
     }
     if let Some(ctx) = v["context_tokens"].as_u64().filter(|t| *t > 0) {
         text += &format!(" · {} context", crate::context::short(ctx));
+        if let Some(p) = crate::context::percent(ctx, v["context_window"].as_u64().or(window)) {
+            text += &format!(" ({p}%)");
+        }
     }
     Line {
         kind: "final".into(),
@@ -5315,16 +5332,28 @@ esac
         .map(|v| v.to_string())
         .join("\n");
         std::fs::write(&path, log + "\n").unwrap();
-        let line = rendered_log(&path, &harness::CLAUDE)
+        let end = rendered_log(&path, &harness::CLAUDE)
             .iter()
             .find_map(|r| match r {
-                Rendered::Result(v) => {
-                    Some(result_line(v, &harness::CLAUDE, &mut Costs::default()))
-                }
+                Rendered::Result(v) => Some(v.clone()),
                 _ => None,
             })
             .unwrap();
-        assert!(line.text.contains("184k context"), "{}", line.text);
+        let line = |v: &Value, window| {
+            result_line(v, &harness::CLAUDE, &mut Costs::default(), window).text
+        };
+        // No window known: tokens only.
+        assert!(
+            line(&end, None).ends_with("· 184k context"),
+            "{}",
+            line(&end, None)
+        );
+        // The agent's known window gives the share of it.
+        assert!(line(&end, Some(1_000_000)).ends_with("· 184k context (18%)"));
+        // The run's own report wins.
+        let mut reported = end.clone();
+        reported["context_window"] = json!(200_000);
+        assert!(line(&reported, Some(1_000_000)).ends_with("· 184k context (92%)"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

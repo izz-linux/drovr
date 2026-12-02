@@ -53,6 +53,21 @@ pub struct Context {
     /// Context windows, in tokens, for models a CLI doesn't report, by
     /// prefix of the model id. The longest matching prefix wins.
     pub windows: std::collections::BTreeMap<String, u64>,
+    /// A ticket stage's own settings, by stage name. What a stage leaves out
+    /// comes from the settings above; an agent with no stage uses those.
+    pub stages: std::collections::BTreeMap<String, ContextOverride>,
+}
+
+/// One stage's context settings, each over `[context]`'s.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ContextOverride {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit_percent: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warn_at_percent_of_limit: Option<u8>,
 }
 
 impl Default for Context {
@@ -62,6 +77,7 @@ impl Default for Context {
             limit_tokens: 150_000,
             warn_at_percent_of_limit: 80,
             windows: Default::default(),
+            stages: Default::default(),
         }
     }
 }
@@ -976,6 +992,11 @@ pub fn parse(text: &str) -> anyhow::Result<Config> {
             cfg.context.limit_percent
         );
     }
+    for (stage, o) in &cfg.context.stages {
+        if let Some(p) = o.limit_percent.filter(|p| *p > 90) {
+            anyhow::bail!("context.stages.{stage}.limit_percent is {p}; it can be at most 90, so drovr checkpoints before the CLI compacts");
+        }
+    }
     Ok(cfg)
 }
 
@@ -1112,6 +1133,34 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c.context.limit_tokens, 120_000);
+    }
+
+    #[test]
+    fn a_stage_can_override_the_context_budget() {
+        let c = super::parse(
+            "[context]\nlimit_tokens = 150000\n[context.stages.research]\nlimit_percent = 0\nlimit_tokens = 0\n[context.stages.build]\nlimit_tokens = 300000\n",
+        )
+        .unwrap();
+        let research = &c.context.stages["research"];
+        assert_eq!(
+            (research.limit_percent, research.limit_tokens),
+            (Some(0), Some(0))
+        );
+        let build = &c.context.stages["build"];
+        assert_eq!(
+            (
+                build.limit_percent,
+                build.limit_tokens,
+                build.warn_at_percent_of_limit
+            ),
+            (None, Some(300_000), None)
+        );
+        let err = super::parse("[context.stages.build]\nlimit_percent = 95\n").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("context.stages.build.limit_percent"),
+            "{err}"
+        );
     }
 
     #[test]

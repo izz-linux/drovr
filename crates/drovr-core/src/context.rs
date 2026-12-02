@@ -46,21 +46,33 @@ pub fn window_in(
         .or_else(|| crate::catalogue::lookup(catalogue, model))
 }
 
-/// The lower of `limit_percent` of the window and `limit_tokens`, leaving
-/// out either that's 0. None when neither applies.
+/// The default budget, for an agent with no stage.
 pub fn budget(cfg: &Config, window: Option<u64>) -> Option<Budget> {
+    budget_for(cfg, "", window)
+}
+
+/// The lower of `limit_percent` of the window and `limit_tokens`, leaving
+/// out either that's 0. None when neither applies. A stage's entry in
+/// `context.stages` replaces only the settings it gives.
+pub fn budget_for(cfg: &Config, stage: &str, window: Option<u64>) -> Option<Budget> {
     let c = &cfg.context;
+    let o = c.stages.get(stage).cloned().unwrap_or_default();
+    let percent = o.limit_percent.unwrap_or(c.limit_percent);
+    let tokens = o.limit_tokens.unwrap_or(c.limit_tokens);
+    let warn = o
+        .warn_at_percent_of_limit
+        .unwrap_or(c.warn_at_percent_of_limit);
     let by_percent = window
-        .filter(|_| c.limit_percent > 0)
-        .map(|w| w * u64::from(c.limit_percent) / 100);
-    let by_tokens = (c.limit_tokens > 0).then_some(c.limit_tokens);
+        .filter(|_| percent > 0)
+        .map(|w| w * u64::from(percent) / 100);
+    let by_tokens = (tokens > 0).then_some(tokens);
     let limit = match (by_percent, by_tokens) {
         (Some(a), Some(b)) => a.min(b),
         (a, b) => a.or(b)?,
     };
     Some(Budget {
         limit,
-        warn: limit * u64::from(c.warn_at_percent_of_limit) / 100,
+        warn: limit * u64::from(warn) / 100,
         window,
     })
 }
@@ -111,7 +123,11 @@ pub fn hook(
     let agent = engine.store.agent(name)?.unwrap_or(agent);
     let model = crate::harness::model_of(h, &agent, &engine.cfg);
     let known = reported.or((agent.context_window > 0).then_some(agent.context_window as u64));
-    let Some(b) = budget(&engine.cfg, window_for(&engine.cfg, &model, known)) else {
+    let Some(b) = budget_for(
+        &engine.cfg,
+        &agent.stage,
+        window_for(&engine.cfg, &model, known),
+    ) else {
         return Ok(None);
     };
     // A session that started over the warning line hears nothing until it
@@ -169,6 +185,40 @@ mod tests {
         c.context.limit_percent = percent;
         c.context.limit_tokens = tokens;
         c
+    }
+
+    #[test]
+    fn a_stage_overrides_only_what_it_sets() {
+        let mut c = cfg(60, 150_000);
+        c.context.stages.insert(
+            "research".into(),
+            crate::config::ContextOverride {
+                limit_percent: Some(0),
+                limit_tokens: Some(0),
+                ..Default::default()
+            },
+        );
+        c.context.stages.insert(
+            "build".into(),
+            crate::config::ContextOverride {
+                limit_tokens: Some(300_000),
+                warn_at_percent_of_limit: Some(50),
+                ..Default::default()
+            },
+        );
+        let w = Some(1_000_000);
+        // No stage, or a stage with no override: the default.
+        assert_eq!(budget_for(&c, "", w), budget(&c, w));
+        assert_eq!(budget_for(&c, "blueprint", w).unwrap().limit, 150_000);
+        // Both limits off: no budget at all.
+        assert_eq!(budget_for(&c, "research", w), None);
+        // Its own token limit and warning, the default percent.
+        let b = budget_for(&c, "build", w).unwrap();
+        assert_eq!((b.limit, b.warn), (300_000, 150_000));
+        assert_eq!(
+            budget_for(&c, "build", Some(400_000)).unwrap().limit,
+            240_000
+        );
     }
 
     #[test]
@@ -281,6 +331,26 @@ mod tests {
         let line = serde_json::json!({ "type": "assistant", "message": { "usage": { "input_tokens": 1, "cache_read_input_tokens": tokens - 1 } } });
         std::fs::write(&path, format!("{{\"type\":\"user\"}}\n{line}\n")).unwrap();
         serde_json::json!({ "hook_event_name": "PostToolUse", "transcript_path": path })
+    }
+
+    #[test]
+    fn the_hook_follows_the_agents_stage() {
+        let (mut engine, name, dir) = hook_engine("stage");
+        engine.store.set_agent(&name, "stage", "research").unwrap();
+        engine.cfg.context.stages.insert(
+            "research".into(),
+            crate::config::ContextOverride {
+                limit_percent: Some(0),
+                limit_tokens: Some(0),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            hook(&engine, &name, &transcript(&dir, 600_000)).unwrap(),
+            None
+        );
+        let _ = std::fs::remove_dir_all(engine.agent_dir(&name));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

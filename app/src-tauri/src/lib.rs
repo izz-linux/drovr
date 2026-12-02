@@ -91,8 +91,7 @@ async fn snapshot() -> Res<Snapshot> {
             .agents(None)?
             .into_iter()
             .map(|a| {
-                let window = (a.context_window > 0).then_some(a.context_window as u64);
-                let budget = drovr_core::context::budget(&e.cfg, window);
+                let budget = e.budget_of(&a);
                 AgentView {
                     context_limit: budget.map(|b| b.limit),
                     context_warn: budget.map(|b| b.warn),

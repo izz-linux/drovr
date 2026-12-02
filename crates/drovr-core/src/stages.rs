@@ -348,8 +348,7 @@ impl Engine {
         }
         let a = self.agent(&agent.name)?;
         let tokens = tokens.unwrap_or(a.context_tokens.max(0) as u64);
-        let window = (a.context_window > 0).then_some(a.context_window as u64);
-        let budget = crate::context::budget(&self.cfg, window);
+        let budget = self.budget_of(&a);
         let baseline = a.context_baseline.max(0) as u64;
         // A session that started over the warning line (a big prompt, a big
         // checkpoint) is asked again only once it has grown a quarter of
@@ -384,7 +383,7 @@ impl Engine {
             "checkpoint_due",
             json!({
                 "context_tokens": tokens,
-                "context_window": window,
+                "context_window": budget.and_then(|b| b.window),
                 "limit": limit,
                 "warn": budget.map(|b| b.warn),
                 "session_usd": cost,
@@ -414,8 +413,8 @@ impl Engine {
         }
         std::fs::create_dir_all(&dir)?;
         std::fs::write(dir.join(CHECKPOINTING), agent.runs.to_string())?;
-        let window = (agent.context_window > 0).then_some(agent.context_window as u64);
-        let budget = crate::context::budget(&self.cfg, window);
+        let window = self.known_window(&agent);
+        let budget = self.budget_of(&agent);
         self.record(
             name,
             "checkpoint_due",
@@ -762,6 +761,52 @@ mod tests {
         assert_eq!(got[0]["limit"], 150_000);
         // Asked once until it writes one.
         assert!(!engine.after_run(&worker, &end(170_000), "").unwrap());
+        cleanup(&dir, &engine);
+    }
+
+    #[test]
+    fn a_stage_uses_its_own_budget() {
+        let (dir, mut engine, id) = setup("ctx-stage");
+        engine.cfg.context.stages.insert(
+            "research".into(),
+            crate::config::ContextOverride {
+                limit_percent: Some(0),
+                limit_tokens: Some(0),
+                ..Default::default()
+            },
+        );
+        engine.cfg.context.stages.insert(
+            "build".into(),
+            crate::config::ContextOverride {
+                limit_tokens: Some(300_000),
+                ..Default::default()
+            },
+        );
+        let staged = |stage: &str| {
+            let mut a = plain_worker(&engine, &format!("{id}-{stage}"));
+            a.stage = stage.into();
+            engine.store.set_agent(&a.name, "stage", stage).unwrap();
+            a
+        };
+        let end = |t: u64| json!({ "context_tokens": t });
+        // Off for research: never asked.
+        let research = staged("research");
+        assert!(!engine.after_run(&research, &end(900_000), "").unwrap());
+        // Its own token limit for build.
+        let build = staged("build");
+        assert!(!engine.after_run(&build, &end(200_000), "").unwrap());
+        assert!(engine.after_run(&build, &end(310_000), "").unwrap());
+        // A stage with no entry gets the default.
+        let blueprint = staged("blueprint");
+        assert!(engine.after_run(&blueprint, &end(160_000), "").unwrap());
+        // So does its system prompt.
+        let prompt = |a: &Agent| crate::prompts::budget_prompt(a, engine.budget_of(a).as_ref());
+        assert!(
+            !prompt(&research).contains("token"),
+            "{}",
+            prompt(&research)
+        );
+        assert!(prompt(&build).contains("300000"), "{}", prompt(&build));
         cleanup(&dir, &engine);
     }
 

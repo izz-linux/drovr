@@ -79,6 +79,11 @@ limit_tokens = 150000         # ...or this many tokens, whichever comes first (0
 warn_at_percent_of_limit = 80 # warn the agent mid-turn this far toward the limit, so it checkpoints at a good moment
 [context.windows]             # overrides only: windows come from the CLI, then models.dev (fetched daily). By prefix of the model id, longest wins
 # "gpt-6.2" = 1050000         # an OpenCode provider/ in front of the id is ignored
+# [context.stages.research]   # a ticket stage's own budget; what it leaves out comes from [context]. Agents with no stage use [context]
+# limit_percent = 0           # both 0: this stage is never interrupted
+# limit_tokens = 0
+# [context.stages.build]
+# limit_tokens = 300000
 
 [stages]                      # the ticket workflow's stages: one agent each, spawned by the group's lead; you approve every handoff
 order = ["triage", "research", "blueprint", "build", "close"]
