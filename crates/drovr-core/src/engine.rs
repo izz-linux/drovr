@@ -816,6 +816,7 @@ impl Engine {
                 &self.cfg.your_name(),
             );
         }
+        text += &prompts::budget_prompt(agent, self.budget_of(agent).as_ref());
         // A builder hears nothing of your work setup.
         let builder = agent.stage == crate::self_improve::STAGE;
         if self.cfg.datadog.pup && !builder {
@@ -1545,6 +1546,46 @@ impl Engine {
         Ok((env, true))
     }
 
+    /// An agent's context window: the one stored from its CLI, else its
+    /// model's from your overrides or models.dev.
+    pub fn known_window(&self, agent: &Agent) -> Option<u64> {
+        (agent.context_window > 0)
+            .then_some(agent.context_window as u64)
+            .or_else(|| {
+                crate::context::window_for(
+                    &self.cfg,
+                    &harness::model_of(harness::of(agent), agent, &self.cfg),
+                    None,
+                )
+            })
+    }
+
+    /// An agent's budget: its stage's under `context.stages`, else the default.
+    pub fn budget_of(&self, agent: &Agent) -> Option<crate::context::Budget> {
+        crate::context::budget_for(&self.cfg, &agent.stage, self.known_window(agent))
+    }
+
+    /// Keep the context an agent's session carries now. A sharp drop within
+    /// the same session means its CLI compacted it.
+    pub fn note_context(
+        &self,
+        agent: &Agent,
+        tokens: u64,
+        reported_window: Option<u64>,
+    ) -> Result<()> {
+        let model = harness::model_of(harness::of(agent), agent, &self.cfg);
+        let window = crate::context::window_for(&self.cfg, &model, reported_window);
+        let before = agent.context_tokens.max(0) as u64;
+        if before > 0 && tokens < before / 2 {
+            self.record(
+                &agent.name,
+                "compacted",
+                json!({ "from": before, "to": tokens }),
+            );
+        }
+        self.store.set_context(&agent.name, tokens, window)
+    }
+
     /// Called by the run wrapper when a headless run exits.
     pub fn finished(&self, name: &str) -> Result<()> {
         let agent = self.agent(name)?;
@@ -1617,9 +1658,18 @@ impl Engine {
                 end["total_cost_usd"] = json!(total);
             }
         }
+        let context = end["context_tokens"]
+            .as_u64()
+            .or_else(|| harness::of(&agent).context_tokens(log.as_deref().unwrap_or("")));
+        if let Some(tokens) = context {
+            self.note_context(&agent, tokens, end["context_window"].as_u64())?;
+        }
+        let stored = self.agent(name)?;
         let event = json!({
             "run": agent.runs,
             "state": next,
+            "context_tokens": context,
+            "context_window": (stored.context_window > 0).then_some(stored.context_window),
             "exit": exit,
             "cost_usd": (total - agent.cost_usd).max(0.0),
             "duration_ms": end["duration_ms"],
@@ -1644,7 +1694,7 @@ impl Engine {
         crate::self_improve::on_run_end(self, &agent, &builder_end);
         // A stage agent may be asked for a checkpoint, or continued fresh.
         if (next == "idle" || next == "done")
-            && self.after_stage_run(&agent, &end, log.as_deref().unwrap_or(""))?
+            && self.after_run(&agent, &end, log.as_deref().unwrap_or(""))?
         {
             return Ok(());
         }
@@ -2642,6 +2692,7 @@ Plan the work, spawn workers with spawn_worker (or coordinate the agents already
         let mut skip = total.saturating_sub(max_lines);
         let mut lines = Vec::with_capacity(total - skip);
         let mut costs = Costs::default();
+        let window = self.known_window(&agent);
         let mut push = |line: &dyn Fn() -> Line| {
             if skip > 0 {
                 skip -= 1;
@@ -2664,7 +2715,7 @@ Plan the work, spawn workers with spawn_worker (or coordinate the agents already
                 match item {
                     Rendered::Line(l) => push(&|| l.clone()),
                     Rendered::Result(v) => {
-                        let line = result_line(v, harness, &mut costs);
+                        let line = result_line(v, harness, &mut costs, window);
                         push(&|| line.clone());
                     }
                 }
@@ -2869,6 +2920,19 @@ Plan the work, spawn workers with spawn_worker (or coordinate the agents already
                     .then(|| harness.session_live(&self.cfg, &agent.session_id))
                     .flatten()
             });
+        // Only the agent's current session: a stale status line from the one
+        // before a checkpoint would undo the fresh start.
+        let current = |l: &&harness::Live| {
+            l.context_tokens > 0 && (l.session.is_empty() || l.session == agent.session_id)
+        };
+        if let Some(live) = live.as_ref().filter(current) {
+            if live.context_tokens != agent.context_tokens.max(0) as u64 {
+                let window = live
+                    .context_window
+                    .or_else(|| crate::context::window_for(&self.cfg, &live.model, None));
+                self.note_context(&agent, live.context_tokens, window)?;
+            }
+        }
         if let Some(live) = &live {
             // A lower total means a new count (a new or forked session).
             let added = if live.session == run.session && live.total_cost_usd >= run.total {
@@ -2915,6 +2979,11 @@ Plan the work, spawn workers with spawn_worker (or coordinate the agents already
     fn herdr_end_run(&self, agent: &Agent, state: &str) -> Result<Value> {
         let (mut run, live) = self.herdr_track_cost(&agent.name)?;
         let model = live.as_ref().map(|l| l.model.clone());
+        // Context only from its current session, as in `herdr_track_cost`.
+        let session = self.agent(&agent.name)?.session_id;
+        let context = live
+            .as_ref()
+            .filter(|l| l.session.is_empty() || l.session == session);
         let n = self.agent(&agent.name)?.runs;
         let event = json!({
             "run": n,
@@ -2925,6 +2994,8 @@ Plan the work, spawn workers with spawn_worker (or coordinate the agents already
             "turns": null,
             "tokens": null,
             "models": model.filter(|m| !m.is_empty()).map(|m| vec![m]),
+            "context_tokens": context.map(|l| l.context_tokens),
+            "context_window": context.and_then(|l| l.context_window),
         });
         self.log_spend(agent, n, live.is_some(), &event);
         self.record(&agent.name, "run_end", event);
@@ -2932,7 +3003,7 @@ Plan the work, spawn workers with spawn_worker (or coordinate the agents already
         self.herdr_save_run(&agent.name, &run)?;
         Ok(json!({
             "total_cost_usd": live.as_ref().map(|l| l.total_cost_usd),
-            "context_tokens": live.as_ref().map(|l| l.context_tokens),
+            "context_tokens": context.map(|l| l.context_tokens),
         }))
     }
 
@@ -3026,6 +3097,7 @@ Plan the work, spawn workers with spawn_worker (or coordinate the agents already
         };
         let prompts = self.agent_dir(&agent.name).join("prompts");
         let mut costs = Costs::default();
+        let window = self.known_window(agent);
         let mut lines: Vec<Line> = items
             .iter()
             .map(|item| match item {
@@ -3034,7 +3106,7 @@ Plan the work, spawn workers with spawn_worker (or coordinate the agents already
                     text: prompt_from_file(&l.text, &prompts).unwrap_or_else(|| l.text.clone()),
                 },
                 Rendered::Line(l) => l.clone(),
-                Rendered::Result(v) => result_line(v, harness, &mut costs),
+                Rendered::Result(v) => result_line(v, harness, &mut costs, window),
             })
             .collect();
         if self.herdr_load_run(&agent.name).status == "blocked" {
@@ -3153,7 +3225,7 @@ Plan the work, spawn workers with spawn_worker (or coordinate the agents already
             self.store.set_agent(&agent.name, "run_state", state)?;
             if ended {
                 let end = self.herdr_end_run(&agent, state)?;
-                if self.after_stage_run(&self.agent(&agent.name)?, &end, "")? {
+                if self.after_run(&self.agent(&agent.name)?, &end, "")? {
                     continue;
                 }
             }
@@ -3279,7 +3351,9 @@ pub fn capitalize(s: &str) -> String {
 /// The line for the end of a run (a harness's `Event::End`): how it ended,
 /// how long it took, and what it cost (which depends on the runs before it,
 /// through `costs`) or the tokens it used, as far as the harness says.
-fn result_line(v: &Value, harness: &dyn Harness, costs: &mut Costs) -> Line {
+/// `window` is the agent's known context window, for a run that doesn't
+/// report its own.
+fn result_line(v: &Value, harness: &dyn Harness, costs: &mut Costs, window: Option<u64>) -> Line {
     let mut text = String::from(if v["is_error"] == true {
         "failed"
     } else {
@@ -3296,6 +3370,12 @@ fn result_line(v: &Value, harness: &dyn Harness, costs: &mut Costs) -> Line {
     }
     if let Some(turns) = v["num_turns"].as_i64() {
         text += &format!(" · {turns} turns");
+    }
+    if let Some(ctx) = v["context_tokens"].as_u64().filter(|t| *t > 0) {
+        text += &format!(" · {} context", crate::context::short(ctx));
+        if let Some(p) = crate::context::percent(ctx, v["context_window"].as_u64().or(window)) {
+            text += &format!(" ({p}%)");
+        }
     }
     Line {
         kind: "final".into(),
@@ -3345,7 +3425,22 @@ fn run_logs() -> &'static Mutex<HashMap<PathBuf, RunLog>> {
 
 /// A run log's events, parsing only what was added since the last call.
 fn rendered_log(path: &Path, harness: &dyn Harness) -> Arc<Vec<Rendered>> {
-    rendered_log_by(path, &|v, run| harness.parse(v, run))
+    // The harness keeps its own state under "h"; the context of the latest
+    // step goes under "ctx", for the run's end when it doesn't say.
+    rendered_log_by(path, &|v, run| {
+        if let Some(t) = harness.context_tokens(&v.to_string()) {
+            run["ctx"] = json!(t);
+        }
+        match harness.parse(v, &mut run["h"]) {
+            Event::End(mut end) => {
+                if end["context_tokens"].is_null() && run["ctx"].is_u64() {
+                    end["context_tokens"] = run["ctx"].clone();
+                }
+                Event::End(end)
+            }
+            other => other,
+        }
+    })
 }
 
 /// A log of JSON lines read with `parse`, parsing only what was added
@@ -4507,7 +4602,7 @@ esac
                 "tool: shell ls",
                 "result: a.rs",
                 "text: Fixed.",
-                "final: finished in 2s · $0.250 · 1 turns",
+                "final: finished in 2s · $0.250 · 1 turns · 20 context",
                 // A long prompt sent through a file shows what the file said.
                 "prompt: A long ticket\nwith two lines",
             ]
@@ -4870,7 +4965,7 @@ esac
                 "session_id": session,
                 "cost": { "total_cost_usd": total },
                 "model": { "id": "claude-haiku-5-5" },
-                "context_window": { "current_usage": { "input_tokens": 1000 } },
+                "context_window": { "context_window_size": 200000, "current_usage": { "input_tokens": 1000 } },
             })
             .to_string(),
         )
@@ -4918,6 +5013,31 @@ esac
             let got = engine.agent(&name).unwrap().cost_usd;
             assert!((got - cost).abs() < 1e-9, "{session} {total}: {got}");
         }
+    }
+
+    #[test]
+    fn a_herdr_agents_context_follows_its_current_session_only() {
+        let (engine, name, _) = engine_with_herdr_agent("ctx", |_| {});
+        // The session before a checkpoint, still in the status line.
+        status_line(&name, "old", 1.0);
+        engine.herdr_track_cost(&name).unwrap();
+        assert_eq!(engine.agent(&name).unwrap().context_tokens, 0);
+        status_line(&name, "s1", 1.0);
+        engine.herdr_track_cost(&name).unwrap();
+        let a = engine.agent(&name).unwrap();
+        assert_eq!((a.context_tokens, a.context_window), (1000, 200_000));
+    }
+
+    #[test]
+    fn a_herdr_run_end_ignores_a_stale_sessions_context() {
+        let (engine, name, _) = engine_with_herdr_agent("stale-end", |_| {});
+        engine.store.reset_context(&name).unwrap();
+        status_line(&name, "old", 1.0);
+        let end = engine
+            .herdr_end_run(&engine.agent(&name).unwrap(), "idle")
+            .unwrap();
+        assert!(end["context_tokens"].is_null(), "{end}");
+        assert_eq!(engine.agent(&name).unwrap().context_baseline, -1);
     }
 
     #[test]
@@ -4998,11 +5118,13 @@ esac
             ("cost", "build", 20.0, 0, true),
             ("tokens", "build", 0.5, 1000, true),
             ("under", "build", 0.5, 2000, false),
-            ("research", "research", 20.0, 1000, false),
+            // Any agent past the context limit; cost only counts for build.
+            ("research", "research", 0.5, 1000, true),
+            ("research-cost", "research", 20.0, 2000, false),
         ] {
             let (mut engine, name, dir) =
                 engine_with_herdr_agent(&format!("cp-{case}"), |a| a.stage = stage.into());
-            engine.cfg.stages.build_checkpoint_tokens = limit_tokens;
+            engine.cfg.context.limit_tokens = limit_tokens;
             status_line(&name, "s1", 0.0);
             engine.prompt(&name, "do it").unwrap();
             status_line(&name, "s1", total);
@@ -5036,6 +5158,89 @@ esac
         assert!(calls.contains("pane close w1:p1"), "{calls}");
         assert!(calls.contains("--session-id"), "{calls}");
         assert!(calls.contains("agent prompt w1:p2"), "{calls}");
+    }
+
+    fn context_engine(case: &str, model: &str) -> (Engine, String, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("drovr-ctx-{case}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = Config::default();
+        cfg.workflow.enabled = true;
+        cfg.reports.dir = dir.join("plans").display().to_string();
+        let engine = Engine::with(Store::open(&dir.join("t.db")).unwrap(), cfg, "drovr".into());
+        let name = format!("ctx-{case}-{}", std::process::id());
+        engine
+            .store
+            .add_agent(&Agent {
+                name: name.clone(),
+                role: "solo".into(),
+                backend: "headless".into(),
+                harness: "claude".into(),
+                run_state: "idle".into(),
+                ticket: "SRE-1".into(),
+                model: model.into(),
+                ..Agent::default()
+            })
+            .unwrap();
+        (engine, name, dir)
+    }
+
+    #[test]
+    fn a_headless_run_end_records_the_context() {
+        let (engine, name, dir) = context_engine("end", "claude-opus-5-5");
+        let runs = engine.agent_dir(&name).join("runs");
+        let log = [
+            json!({ "type": "assistant", "message": { "usage": { "input_tokens": 2, "cache_read_input_tokens": 22487, "cache_creation_input_tokens": 22249 } } }),
+            // The window comes from the run's own report.
+            json!({ "type": "result", "session_id": "s", "total_cost_usd": 0.5,
+                    "modelUsage": { "claude-opus-5-5": { "inputTokens": 2, "contextWindow": 1000000 } } }),
+        ]
+        .map(|v| v.to_string())
+        .join("\n");
+        std::fs::write(runs.join("1.jsonl"), log).unwrap();
+        std::fs::write(runs.join("1.exit"), "0").unwrap();
+        assert_eq!(engine.store.claim_run(&name).unwrap(), Some(1));
+        engine.finished(&name).unwrap();
+        let a = engine.agent(&name).unwrap();
+        assert_eq!((a.context_tokens, a.context_window), (44_738, 1_000_000));
+        let end = ledger::timeline(&engine.cfg, "SRE-1")
+            .into_iter()
+            .find(|e| e["kind"] == "run_end")
+            .unwrap();
+        assert_eq!(end["context_tokens"], 44_738);
+        assert_eq!(end["context_window"], 1_000_000);
+        let _ = std::fs::remove_dir_all(engine.agent_dir(&name));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_sharp_drop_in_context_is_recorded_as_compacted() {
+        let (engine, name, dir) = context_engine("compact", "claude-opus-5-5");
+        let compacted = |e: &Engine| {
+            ledger::timeline(&e.cfg, "SRE-1")
+                .into_iter()
+                .filter(|e| e["kind"] == "compacted")
+                .collect::<Vec<_>>()
+        };
+        engine
+            .note_context(&engine.agent(&name).unwrap(), 100_000, None)
+            .unwrap();
+        engine
+            .note_context(&engine.agent(&name).unwrap(), 30_000, None)
+            .unwrap();
+        let got = compacted(&engine);
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            (got[0]["from"].clone(), got[0]["to"].clone()),
+            (json!(100_000), json!(30_000))
+        );
+        // A fresh session starts from nothing: no compaction to report.
+        engine.store.reset_context(&name).unwrap();
+        engine
+            .note_context(&engine.agent(&name).unwrap(), 30_000, None)
+            .unwrap();
+        assert_eq!(compacted(&engine).len(), 1);
+        let _ = std::fs::remove_dir_all(engine.agent_dir(&name));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -5112,6 +5317,43 @@ esac
         let killed = engine.store.spend_since(0.0).unwrap().pop().unwrap();
         assert_eq!((killed.run, killed.cost_usd), (3, None));
         let _ = std::fs::remove_dir_all(engine.agent_dir(&name));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_runs_result_line_shows_the_context_it_ended_at() {
+        let dir = std::env::temp_dir().join(format!("drovr-ctxline-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("1.jsonl");
+        let log = [
+            json!({ "type": "assistant", "message": { "usage": { "input_tokens": 4000, "cache_read_input_tokens": 180_000 } } }),
+            json!({ "type": "result", "total_cost_usd": 0.5, "session_id": "s" }),
+        ]
+        .map(|v| v.to_string())
+        .join("\n");
+        std::fs::write(&path, log + "\n").unwrap();
+        let end = rendered_log(&path, &harness::CLAUDE)
+            .iter()
+            .find_map(|r| match r {
+                Rendered::Result(v) => Some(v.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let line = |v: &Value, window| {
+            result_line(v, &harness::CLAUDE, &mut Costs::default(), window).text
+        };
+        // No window known: tokens only.
+        assert!(
+            line(&end, None).ends_with("· 184k context"),
+            "{}",
+            line(&end, None)
+        );
+        // The agent's known window gives the share of it.
+        assert!(line(&end, Some(1_000_000)).ends_with("· 184k context (18%)"));
+        // The run's own report wins.
+        let mut reported = end.clone();
+        reported["context_window"] = json!(200_000);
+        assert!(line(&reported, Some(1_000_000)).ends_with("· 184k context (92%)"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

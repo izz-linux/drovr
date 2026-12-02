@@ -1,9 +1,11 @@
 //! drovr core: shared state, agent lifecycle, the coordination MCP server,
 //! and Jira / Confluence / Slack lookups. Used by the desktop app and the CLI.
 
+pub mod catalogue;
 pub mod cleanup;
 pub mod config;
 pub mod confluence;
+pub mod context;
 pub mod datadog;
 pub mod engine;
 pub mod harness;

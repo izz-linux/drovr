@@ -33,6 +33,53 @@ pub struct Config {
     pub insights: InsightsConfig,
     pub inbox: Inbox,
     pub self_improve: SelfImprove,
+    pub context: Context,
+}
+
+/// How much context an agent may carry before drovr has it write a
+/// checkpoint and continue in a fresh session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Context {
+    /// Checkpoint once context passes this share of the model's window, in
+    /// percent (at most 90). 0 turns this limit off.
+    pub limit_percent: u8,
+    /// ...or this many tokens, whichever is first. 0 turns this limit off;
+    /// both 0 turns automatic checkpoints off.
+    pub limit_tokens: u64,
+    /// Warn the agent mid-turn once it's this far toward the limit, in
+    /// percent of the limit.
+    pub warn_at_percent_of_limit: u8,
+    /// Context windows, in tokens, for models a CLI doesn't report, by
+    /// prefix of the model id. The longest matching prefix wins.
+    pub windows: std::collections::BTreeMap<String, u64>,
+    /// A ticket stage's own settings, by stage name. What a stage leaves out
+    /// comes from the settings above; an agent with no stage uses those.
+    pub stages: std::collections::BTreeMap<String, ContextOverride>,
+}
+
+/// One stage's context settings, each over `[context]`'s.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ContextOverride {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit_percent: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warn_at_percent_of_limit: Option<u8>,
+}
+
+impl Default for Context {
+    fn default() -> Self {
+        Context {
+            limit_percent: 60,
+            limit_tokens: 150_000,
+            warn_at_percent_of_limit: 80,
+            windows: Default::default(),
+            stages: Default::default(),
+        }
+    }
 }
 
 /// Retros that turn into pull requests against drovr itself, built under a
@@ -111,10 +158,8 @@ pub struct Stages {
     /// The model for each stage's agent; a stage that isn't listed (or is
     /// empty) uses the harness's default.
     pub models: std::collections::BTreeMap<String, String>,
-    /// The build stage starts a fresh session from a checkpoint once its
-    /// context passes this many tokens, or its session has cost this many
-    /// dollars, whichever comes first. 0 turns that limit off.
-    pub build_checkpoint_tokens: u64,
+    /// The build stage also checkpoints once its session has cost this many
+    /// dollars; its context limit is `[context]`. 0 turns this off.
     pub build_checkpoint_usd: f64,
     /// Remove stopped stage agents when the last stage's handoff is
     /// approved. Their sessions and the record stay.
@@ -135,7 +180,6 @@ impl Default for Stages {
                 .map(String::from)
                 .to_vec(),
             models: Default::default(),
-            build_checkpoint_tokens: 150_000,
             build_checkpoint_usd: 15.0,
             tidy_on_close: true,
             review: false,
@@ -773,6 +817,7 @@ impl Default for Config {
             insights: InsightsConfig::default(),
             inbox: Inbox::default(),
             self_improve: SelfImprove::default(),
+            context: Context::default(),
         }
     }
 }
@@ -932,7 +977,27 @@ pub fn config_path() -> PathBuf {
 }
 
 pub fn parse(text: &str) -> anyhow::Result<Config> {
-    Ok(toml::from_str(text)?)
+    let mut cfg: Config = toml::from_str(text)?;
+    // Before `[context]`, the build stage's own token limit.
+    let raw: toml::Value = toml::from_str(text)?;
+    let set = |table: &str, key: &str| raw.get(table).and_then(|t| t.get(key)).cloned();
+    if set("context", "limit_tokens").is_none() {
+        if let Some(old) = set("stages", "build_checkpoint_tokens").and_then(|v| v.as_integer()) {
+            cfg.context.limit_tokens = old.max(0) as u64;
+        }
+    }
+    if cfg.context.limit_percent > 90 {
+        anyhow::bail!(
+            "context.limit_percent is {}; it can be at most 90, so drovr checkpoints before the CLI compacts",
+            cfg.context.limit_percent
+        );
+    }
+    for (stage, o) in &cfg.context.stages {
+        if let Some(p) = o.limit_percent.filter(|p| *p > 90) {
+            anyhow::bail!("context.stages.{stage}.limit_percent is {p}; it can be at most 90, so drovr checkpoints before the CLI compacts");
+        }
+    }
+    Ok(cfg)
 }
 
 pub fn to_toml(v: &serde_json::Value) -> anyhow::Result<String> {
@@ -1049,6 +1114,60 @@ mod tests {
         let c: Config = toml::from_str("[quick_wins]\nlarge_default = \"solo\"").unwrap();
         assert!(c.quick_wins.enabled);
         assert_eq!(c.quick_wins.large_default, "solo");
+    }
+
+    #[test]
+    fn context_defaults() {
+        let c = Config::default();
+        assert_eq!(c.context.limit_percent, 60);
+        assert_eq!(c.context.limit_tokens, 150_000);
+        assert_eq!(c.context.warn_at_percent_of_limit, 80);
+    }
+
+    #[test]
+    fn the_old_build_checkpoint_tokens_sets_the_context_limit() {
+        let c = super::parse("[stages]\nbuild_checkpoint_tokens = 90000\n").unwrap();
+        assert_eq!(c.context.limit_tokens, 90_000);
+        let c = super::parse(
+            "[stages]\nbuild_checkpoint_tokens = 90000\n[context]\nlimit_tokens = 120000\n",
+        )
+        .unwrap();
+        assert_eq!(c.context.limit_tokens, 120_000);
+    }
+
+    #[test]
+    fn a_stage_can_override_the_context_budget() {
+        let c = super::parse(
+            "[context]\nlimit_tokens = 150000\n[context.stages.research]\nlimit_percent = 0\nlimit_tokens = 0\n[context.stages.build]\nlimit_tokens = 300000\n",
+        )
+        .unwrap();
+        let research = &c.context.stages["research"];
+        assert_eq!(
+            (research.limit_percent, research.limit_tokens),
+            (Some(0), Some(0))
+        );
+        let build = &c.context.stages["build"];
+        assert_eq!(
+            (
+                build.limit_percent,
+                build.limit_tokens,
+                build.warn_at_percent_of_limit
+            ),
+            (None, Some(300_000), None)
+        );
+        let err = super::parse("[context.stages.build]\nlimit_percent = 95\n").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("context.stages.build.limit_percent"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_context_percent_over_90_is_refused() {
+        let err = super::parse("[context]\nlimit_percent = 95\n").unwrap_err();
+        assert!(err.to_string().contains("context.limit_percent"), "{err}");
+        assert!(super::parse("[context]\nlimit_percent = 90\n").is_ok());
     }
 
     #[test]

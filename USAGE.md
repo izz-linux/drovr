@@ -237,6 +237,21 @@ drovr resume pay-api-sweeper "Continue with the cleanup"
 drovr rm pay-api-sweeper
 ```
 
+### Keep context in check
+
+Context is what each step of an agent's turn pays for again, so a big one makes every tool call expensive.
+
+1. **Watch it.** Each agent shows its context next to its cost: `184k · 18%` in the list, `184k / 1M · 18%` in its header. Yellow means it's past the warning line, red means past its limit. Each run's **finished** line, and each run in a ticket's timeline, shows the context the run ended at, with its share of the window when drovr knows it (`· 184k context (18%)`).
+2. **Set the budget** in Settings, under `[context]`: `limit_percent` of the model's window and `limit_tokens`, whichever is lower, and `warn_at_percent_of_limit`. Windows come from the CLI or from models.dev, fetched once a day; if one is missing or wrong, set it under `[context.windows]`. To give a ticket stage its own budget, or none (both limits `0`), add `[context.stages.research]` and so on; anything it leaves out, and every agent without a stage, uses `[context]`.
+3. **Let it run.** Agents are told their budget and warned mid-turn as they near it (Claude Code), then write a checkpoint and continue in a fresh session. Every agent is checked again when a run ends.
+4. **Do it now:** **Checkpoint & restart** in the agent's header, or `drovr checkpoint <agent>`. A busy agent gets the request as a message.
+5. **herdr leads and solo agents** wait for you after their checkpoint, since you may be typing in their pane: click **Restart now**, or run `drovr restart <agent>`.
+
+```sh
+drovr checkpoint pay-api-lead
+drovr restart pay-api-lead
+```
+
 ### Clean up old plans and Inbox items
 
 Both are off until you set them (`0` means off):
@@ -365,7 +380,7 @@ Turning it on doesn't change groups you already have: only groups created while 
 
 1. **Dispatch it as a group:** **Dispatch…** in Pipeline, or **Hand off to agents…** in Jira, defaults to **New group + orchestrator** with the workflow on. The `<ticket>-lead` starts the first stage (by default triage → research → blueprint → build → close).
 2. **Approve each handoff** in the Inbox: read it, change the next stage's model in the box if you want, and **Approve**, or **Send back** with notes. The finished stage's agent stops; the lead starts the next.
-3. **Long builds** write a checkpoint and continue in a fresh session once a session reaches `stages.build_checkpoint_tokens` or `stages.build_checkpoint_usd`.
+3. **Long sessions** write a checkpoint and continue fresh once an agent's context passes its budget (`[context]`), or a build session passes `stages.build_checkpoint_usd`. This applies to every agent, not only the build stage.
 4. **Models per stage:** `[stages.models]`, e.g. `triage = "claude-haiku-5-5"`.
 5. **Review builds as they happen:** set `stages.review = true`, `stages.models.review` to the reviewer's model and, optionally, `stages.review_skill` to a SKILL.md. Each build agent then gets `<builder>-review` alongside it. The builder messages it when something works, and it replies with findings and diffs. It can't edit files itself, and it stops when its builder does.
 
@@ -494,6 +509,8 @@ Agent and group names are lowercase letters, digits, `-` and `_`, starting with 
 | `drovr prompt <agent> <text…>` | Send an agent a prompt (queued if it's busy) |
 | `drovr stop <agent>` | Stop an agent's current run |
 | `drovr resume <agent> [text…]` | Resume a stopped, failed or interrupted agent |
+| `drovr checkpoint <agent>` | Ask an agent for a checkpoint now; it continues in a fresh session from it. A busy agent gets the request as a message |
+| `drovr restart <agent>` | Continue a herdr lead or solo agent in a fresh session from the checkpoint it wrote (they wait for you; see [Keep context in check](#keep-context-in-check)) |
 | `drovr rm <agent>` | Stop an agent and forget it; says if its worktree was kept |
 | `drovr log <agent> [lines] [--pane]` | Show an agent's output. A herdr agent's is its session, as for a headless agent; `--pane` shows its pane's screen |
 | `drovr attach <agent>` | Print a command that opens the agent's session in a terminal |

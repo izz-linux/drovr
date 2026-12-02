@@ -139,6 +139,7 @@ In the agent list, click a group's name to collapse or expand it; a collapsed gr
 
 The Agents view shows each agent's output as it runs: text, tool calls with their results, and the cost of each run. Costs are Claude Code's estimate at API list prices (`total_cost_usd`): what your plan actually charges may differ. Claude Code reports a running total for the whole conversation, so drovr counts only what each run added. OpenCode reports what each step cost, and drovr adds up each run's. The total next to an agent covers its headless runs and its herdr runs; Codex reports tokens rather than a cost. An agent that has cost more than `defaults.cost_warning_usd` ($10 by default) is flagged in yellow in the list and its header.
 
+- **Context:** next to the cost, each agent shows the context its session carries now: `184k · 18%` in the list, `184k / 1M · 18%` in its header (tokens, then the share of its model's window when drovr knows it). It turns yellow at the warning line and red past the limit; hover for the limit and where it comes from. Each run's **finished** line in the output, and each run in the ticket's timeline, shows the context it ended at (`· 184k context (18%)`), so you can watch it grow turn by turn. **Checkpoint & restart** asks the agent for a checkpoint now and continues it fresh from it (`drovr checkpoint <agent>`); **Restart now** shows when a herdr lead or solo agent has written one and waits for you. See [Context budget](#context-budget).
 - **Prompt:** type in the box and send. If the agent is busy, your text is queued: it shows above the box, marked **Queued**, until the agent reads it, either when it checks its messages or when its run ends. Each queued message has two buttons:
   - **Send now** stops the current run and starts a new one with that message, plus anything else waiting for the agent before it. The agent is told its last run was cut short.
   - **✕** takes the message back and puts its text in the box to edit.
@@ -297,6 +298,18 @@ drovr records what each run cost, in its database (`drovr.db` in its state folde
 - **Models go by one name,** however the run was started (`opus`, or a gateway's path in OpenCode); the name it was started with is kept too.
 - **Earlier runs** are added once, from the tickets' records, the first time the app runs with the log. Records don't say whether a zero cost was reported, so those count as unknown.
 
+### Context budget
+
+Every step of a turn sends the agent's whole session to the model again, so an agent carrying 400k tokens of context pays for about 400k tokens on each tool call. drovr keeps each agent under a budget and has it continue in a fresh session before it gets there.
+
+- **The budget** is `context.limit_percent` (60) of the model's context window or `context.limit_tokens` (150,000), whichever is lower; `0` turns either off. The window comes from the CLI when it reports one (Claude Code's status line and each run's result), then from your `context.windows`, then from [models.dev](https://models.dev), the public model catalogue OpenCode itself uses. The app downloads that catalogue once a day (a plain download that sends nothing about you or your agents), keeps each model's context window in `model-windows.json` in its data folder, and keeps using the last copy when it's offline. Models are found by their full id, such as `cloudflare-ai-gateway/openai/gpt-6.2-sol`, or by bare name; an OpenCode `#variant` on the end (its effort, `…/gpt-6.2-sol#high`) is ignored, here and in Insights. A model with no known window uses only `context.limit_tokens`.
+- **Per stage:** a ticket stage can have its own `limit_percent`, `limit_tokens` and `warn_at_percent_of_limit` under `[context.stages.<stage>]`. What it leaves out comes from `[context]`, and agents with no stage (most workers and builders, leads, solo agents) use `[context]`. Setting both limits to `0` means agents in that stage are never warned or asked to checkpoint, and aren't told about a budget. Their context still shows, and **Checkpoint & restart** still works.
+- **Agents know it.** Each agent's instructions give its limit and where it'll be warned, and ask it to checkpoint at a natural boundary (after a commit, a review round, a finished subtask) once it's past about half.
+- **Warned mid-turn (Claude Code).** After every tool call, a `PostToolUse` hook (`drovr hook context`) reads the session's context. Past `context.warn_at_percent_of_limit` (80%) of the limit, the agent is told once to finish its step and checkpoint; past the limit, it's told on every step to checkpoint now. The hook never blocks a tool call: it gives up after 2 seconds (a locked database, say), and anything wrong goes to its stderr. It goes quiet once the agent has written its checkpoint. A `--settings` in `claude.extra_args`, or `disableAllHooks` in your Claude Code settings, can switch it off; self-improvement builders don't get it. OpenCode and Codex have no such hook in drovr, so they're checked only when a run ends.
+- **Checked when a run ends (every harness).** An agent past its limit is asked for a checkpoint, then continues in a fresh session from it. A session that starts over the warning line (a huge prompt or checkpoint) shows **started high** in the agent list and is asked again only once it has grown another quarter of its limit, so it can't loop.
+- **herdr leads and solo agents wait for you.** Their pane may be the one you're typing in, so after they checkpoint they show **Restart now** (or `drovr restart <agent>`) instead of restarting on their own. herdr workers and every headless agent restart straight away.
+- **When the CLI compacts on its own,** for example because the limit is set close to the window, a sharp drop in context shows as **Compacted by the CLI** in the ticket's timeline (agents on a ticket, with `workflow.enabled`). `context.limit_percent` can be at most 90, so drovr acts first.
+
 ### Insights
 
 **Insights** (⌘0) adds up the spend log, whether or not the workflow is on:
@@ -334,11 +347,11 @@ Part of the ticket workflow (`workflow.enabled`). A ticket goes through stages, 
   - **Approve:** the stage's agent stops, and the lead is told to start the next stage from that file. Change the model in the box first to run the next stage on another one.
   - **Send back** with notes: the agent gets them and hands off again. This counts as rework in the record.
   - **The last stage:** approving it removes the stopped stage agents (`stages.tidy_on_close`). Their sessions and the record stay.
-- **Build checkpoints:** once the build stage's context passes `stages.build_checkpoint_tokens` (150,000), or its session has cost `stages.build_checkpoint_usd` ($15), whichever comes first, drovr checks at the end of a run:
-  1. It asks the agent for a checkpoint (`checkpoints/build-NN.md`: done, left, branch/PR/test state, decisions).
-  2. It continues the agent in a fresh session that starts from that checkpoint, the handoffs, the decisions so far and the PR's status.
+- **Checkpoints:** every agent (leads, workers, reviewers, solo agents) has a context budget: `context.limit_percent` of its model's window or `context.limit_tokens`, whichever is lower (see [Context budget](#context-budget)). The build stage also checkpoints once its session has cost `stages.build_checkpoint_usd` ($15). Past the limit, drovr checks at the end of a run:
+  1. It asks the agent for a checkpoint: done, left, branch/PR/test state, decisions, and what's in flight. A ticket's agents write `checkpoints/<stage>-NN.md` in the ticket's folder; others write `<group>/checkpoints/<agent>-NN.md` in the plans folder.
+  2. It continues the agent in a fresh session that starts from that checkpoint (and, on a ticket, the handoffs, the decisions so far and the PR's status).
 
-  A long build doesn't carry its whole history, and you're not paying to re-read it.
+  A long run doesn't carry its whole history, and you're not paying to re-read it.
 - **Reviews alongside the build:** with `stages.review` on, drovr starts a reviewer with every build agent, `<builder>-review`. It isn't a stage in `stages.order`: it runs at the same time as its builder, in the builder's folder, on `stages.models.review`, with the same harness, and doesn't count toward `orchestrator.max_workers`.
   - The builder sends it each piece that works. The reviewer reviews it, following `stages.review_skill` when that's set, and replies with findings and proposed diffs. The builder applies them or says why not, and gets a final review of the whole change before it hands off.
   - The reviewer can't change files. Claude Code runs it with `--disallowedTools Edit,Write,MultiEdit,NotebookEdit`. OpenCode gets a `deny` rule for edits in the agent's config, which holds in herdr panes too, and drovr's plugin refuses edits. Codex runs it in the `read-only` sandbox. On Claude Code and OpenCode the shell can still write files: the reviewer is told not to.
@@ -361,7 +374,7 @@ Part of the ticket workflow (`workflow.enabled`), and it runs only when you star
 
    It also publishes a short report to Reports.
 3. **You decide:** proposals appear under **Retros** in Insights. **Approve** one at a time, or **Approve all**, or **Dismiss**. **Approve all** skips `skill_link`, `skill_unlink` and `drovr_change`, which you approve one at a time. Approving applies it:
-   - **Config changes:** written to your `config.toml` with its comments and layout kept. The file before the change is saved beside it as `config.toml.before-retro`. drovr only changes these keys: `stages.models.<stage>`, `stages.order`, `stages.build_checkpoint_tokens`, `stages.build_checkpoint_usd`, `stages.tidy_on_close`, `watch.rules.<rule>`, `watch.merged_transition`, `retro.model`, `watch.jira_poll_secs`, `watch.pr_poll_secs`, `agent_queries.model` and `reports.archive_after_days`. Anything else, such as `defaults.instructions` or `permissions.auto_allow`, is yours to change.
+   - **Config changes:** written to your `config.toml` with its comments and layout kept. The file before the change is saved beside it as `config.toml.before-retro`. drovr only changes these keys: `stages.models.<stage>`, `stages.order`, `context.limit_tokens`, `stages.build_checkpoint_usd`, `stages.tidy_on_close`, `watch.rules.<rule>`, `watch.merged_transition`, `retro.model`, `watch.jira_poll_secs`, `watch.pr_poll_secs`, `agent_queries.model` and `reports.archive_after_days`. Anything else, such as `defaults.instructions` or `permissions.auto_allow`, is yours to change.
    - **Skills:** written to `retro.skills_dir/<name>/SKILL.md` (`~/.claude/skills`), with the one it replaces kept beside it.
    - **Links:** written under `## Always load` in the standing file, with the file before the change kept beside it.
    - **The record:** every approval and dismissal goes into the tickets' records and the retro's `decisions.jsonl`. Every later retro is told about them, whichever tickets it's on.
@@ -764,7 +777,7 @@ Agents read text other people write (tickets, pages, Slack messages), and that t
 | `publish_report` | Save an HTML report to your plans folder; the same title again replaces it (`keep_versions` keeps the old one, only when the human asks) |
 | `spawn_worker`, `stop_agent` | Orchestrators only. With `workflow.enabled`, in a group made with it on, `spawn_worker` takes a `stage` and a `model` |
 | `handoff` | A stage agent ends its stage; you approve it or send it back. Only with `workflow.enabled`, in a group made with it on |
-| `checkpoint` | The build stage writes where it is, to continue in a fresh session. Only with `workflow.enabled`, in a group made with it on |
+| `checkpoint` | Any agent writes down where it is (done, left, state, decisions, what's in flight), to continue in a fresh session: when drovr asks, when you press **Checkpoint & restart**, or on its own near its context limit |
 | `submit_proposals` | A retro's agent submits its proposals, each with evidence. Only with `workflow.enabled` |
 | `report_ready` | A self-improvement builder's work is committed: drovr checks its commits, signs them, pushes its branch and opens the PR with the given title and description. Needs the proposal **building**. Builders only |
 | `report_done` | Mark the task finished, with a summary |
@@ -826,8 +839,12 @@ drovr reads `~/.config/drovr/config.toml`. Every key is optional, and [`config.e
 | `jira.ticket_skill` | `""` | The skill an agent follows to write a ticket for its own task (New agent → **Create a Jira ticket**), e.g. `"~/.claude/skills/ticket-writing/SKILL.md"`; empty asks for a summary, description and acceptance criteria |
 | `stages.order` | triage, research, blueprint, build, close | The ticket workflow's stages, in order |
 | `stages.models.<stage>` | none | The model a stage's agent runs on (e.g. `stages.models.triage = "claude-haiku-5-5"`); `stages.models.review` is also the model of build reviewers and PR reviewers |
-| `stages.build_checkpoint_tokens` | `150000` | The build stage checkpoints and starts fresh past this much context; `0` turns it off |
-| `stages.build_checkpoint_usd` | `15` | …or once its session has cost this much; `0` turns it off |
+| `context.limit_percent` | `60` | Every agent writes a checkpoint and starts fresh once its context passes this share of its model's window; at most `90`, `0` turns it off |
+| `context.limit_tokens` | `150000` | …or this many tokens, whichever comes first; `0` turns it off. Before `[context]` this was `stages.build_checkpoint_tokens`, which is still read when `context.limit_tokens` isn't set |
+| `context.warn_at_percent_of_limit` | `80` | Warn the agent mid-turn this far toward its limit |
+| `context.stages.<stage>.limit_percent`, `.limit_tokens`, `.warn_at_percent_of_limit` | none | A ticket stage's own budget; what it leaves out comes from `[context]`. Both limits `0` means that stage is never interrupted. Agents with no stage use `[context]` |
+| `context.windows.<prefix>` | none | Your own context windows, by prefix of the model id (the longest prefix wins), over models.dev's. The CLI's own figure still wins. OpenCode's `provider/` in front of an id (`openai/gpt-6.2-sol`) is ignored when the whole id doesn't match |
+| `stages.build_checkpoint_usd` | `15` | The build stage also checkpoints once its session has cost this much; `0` turns it off |
 | `stages.tidy_on_close` | `true` | Remove stopped stage agents when the last stage's handoff is approved |
 | `stages.review` | `false` | Pair each build agent with a reviewer that runs alongside it, can't edit files, and proposes diffs to it (see [Reviews alongside the build](#stages)); its model is `stages.models.review` |
 | `stages.review_skill` | `""` | A SKILL.md the build reviewers and PR reviewers follow, e.g. `"~/.claude/skills/code-review/SKILL.md"`; empty, they review on their own |
@@ -966,6 +983,7 @@ drovr cleanup --dry-run                   # what archiving old plans and pruning
 drovr review https://github.com/o/r/pull/7   # start a read-only reviewer for a PR
 drovr review poll                         # look now for PRs to review
 drovr wait api o/lib v1.13.0              # correct the release an agent waits for
+drovr checkpoint pay-api-lead             # have an agent checkpoint and continue in a fresh session
 drovr config                              # where drovr reads its config and keeps its data
 drovr remote                              # the phone page's sign-in link and QR code
 ```

@@ -19,12 +19,11 @@ const WORKFLOW_TOOLS: &[&str] = &[
     "record_decision",
     "draft_jira_update",
     "handoff",
-    "checkpoint",
     "submit_proposals",
     "wait_for_release",
 ];
 /// Of those, the ones only for groups that work a ticket in stages.
-const STAGE_TOOLS: &[&str] = &["handoff", "checkpoint"];
+const STAGE_TOOLS: &[&str] = &["handoff"];
 
 /// `staged`: the agent's group works its ticket in stages (see
 /// `Engine::staged`). `retro`: it's a retro agent.
@@ -137,12 +136,13 @@ fn base_tools() -> Value {
               "decisions": { "type": "string", "description": "Decisions made in this stage, and why." },
               "open_questions": { "type": "string", "description": "What the next stage must resolve." },
               "next_inputs": { "type": "string", "description": "Exactly what the next stage should start from." } }), &["summary", "next_inputs"]) },
-        { "name": "checkpoint", "description": "Build stage: when drovr asks, write down where you are, so you continue in a fresh session from it. After calling it, end your turn.",
+        { "name": "checkpoint", "description": "When drovr asks, or you're near your context limit, write down where you are so you continue in a fresh session from it. After calling it, end your turn.",
           "inputSchema": s(json!({
               "done": { "type": "string" },
               "left": { "type": "string" },
               "state": { "type": "string", "description": "The branch, PR and tests." },
-              "decisions": { "type": "string", "description": "Decisions made since the blueprint." } }), &["done", "left"]) },
+              "decisions": { "type": "string", "description": "Decisions made since the blueprint, or since you started." },
+              "open": { "type": "string", "description": "Messages or questions in flight, and who you're waiting on." } }), &["done", "left"]) },
         { "name": "wait_for_release", "description": "When your work can't go on until a release is out (the blueprint depends on it, say), wait for it here instead of asking the human to tell you: drovr wakes you when it's published, with its notes, and asks the human if a newer release comes out first. One wait per repo: calling again replaces it. Then end your turn. Orchestrators can set or correct a worker's wait with `agent`.",
           "inputSchema": s(json!({
               "repo": { "type": "string", "description": "owner/repo" },
@@ -758,7 +758,7 @@ impl Server {
                     &model,
                 )
             }
-            "handoff" | "checkpoint" | "submit_proposals" if !self.engine.cfg.workflow.enabled => {
+            "handoff" | "submit_proposals" if !self.engine.cfg.workflow.enabled => {
                 bail!("{tool} is off: the ticket workflow isn't enabled")
             }
             "suggest_quick_win" => {
@@ -1242,7 +1242,10 @@ mod tests {
                 .collect()
         };
         assert!(!names(&cfg).contains(&"record_decision".to_string()));
+        // Every agent can checkpoint, workflow or not.
+        assert!(names(&cfg).contains(&"checkpoint".to_string()));
         cfg.workflow.enabled = true;
+        assert!(names(&cfg).contains(&"checkpoint".to_string()));
         assert!(names(&cfg).contains(&"record_decision".to_string()));
         // Handoffs and checkpoints only in a group that works in stages.
         assert!(!names(&cfg).contains(&"handoff".to_string()));

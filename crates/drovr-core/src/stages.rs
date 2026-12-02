@@ -4,10 +4,10 @@
 //! every one in the Inbox: approving stops the stage's agent and tells the
 //! lead to start the next; sending it back returns it with your notes.
 //!
-//! The build stage, the heaviest, checkpoints when its session passes
-//! `stages.build_checkpoint_tokens` of context or `build_checkpoint_usd`:
-//! it writes down where it is, and its next run starts a fresh session
-//! from the checkpoint, the handoffs and the decisions so far.
+//! Any agent checkpoints when its context passes its budget (`[context]`),
+//! and the build stage also past `build_checkpoint_usd`: it writes down
+//! where it is, and its next run starts a fresh session from the
+//! checkpoint (and, on a ticket, the handoffs and decisions so far).
 
 use crate::engine::{capitalize, truncate, Engine};
 use crate::ledger;
@@ -17,8 +17,14 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 const CHECKPOINTING: &str = "checkpointing";
-const REHYDRATE: &str = "rehydrate";
+pub(crate) const REHYDRATE: &str = "rehydrate";
 const FRESH: &str = "fresh";
+/// A herdr lead's or solo agent's checkpoint, waiting for you to restart it.
+pub(crate) const RESTART_PENDING: &str = "restart-pending";
+/// The current session started over the warning line; recorded once.
+const STARTED_HIGH: &str = "context-started-high";
+/// What an agent is asked to do when it's due a checkpoint.
+pub(crate) const CHECKPOINT_ASK: &str = "Write a checkpoint now with the `checkpoint` tool: what's done, what's left, the state of your branch, PR and tests, decisions, and anything in flight. Then end your turn: drovr continues you in a fresh session that starts from it.";
 
 impl Engine {
     /// Where an agent's ticket records are: its group's plans folder (or
@@ -219,35 +225,64 @@ impl Engine {
         Ok(())
     }
 
-    /// The build stage writes down where it is; its next run starts fresh
-    /// from it.
+    /// An agent writes down where it is; its next run starts fresh from it.
+    /// A ticket's agents write into the ticket's folder; others into their
+    /// group's plans folder (or the plans folder, solo).
     pub fn checkpoint(&self, me: &Agent, a: &Value) -> Result<Value> {
         let text = |k: &str| a[k].as_str().unwrap_or("").trim().to_string();
         if text("done").is_empty() || text("left").is_empty() {
             bail!("done and left are required");
         }
         let (folder, keys) = self.ticket_place(me);
-        let ticket = keys
-            .first()
-            .cloned()
-            .ok_or_else(|| anyhow!("you have no ticket"))?;
-        let dir = ledger::dir(&self.cfg, &folder, &ticket).join("checkpoints");
-        std::fs::create_dir_all(&dir)?;
-        let n = std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0) + 1;
-        let stage = if me.stage.is_empty() {
-            "work"
-        } else {
-            &me.stage
+        // A ticket's checkpoints are numbered together; elsewhere, per agent.
+        let (dir, title, prefix, counted) = match keys.first() {
+            Some(ticket) => {
+                let stage = if me.stage.is_empty() {
+                    "work"
+                } else {
+                    &me.stage
+                };
+                (
+                    ledger::dir(&self.cfg, &folder, ticket).join("checkpoints"),
+                    format!("{ticket} · {stage}"),
+                    stage.to_string(),
+                    String::new(),
+                )
+            }
+            None => {
+                let root = self.cfg.reports.path();
+                let base = if folder.is_empty() {
+                    root
+                } else {
+                    root.join(&folder)
+                };
+                (
+                    base.join("checkpoints"),
+                    me.name.clone(),
+                    me.name.clone(),
+                    format!("{}-", me.name),
+                )
+            }
         };
-        let file = dir.join(format!("{stage}-{n:02}.md"));
+        std::fs::create_dir_all(&dir)?;
+        let n = std::fs::read_dir(&dir)
+            .map(|d| {
+                d.flatten()
+                    .filter(|e| e.file_name().to_string_lossy().starts_with(&counted))
+                    .count()
+            })
+            .unwrap_or(0)
+            + 1;
+        let file = dir.join(format!("{prefix}-{n:02}.md"));
         let doc = format!(
-            "# {ticket} · {stage} checkpoint {n}\n\nBy `{}`, {}.\n\n## Done\n{}\n\n## Left\n{}\n\n## State (branch, PR, tests)\n{}\n\n## Decisions since the blueprint\n{}\n",
+            "# {title} checkpoint {n}\n\nBy `{}`, {}.\n\n## Done\n{}\n\n## Left\n{}\n\n## State (branch, PR, tests)\n{}\n\n## Decisions\n{}\n\n## Open\n{}\n",
             me.name,
             ledger::iso(crate::store::now()),
             text("done"),
             text("left"),
             or_none(&text("state")),
             or_none(&text("decisions")),
+            or_none(&text("open")),
         );
         std::fs::write(&file, ledger::redact(&doc))?;
         let agent_dir = self.agent_dir(&me.name);
@@ -259,49 +294,165 @@ impl Engine {
         )
     }
 
-    /// After a stage agent's run: ask the build stage for a checkpoint when
-    /// its session is past a limit, or continue it fresh from one it wrote.
+    /// After any agent's run: ask it for a checkpoint when its context is
+    /// past its budget (or, for the build stage, its session past
+    /// `build_checkpoint_usd`), or continue it fresh from one it wrote.
     /// True when it was prompted, so nothing else should wake it now.
-    pub(crate) fn after_stage_run(&self, agent: &Agent, end: &Value, log: &str) -> Result<bool> {
-        if !self.cfg.workflow.enabled || agent.stage.is_empty() {
-            return Ok(false);
-        }
+    pub(crate) fn after_run(&self, agent: &Agent, end: &Value, log: &str) -> Result<bool> {
         let dir = self.agent_dir(&agent.name);
         if let Ok(path) = std::fs::read_to_string(dir.join(REHYDRATE)) {
             let _ = std::fs::remove_file(dir.join(REHYDRATE));
+            // A herdr lead or solo agent may be the pane you're typing in:
+            // it waits for you to restart it.
+            if agent.backend == "herdr" && matches!(agent.role.as_str(), "orchestrator" | "solo") {
+                std::fs::write(dir.join(RESTART_PENDING), path.trim())?;
+                self.store.set_agent(
+                    &agent.name,
+                    "status",
+                    "checkpoint saved: restart when ready",
+                )?;
+                self.record(
+                    &agent.name,
+                    "restart_pending",
+                    json!({ "file": path.trim() }),
+                );
+                return Ok(true);
+            }
             std::fs::write(dir.join(FRESH), "")?;
             let text = self.rehydration(agent, Path::new(path.trim()));
             self.record(&agent.name, "rehydrated", json!({ "from": path.trim() }));
             self.prompt(&agent.name, &text)?;
             return Ok(true);
         }
-        if agent.stage != "build" || dir.join(CHECKPOINTING).exists() {
+        // Finished agents and ones waiting for you to restart them are left
+        // alone.
+        if dir.join(RESTART_PENDING).exists() || agent.status.starts_with("done:") {
             return Ok(false);
         }
-        let s = &self.cfg.stages;
+        // Already asked: wait for the run that answers it. If that run ended
+        // without a checkpoint, ask again after the next one, so an ignored
+        // ask never switches the checks off (and never loops run to run).
+        if let Ok(asked) = std::fs::read_to_string(dir.join(CHECKPOINTING)) {
+            let asked: i64 = asked.trim().parse().unwrap_or(0);
+            if self.agent(&agent.name)?.runs < asked + 2 {
+                return Ok(false);
+            }
+            let _ = std::fs::remove_file(dir.join(CHECKPOINTING));
+        }
         let tokens = end["context_tokens"]
             .as_u64()
-            .or_else(|| crate::harness::of(agent).context_tokens(log))
-            .unwrap_or(0);
-        let cost = end["total_cost_usd"].as_f64().unwrap_or(0.0);
-        let over_tokens = s.build_checkpoint_tokens > 0 && tokens >= s.build_checkpoint_tokens;
-        let over_cost = s.build_checkpoint_usd > 0.0 && cost >= s.build_checkpoint_usd;
-        if !(over_tokens || over_cost) {
-            return Ok(false);
+            .or_else(|| crate::harness::of(agent).context_tokens(log));
+        let stored = self.agent(&agent.name)?;
+        if let Some(t) = tokens.filter(|t| *t != stored.context_tokens.max(0) as u64) {
+            self.note_context(&stored, t, None)?;
         }
-        std::fs::write(dir.join(CHECKPOINTING), "")?;
+        let a = self.agent(&agent.name)?;
+        let tokens = tokens.unwrap_or(a.context_tokens.max(0) as u64);
+        let budget = self.budget_of(&a);
+        let baseline = a.context_baseline.max(0) as u64;
+        // A session that started over the warning line (a big prompt, a big
+        // checkpoint) is asked again only once it has grown a quarter of
+        // its limit, so it can't loop and can't grow without bound.
+        let rearm = match budget {
+            Some(b) if baseline >= b.warn => {
+                if !dir.join(STARTED_HIGH).exists() {
+                    std::fs::write(dir.join(STARTED_HIGH), "")?;
+                    self.record(
+                        &agent.name,
+                        "context_started_high",
+                        json!({ "baseline": baseline, "warn": b.warn }),
+                    );
+                }
+                baseline + b.limit / 4
+            }
+            _ => 0,
+        };
+        let cost = end["total_cost_usd"].as_f64().unwrap_or(0.0);
+        let usd = self.cfg.stages.build_checkpoint_usd;
+        let reason = if budget.is_some_and(|b| tokens >= b.limit && tokens >= rearm) {
+            "tokens"
+        } else if agent.stage == "build" && usd > 0.0 && cost >= usd {
+            "usd"
+        } else {
+            return Ok(false);
+        };
+        let limit = budget.map(|b| b.limit);
+        std::fs::write(dir.join(CHECKPOINTING), a.runs.to_string())?;
         self.record(
             &agent.name,
             "checkpoint_due",
-            json!({ "context_tokens": tokens, "session_usd": cost, "limit_tokens": s.build_checkpoint_tokens, "limit_usd": s.build_checkpoint_usd }),
+            json!({
+                "context_tokens": tokens,
+                "context_window": budget.and_then(|b| b.window),
+                "limit": limit,
+                "warn": budget.map(|b| b.warn),
+                "session_usd": cost,
+                "limit_usd": usd,
+                "reason": reason,
+            }),
+        );
+        let why = match (reason, limit) {
+            ("tokens", Some(limit)) => {
+                format!("Your context is {tokens} tokens, past your limit of {limit}.")
+            }
+            _ => format!("Your session has cost ${cost:.2}, past the build stage's ${usd:.2}."),
+        };
+        self.prompt(&agent.name, &format!("[drovr] {why} {CHECKPOINT_ASK}"))?;
+        Ok(true)
+    }
+
+    /// You ask an agent for a checkpoint now. A busy agent gets it as a
+    /// message, like anything else you send it.
+    pub fn request_checkpoint(&self, name: &str) -> Result<String> {
+        let agent = self.agent(name)?;
+        let dir = self.agent_dir(name);
+        // Asking again is fine, so a request it didn't act on is never stuck;
+        // once it has written one, there's nothing to ask.
+        if dir.join(REHYDRATE).exists() || dir.join(RESTART_PENDING).exists() {
+            bail!("{name} has already written its checkpoint; it continues fresh from it");
+        }
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join(CHECKPOINTING), agent.runs.to_string())?;
+        let window = self.known_window(&agent);
+        let budget = self.budget_of(&agent);
+        self.record(
+            name,
+            "checkpoint_due",
+            json!({
+                "context_tokens": agent.context_tokens,
+                "context_window": window,
+                "limit": budget.map(|b| b.limit),
+                "warn": budget.map(|b| b.warn),
+                "reason": "manual",
+            }),
         );
         self.prompt(
-            &agent.name,
+            name,
             &format!(
-                "[drovr] Your session is getting large ({tokens} tokens of context, ${cost:.2} so far). Write a checkpoint now with the `checkpoint` tool: what's done, what's left, the state of the branch, PR and tests, and decisions made since the blueprint. Then end your turn: drovr continues you in a fresh session that starts from it."
+                "[drovr] {} asked for a checkpoint. {CHECKPOINT_ASK}",
+                self.cfg.your_name()
             ),
-        )?;
-        Ok(true)
+        )
+    }
+
+    /// Whether an agent's checkpoint is waiting for you to restart it.
+    pub fn restart_pending(&self, name: &str) -> bool {
+        self.agent_dir(name).join(RESTART_PENDING).exists()
+    }
+
+    /// Continue a herdr lead or solo agent in a fresh session from the
+    /// checkpoint it wrote.
+    pub fn restart_from_checkpoint(&self, name: &str) -> Result<String> {
+        let dir = self.agent_dir(name);
+        let path = std::fs::read_to_string(dir.join(RESTART_PENDING))
+            .map_err(|_| anyhow!("{name} has no checkpoint waiting to restart from"))?;
+        let _ = std::fs::remove_file(dir.join(RESTART_PENDING));
+        let agent = self.agent(name)?;
+        self.store.set_agent(name, "status", "")?;
+        std::fs::write(dir.join(FRESH), "")?;
+        let text = self.rehydration(&agent, Path::new(path.trim()));
+        self.record(name, "rehydrated", json!({ "from": path.trim() }));
+        self.prompt(name, &text)
     }
 
     /// A stage agent whose next run starts a fresh session (after a
@@ -312,6 +463,9 @@ impl Engine {
             return Ok(None);
         }
         let _ = std::fs::remove_file(dir.join("resumed"));
+        self.store.reset_context(&agent.name)?;
+        let _ = std::fs::remove_file(dir.join(STARTED_HIGH));
+        let _ = std::fs::remove_file(dir.join(crate::context::WARNED));
         let id = if crate::harness::of(agent).picks_session_id() {
             uuid::Uuid::new_v4().to_string()
         } else {
@@ -322,9 +476,11 @@ impl Engine {
     }
 
     /// What a fresh build session starts from.
-    fn rehydration(&self, agent: &Agent, checkpoint: &Path) -> String {
+    pub(crate) fn rehydration(&self, agent: &Agent, checkpoint: &Path) -> String {
         let (folder, keys) = self.ticket_place(agent);
-        let ticket = keys.first().cloned().unwrap_or_default();
+        let Some(ticket) = keys.first().cloned() else {
+            return self.plain_rehydration(agent, checkpoint);
+        };
         let dir = ledger::dir(&self.cfg, &folder, &ticket);
         let mut handoffs: Vec<PathBuf> = std::fs::read_dir(dir.join("handoffs"))
             .into_iter()
@@ -398,6 +554,49 @@ impl Engine {
     }
 }
 
+impl Engine {
+    /// What a fresh session starts from for an agent without a ticket: its
+    /// checkpoint, its task, who it works with, and what's waiting for it.
+    fn plain_rehydration(&self, agent: &Agent, checkpoint: &Path) -> String {
+        let mut s = format!(
+            "[drovr] You're continuing as `{}` in a fresh session. Your last session was checkpointed; carry on from it.\n\nYour checkpoint ({}):\n\n{}\n",
+            agent.name,
+            checkpoint.display(),
+            std::fs::read_to_string(checkpoint).unwrap_or_default(),
+        );
+        if !agent.task.trim().is_empty() {
+            s += &format!("\nYour task, as first given:\n\n{}\n", agent.task.trim());
+        }
+        if !agent.group_name.is_empty() {
+            let lead = self
+                .store
+                .agents(Some(&agent.group_name))
+                .unwrap_or_default()
+                .into_iter()
+                .find(|a| a.role == "orchestrator" && a.name != agent.name);
+            s += &format!("\nYou're in group `{}`", agent.group_name);
+            if let Some(lead) = lead {
+                s += &format!(", led by `{}`", lead.name);
+            }
+            s += ".\n";
+        }
+        let unread = self
+            .store
+            .unread(&agent.name, &agent.group_name)
+            .unwrap_or_default();
+        if !unread.is_empty() {
+            s += "\nMessages waiting for you:\n";
+            for m in &unread {
+                s += &format!("- From {}: {}\n", self.cfg.display_name(&m.sender), m.body);
+            }
+            if let Some(last) = unread.last() {
+                let _ = self.store.mark_read(&agent.name, last.id);
+            }
+        }
+        s
+    }
+}
+
 fn or_none(s: &str) -> String {
     if s.is_empty() {
         "None.".into()
@@ -450,6 +649,293 @@ mod tests {
             })
             .unwrap();
         (dir, engine, id)
+    }
+
+    /// A group with no ticket, and a worker in it; and a solo agent.
+    fn ticketless(name: &str) -> (PathBuf, Engine, Agent, Agent) {
+        let (dir, engine, id) = setup_with(name, |c| c.workflow.enabled = false);
+        engine
+            .store
+            .add_group("plain", "", "", "/tmp", "", false)
+            .unwrap();
+        let worker = Agent {
+            name: format!("w-{id}"),
+            group_name: "plain".into(),
+            role: "worker".into(),
+            run_state: "working".into(),
+            task: "migrate the billing jobs".into(),
+            ..Agent::default()
+        };
+        let solo = Agent {
+            name: format!("s-{id}"),
+            role: "solo".into(),
+            run_state: "working".into(),
+            ..Agent::default()
+        };
+        engine.store.add_agent(&worker).unwrap();
+        engine.store.add_agent(&solo).unwrap();
+        (dir, engine, worker, solo)
+    }
+
+    #[test]
+    fn an_agent_without_a_ticket_checkpoints_into_its_groups_plans() {
+        let (dir, engine, worker, solo) = ticketless("cp-plain");
+        let a = json!({ "done": "d", "left": "l", "open": "waiting on the lead" });
+        let first = engine.checkpoint(&worker, &a).unwrap();
+        let want = dir.join(format!("plans/plain/checkpoints/{}-01.md", worker.name));
+        assert_eq!(first["checkpoint"], json!(want));
+        let doc = std::fs::read_to_string(&want).unwrap();
+        for part in ["## Done", "## Left", "## Open", "waiting on the lead"] {
+            assert!(doc.contains(part), "{part}: {doc}");
+        }
+        engine.checkpoint(&worker, &a).unwrap();
+        assert!(dir
+            .join(format!("plans/plain/checkpoints/{}-02.md", worker.name))
+            .exists());
+        engine.checkpoint(&solo, &a).unwrap();
+        assert!(dir
+            .join(format!("plans/checkpoints/{}-01.md", solo.name))
+            .exists());
+    }
+
+    #[test]
+    fn an_agent_without_a_ticket_continues_from_its_checkpoint_task_and_messages() {
+        let (_dir, engine, worker, _) = ticketless("cp-rehydrate");
+        let out = engine
+            .checkpoint(
+                &worker,
+                &json!({ "done": "half the jobs", "left": "the rest" }),
+            )
+            .unwrap();
+        engine
+            .store
+            .send("lead", &worker.name, "also do cron", "plain")
+            .unwrap();
+        let text = engine.rehydration(&worker, Path::new(out["checkpoint"].as_str().unwrap()));
+        for part in ["half the jobs", "migrate the billing jobs", "also do cron"] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert!(engine
+            .store
+            .unread(&worker.name, "plain")
+            .unwrap()
+            .is_empty());
+    }
+
+    fn kinds(engine: &Engine, kind: &str) -> Vec<Value> {
+        ledger::timeline(&engine.cfg, "SRE-3229")
+            .into_iter()
+            .filter(|e| e["kind"] == kind)
+            .collect()
+    }
+
+    /// A worker on the group's ticket, with no stage: how most workers run.
+    fn plain_worker(engine: &Engine, id: &str) -> Agent {
+        let w = Agent {
+            name: format!("w-{id}"),
+            group_name: "g".into(),
+            role: "worker".into(),
+            run_state: "working".into(),
+            ..Agent::default()
+        };
+        engine.store.add_agent(&w).unwrap();
+        w
+    }
+
+    #[test]
+    fn a_worker_without_a_stage_is_asked_for_a_checkpoint_past_the_limit() {
+        let (dir, engine, id) = setup("ctx-worker");
+        let worker = plain_worker(&engine, &id);
+        let end = |t: u64| json!({ "context_tokens": t });
+        assert!(!engine.after_run(&worker, &end(100_000), "").unwrap());
+        assert!(engine.after_run(&worker, &end(160_000), "").unwrap());
+        let asked = engine.store.queued(&worker.name).unwrap();
+        assert!(
+            asked[0].body.contains("past your limit of 150000"),
+            "{}",
+            asked[0].body
+        );
+        let got = kinds(&engine, "checkpoint_due");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0]["reason"], "tokens");
+        assert_eq!(got[0]["limit"], 150_000);
+        // Asked once until it writes one.
+        assert!(!engine.after_run(&worker, &end(170_000), "").unwrap());
+        cleanup(&dir, &engine);
+    }
+
+    #[test]
+    fn a_stage_uses_its_own_budget() {
+        let (dir, mut engine, id) = setup("ctx-stage");
+        engine.cfg.context.stages.insert(
+            "research".into(),
+            crate::config::ContextOverride {
+                limit_percent: Some(0),
+                limit_tokens: Some(0),
+                ..Default::default()
+            },
+        );
+        engine.cfg.context.stages.insert(
+            "build".into(),
+            crate::config::ContextOverride {
+                limit_tokens: Some(300_000),
+                ..Default::default()
+            },
+        );
+        let staged = |stage: &str| {
+            let mut a = plain_worker(&engine, &format!("{id}-{stage}"));
+            a.stage = stage.into();
+            engine.store.set_agent(&a.name, "stage", stage).unwrap();
+            a
+        };
+        let end = |t: u64| json!({ "context_tokens": t });
+        // Off for research: never asked.
+        let research = staged("research");
+        assert!(!engine.after_run(&research, &end(900_000), "").unwrap());
+        // Its own token limit for build.
+        let build = staged("build");
+        assert!(!engine.after_run(&build, &end(200_000), "").unwrap());
+        assert!(engine.after_run(&build, &end(310_000), "").unwrap());
+        // A stage with no entry gets the default.
+        let blueprint = staged("blueprint");
+        assert!(engine.after_run(&blueprint, &end(160_000), "").unwrap());
+        // So does its system prompt.
+        let prompt = |a: &Agent| crate::prompts::budget_prompt(a, engine.budget_of(a).as_ref());
+        assert!(
+            !prompt(&research).contains("token"),
+            "{}",
+            prompt(&research)
+        );
+        assert!(prompt(&build).contains("300000"), "{}", prompt(&build));
+        cleanup(&dir, &engine);
+    }
+
+    #[test]
+    fn no_limits_means_no_automatic_checkpoints() {
+        let (_dir, mut engine, worker, _) = ticketless("ctx-off");
+        engine.cfg.context.limit_percent = 0;
+        engine.cfg.context.limit_tokens = 0;
+        assert!(!engine
+            .after_run(&worker, &json!({ "context_tokens": 900_000 }), "")
+            .unwrap());
+    }
+
+    #[test]
+    fn a_session_that_starts_big_is_asked_again_only_after_it_grows() {
+        let (dir, engine, id) = setup("ctx-high");
+        let worker = plain_worker(&engine, &id);
+        // A fresh session whose first figure is over the warning line (120k).
+        engine.store.reset_context(&worker.name).unwrap();
+        engine
+            .store
+            .set_context(&worker.name, 130_000, None)
+            .unwrap();
+        let end = |t: u64| json!({ "context_tokens": t });
+        assert!(!engine.after_run(&worker, &end(160_000), "").unwrap());
+        assert!(!engine.after_run(&worker, &end(167_000), "").unwrap());
+        assert!(engine.after_run(&worker, &end(170_000), "").unwrap());
+        assert_eq!(kinds(&engine, "context_started_high").len(), 1);
+        cleanup(&dir, &engine);
+    }
+
+    #[test]
+    fn the_build_stage_still_checkpoints_on_cost_with_context_limits_off() {
+        let (dir, mut engine, id) = setup("build-usd");
+        engine.cfg.context.limit_percent = 0;
+        engine.cfg.context.limit_tokens = 0;
+        engine.cfg.stages.build_checkpoint_usd = 15.0;
+        let build = stage_agent(&engine, &format!("build-{id}"), "build");
+        let end = json!({ "context_tokens": 1000, "total_cost_usd": 16.0 });
+        assert!(engine.after_run(&build, &end, "").unwrap());
+        assert_eq!(kinds(&engine, "checkpoint_due")[0]["reason"], "usd");
+        cleanup(&dir, &engine);
+    }
+
+    #[test]
+    fn you_can_ask_any_agent_for_a_checkpoint_once_at_a_time() {
+        let (dir, engine, id) = setup("cp-manual");
+        let worker = plain_worker(&engine, &id);
+        // It's working: the request waits for it like any message.
+        engine.request_checkpoint(&worker.name).unwrap();
+        let queued = engine.store.queued(&worker.name).unwrap();
+        assert_eq!(queued.len(), 1);
+        assert!(
+            queued[0].body.contains("asked for a checkpoint"),
+            "{}",
+            queued[0].body
+        );
+        assert!(queued[0].body.contains("`checkpoint` tool"));
+        assert_eq!(kinds(&engine, "checkpoint_due")[0]["reason"], "manual");
+        // A request it didn't act on can be sent again: it's never stuck.
+        engine.request_checkpoint(&worker.name).unwrap();
+        assert_eq!(engine.store.queued(&worker.name).unwrap().len(), 2);
+        // Not once it has written one and waits for you to restart it.
+        std::fs::write(engine.agent_dir(&worker.name).join(RESTART_PENDING), "x").unwrap();
+        assert!(engine.request_checkpoint(&worker.name).is_err());
+        cleanup(&dir, &engine);
+    }
+
+    #[test]
+    fn an_ignored_checkpoint_ask_is_repeated_after_another_run() {
+        let (dir, engine, id) = setup("cp-ignored");
+        let worker = plain_worker(&engine, &id);
+        let end = |t: u64| json!({ "context_tokens": t });
+        assert!(engine.after_run(&worker, &end(160_000), "").unwrap());
+        // The run that answered the ask ended without a checkpoint.
+        engine.store.set_agent(&worker.name, "runs", "1").unwrap();
+        assert!(!engine.after_run(&worker, &end(165_000), "").unwrap());
+        // A run later, it's asked again.
+        engine.store.set_agent(&worker.name, "runs", "2").unwrap();
+        assert!(engine.after_run(&worker, &end(170_000), "").unwrap());
+        assert_eq!(kinds(&engine, "checkpoint_due").len(), 2);
+        cleanup(&dir, &engine);
+    }
+
+    #[test]
+    fn a_herdr_lead_waits_for_you_to_restart_it() {
+        let (dir, engine, id) = setup("cp-lead");
+        let lead = format!("lead-{id}");
+        engine.store.set_agent(&lead, "backend", "herdr").unwrap();
+        engine
+            .store
+            .set_agent(&lead, "session_id", "old-session")
+            .unwrap();
+        let me = engine.agent(&lead).unwrap();
+        engine
+            .checkpoint(
+                &me,
+                &json!({ "done": "planned the sprint", "left": "assign" }),
+            )
+            .unwrap();
+        assert!(engine.after_run(&me, &json!({}), "").unwrap());
+        assert!(engine.restart_pending(&lead));
+        assert_eq!(kinds(&engine, "restart_pending").len(), 1);
+        assert!(engine.store.queued(&lead).unwrap().is_empty());
+        assert!(engine
+            .agent(&lead)
+            .unwrap()
+            .status
+            .contains("restart when ready"));
+        // Its next run end doesn't restart it either.
+        assert!(!engine.after_run(&me, &json!({}), "").unwrap());
+        assert!(engine.store.queued(&lead).unwrap().is_empty());
+
+        // Restarted by you (as headless here, so the prompt queues).
+        engine
+            .store
+            .set_agent(&lead, "backend", "headless")
+            .unwrap();
+        engine.restart_from_checkpoint(&lead).unwrap();
+        assert!(!engine.restart_pending(&lead));
+        let queued = engine.store.queued(&lead).unwrap();
+        assert!(queued[0].body.contains("planned the sprint"));
+        let fresh = engine
+            .take_fresh(&engine.agent(&lead).unwrap())
+            .unwrap()
+            .unwrap();
+        assert_ne!(fresh.session_id, "old-session");
+        assert!(engine.restart_from_checkpoint(&lead).is_err());
+        cleanup(&dir, &engine);
     }
 
     /// `setup` for reviews, its agents' runs (and drovr's hook) `true`: they
@@ -759,7 +1245,7 @@ mod tests {
     #[test]
     fn the_build_stage_checkpoints_and_continues_fresh() {
         let (dir, mut engine, id) = setup("build");
-        engine.cfg.stages.build_checkpoint_tokens = 1000;
+        engine.cfg.context.limit_tokens = 1000;
         engine.cfg.stages.build_checkpoint_usd = 0.0;
         let build = stage_agent(&engine, &format!("build-{id}"), "build");
         engine
@@ -769,13 +1255,13 @@ mod tests {
         let build = engine.agent(&build.name).unwrap();
         let small = r#"{"type":"assistant","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":500}}}"#;
         let big = r#"{"type":"assistant","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":900,"cache_creation_input_tokens":200}}}"#;
-        assert!(!engine.after_stage_run(&build, &json!({}), small).unwrap());
-        assert!(engine.after_stage_run(&build, &json!({}), big).unwrap());
+        assert!(!engine.after_run(&build, &json!({}), small).unwrap());
+        assert!(engine.after_run(&build, &json!({}), big).unwrap());
         assert!(engine.store.queued(&build.name).unwrap()[0]
             .body
             .contains("Write a checkpoint now"));
         // Asked once until it writes one.
-        assert!(!engine.after_stage_run(&build, &json!({}), big).unwrap());
+        assert!(!engine.after_run(&build, &json!({}), big).unwrap());
 
         engine.record(
             &build.name,
@@ -792,7 +1278,7 @@ mod tests {
             PathBuf::from(cp["checkpoint"].as_str().unwrap()).ends_with("checkpoints/build-01.md")
         );
         // Its next end of run continues it fresh, from the checkpoint.
-        assert!(engine.after_stage_run(&build, &json!({}), small).unwrap());
+        assert!(engine.after_run(&build, &json!({}), small).unwrap());
         let rehydrate = &engine.store.queued(&build.name).unwrap()[1].body;
         assert!(rehydrate.contains("in a fresh session"));
         assert!(rehydrate.contains("API and tests"));

@@ -56,6 +56,14 @@ struct AgentView {
     queued: Vec<Message>,
     /// The releases it waits for.
     waits: Vec<drovr_core::store::ReleaseWait>,
+    /// Its context budget in tokens, and where it's warned; None when the
+    /// limits are off.
+    context_limit: Option<u64>,
+    context_warn: Option<u64>,
+    /// Its checkpoint is waiting for you to restart it.
+    restart_pending: bool,
+    /// Its current session started over the warning line.
+    context_started_high: bool,
 }
 
 #[derive(Serialize)]
@@ -82,16 +90,26 @@ async fn snapshot() -> Res<Snapshot> {
             .store
             .agents(None)?
             .into_iter()
-            .map(|a| AgentView {
-                state: e.display_state(&a),
-                pending: e.store.pending_count(&a.name).unwrap_or(0),
-                queued: e.store.queued(&a.name).unwrap_or_default(),
-                waits: waits
-                    .iter()
-                    .filter(|w| w.agent == a.name)
-                    .cloned()
-                    .collect(),
-                agent: a,
+            .map(|a| {
+                let budget = e.budget_of(&a);
+                AgentView {
+                    context_limit: budget.map(|b| b.limit),
+                    context_warn: budget.map(|b| b.warn),
+                    restart_pending: e.restart_pending(&a.name),
+                    context_started_high: drovr_core::context::started_high(
+                        a.context_baseline,
+                        budget.map(|b| b.warn),
+                    ),
+                    state: e.display_state(&a),
+                    pending: e.store.pending_count(&a.name).unwrap_or(0),
+                    queued: e.store.queued(&a.name).unwrap_or_default(),
+                    waits: waits
+                        .iter()
+                        .filter(|w| w.agent == a.name)
+                        .cloned()
+                        .collect(),
+                    agent: a,
+                }
             })
             .collect();
         let recent = e
@@ -405,6 +423,16 @@ async fn stop_group(group: String) -> Res<()> {
         Ok(())
     })
     .await
+}
+
+#[tauri::command]
+async fn checkpoint_agent(name: String) -> Res<String> {
+    blocking(move |e| e.request_checkpoint(&name)).await
+}
+
+#[tauri::command]
+async fn restart_agent(name: String) -> Res<String> {
+    blocking(move |e| e.restart_from_checkpoint(&name)).await
 }
 
 #[tauri::command]
@@ -1036,6 +1064,16 @@ pub fn run() {
         }
         std::thread::sleep(Duration::from_secs(4));
     });
+    // Models' context windows from models.dev, once a day.
+    std::thread::spawn(|| loop {
+        let home = config::home();
+        if drovr_core::catalogue::due(&home) {
+            if let Err(err) = drovr_core::catalogue::refresh(&home) {
+                eprintln!("drovr: fetching context windows from models.dev: {err:#}");
+            }
+        }
+        std::thread::sleep(Duration::from_secs(60 * 60));
+    });
     // The ticket workflow's watcher: Jira and PR status, polled as each
     // falls due (watch.jira_poll_secs, watch.pr_poll_secs).
     std::thread::spawn(|| loop {
@@ -1158,6 +1196,8 @@ pub fn run() {
             stop_agent,
             stop_group,
             resume_agent,
+            checkpoint_agent,
+            restart_agent,
             remove_agent,
             remove_group,
             attach_command,

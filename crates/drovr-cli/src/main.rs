@@ -36,6 +36,8 @@ usage:
   drovr wait <agent> <owner/repo> --clear    stop waiting on the repo
   drovr prompt <agent> <text...>             send an agent a prompt
   drovr stop <agent> | resume <agent> [text] stop or resume an agent
+  drovr checkpoint <agent>                   ask an agent for a checkpoint; it continues fresh from it
+  drovr restart <agent>                      continue a herdr lead or solo agent fresh from its checkpoint
   drovr rm <agent>                           stop and forget an agent
   drovr log <agent> [lines] [--pane]         an agent's output (--pane: a herdr agent's
                                              pane as it is on screen)
@@ -52,7 +54,24 @@ usage:
   drovr mcp --agent <name>                   (internal) MCP server for an agent
   drovr hook finished <agent>                (internal) called when a headless run exits
   drovr hook guard <agent> <pid> <log>       (internal) stops a builder's run not billing its own key
-  drovr hook permission <agent>              (internal) an OpenCode agent's permission prompt";
+  drovr hook permission <agent>              (internal) an OpenCode agent's permission prompt
+  drovr hook context <agent>                 (internal) after each tool call: keeps an agent's context, warns it near its limit";
+
+/// How long the context hook may take before it lets the tool call go on.
+const HOOK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Run `f`, giving up after `limit`. The context hook runs on every tool
+/// call, so it must never hold one up.
+fn with_deadline<T: Send + 'static>(
+    limit: std::time::Duration,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(limit).ok()
+}
 
 fn rest(args: &[String], from: usize) -> String {
     args.get(from..).map(|a| a.join(" ")).unwrap_or_default()
@@ -182,6 +201,32 @@ fn run() -> Result<()> {
         std::io::Read::read_to_string(&mut std::io::stdin(), &mut status)?;
         drovr_core::engine::save_status_line(name, &status)?;
         println!("{name}");
+        return Ok(());
+    }
+    // Claude Code's PostToolUse hook, after every tool call: it never fails
+    // the call or holds it up. Anything wrong goes to stderr; past its
+    // deadline (a locked database, say) it gives up quietly.
+    if cmd == "hook" && args.get(1).map(String::as_str) == Some("context") {
+        let name = arg(&args, 2, "agent")?.to_string();
+        let mut input = String::new();
+        let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
+        let input: serde_json::Value = serde_json::from_str(&input).unwrap_or_default();
+        let out = with_deadline(HOOK_DEADLINE, move || -> Result<Option<String>> {
+            let engine = Engine::open()?;
+            drovr_core::context::hook(&engine, &name, &input)
+        });
+        match out {
+            Some(Ok(Some(text))) => println!(
+                "{}",
+                serde_json::json!({ "hookSpecificOutput": {
+                    "hookEventName": "PostToolUse",
+                    "additionalContext": text,
+                } })
+            ),
+            Some(Ok(None)) => {}
+            Some(Err(e)) => eprintln!("drovr: context hook: {e}"),
+            None => eprintln!("drovr: context hook: gave up after {HOOK_DEADLINE:?}"),
+        }
         return Ok(());
     }
     let engine = Engine::open()?;
@@ -418,6 +463,11 @@ fn run() -> Result<()> {
             engine.prompt_from_you(arg(&args, 1, "agent")?, &rest(&args, 2))?
         ),
         "stop" => engine.stop_by_you(arg(&args, 1, "agent")?)?,
+        "checkpoint" => println!("{}", engine.request_checkpoint(arg(&args, 1, "agent")?)?),
+        "restart" => println!(
+            "{}",
+            engine.restart_from_checkpoint(arg(&args, 1, "agent")?)?
+        ),
         "resume" => println!(
             "{}",
             engine.resume_by_you(arg(&args, 1, "agent")?, &rest(&args, 2))?
@@ -534,6 +584,17 @@ mod tests {
 
     fn strings(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_slow_hook_gives_up_at_its_deadline() {
+        let quick = with_deadline(std::time::Duration::from_secs(5), || 7);
+        assert_eq!(quick, Some(7));
+        let slow = with_deadline(std::time::Duration::from_millis(20), || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            7
+        });
+        assert_eq!(slow, None);
     }
 
     #[test]

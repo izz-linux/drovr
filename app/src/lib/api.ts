@@ -9,6 +9,19 @@ export type Agent = {
   stage: string;
   /** The model it runs on; empty for the configured default. */
   model: string;
+  /** The context its session carries, in tokens, as of the last turn or step. */
+  context_tokens: number;
+  /** Its model's context window in tokens; 0 when unknown. */
+  context_window: number;
+  /** The context its current session started with. */
+  context_baseline: number;
+  /** Its context budget and warning line in tokens; null when the limits are off. */
+  context_limit: number | null;
+  context_warn: number | null;
+  /** Its checkpoint is waiting for you to restart it (herdr leads and solo agents). */
+  restart_pending: boolean;
+  /** Its current session started over the warning line (a big prompt or checkpoint). */
+  context_started_high: boolean;
   /** Your messages it hasn't read yet. */
   queued: Message[];
   /** The releases it waits for (wait_for_release, drovr wait). */
@@ -197,6 +210,10 @@ export const api = {
   stop: (name: string) => invoke<void>("stop_agent", { name }),
   stopGroup: (group: string) => invoke<void>("stop_group", { group }),
   resume: (name: string, text = "") => invoke<string>("resume_agent", { name, text }),
+  /** Ask it for a checkpoint now; it continues fresh from it. */
+  checkpoint: (name: string) => invoke<string>("checkpoint_agent", { name }),
+  /** Continue a herdr lead or solo agent fresh from the checkpoint it wrote. */
+  restart: (name: string) => invoke<string>("restart_agent", { name }),
   /** Returns a note about anything left behind (a worktree with uncommitted changes). */
   remove: (name: string) => invoke<string>("remove_agent", { name }),
   removeGroup: (group: string) => invoke<string>("remove_group", { group }),

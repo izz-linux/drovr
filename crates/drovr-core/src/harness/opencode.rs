@@ -651,6 +651,7 @@ fn live_session(db: &rusqlite::Connection, id: &str) -> Result<Option<Live>> {
         session: id.to_string(),
         total_cost_usd: cost,
         context_tokens: n(&t["input"]) + n(&t["cache"]["read"]) + n(&t["cache"]["write"]),
+        context_window: None,
         model: last["model"]["id"].as_str().unwrap_or("").to_string(),
     }))
 }
@@ -1334,6 +1335,7 @@ mod tests {
                 session: "ses_a".into(),
                 total_cost_usd: 1.25,
                 context_tokens: 9312,
+                context_window: None,
                 model: "claude-sonnet-5.5".into(),
             })
         );
