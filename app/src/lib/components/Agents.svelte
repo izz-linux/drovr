@@ -2,6 +2,7 @@
   import { api, ago, ticketsIn, type Agent, type Line } from "#lib/api.ts";
   import { app, act, toast } from "#lib/state.svelte.ts";
   import { md } from "#lib/md.ts";
+  import { contextLabel, contextLevel, contextTitle, fmtTokens } from "#lib/context.ts";
   import TerminalPanel from "./TerminalPanel.svelte";
 
   let lines = $state<Line[]>([]);
@@ -293,6 +294,8 @@
             <div class="row">
               <span class="name grow" class:lettered={a.role === "orchestrator"}>{a.role === "orchestrator" ? "★ " : ""}{a.name}</span>
               {#if a.stage}<span class="pill stage" title="Its stage in the ticket workflow">{a.stage}</span>{/if}
+              {#if a.context_tokens > 0}<span class="pill ctx-{contextLevel(a)}" title={contextTitle(a)}>{fmtTokens(a.context_tokens)}{a.context_window > 0 ? ` · ${Math.floor((a.context_tokens * 100) / a.context_window)}%` : ""}</span>{/if}
+              {#if a.restart_pending}<span class="pill ctx-warn" title="It wrote a checkpoint and waits for you to restart it">restart?</span>{/if}
               {#if overBudget(a)}<span class="pill cost" title={`Over your cost warning of $${costCap} (defaults.cost_warning_usd)`}>${a.cost_usd.toFixed(2)}</span>{/if}
               <span class="pill s-{a.state}">{a.state}</span>
             </div>
@@ -319,6 +322,11 @@
           {:else if current.state === "stopped" || current.state === "error" || current.state === "interrupted"}
             <button onclick={() => act(() => api.resume(current.name), "Resumed")}>Resume</button>
           {/if}
+          {#if current.restart_pending}
+            <button class="primary" onclick={() => act(() => api.restart(current.name), "Restarted from its checkpoint")} title="Continue it in a fresh session from the checkpoint it wrote">Restart now</button>
+          {:else}
+            <button onclick={() => act(() => api.checkpoint(current.name), "Asked for a checkpoint")} title="Have it write a checkpoint now and continue in a fresh session from it">Checkpoint &amp; restart</button>
+          {/if}
           <button onclick={attach} title="Open this session interactively">{app.snap.herdr ? "Open in herdr" : "Copy attach cmd"}</button>
           {#if herdrAgent}
             <button class:on={paneView} onclick={() => (paneView = !paneView)} title="Show its herdr pane's screen instead of the session">Pane</button>
@@ -336,6 +344,7 @@
           <span>{current.harness === "codex" ? "Codex · " : current.harness === "opencode" ? "OpenCode · " : ""}{current.backend}{current.pane ? ` · ${current.pane}` : ""}</span>
           {#if current.ticket}<span>{current.ticket}</span>{/if}
           <span title={current.cwd}>{current.cwd.replace(/^.*\/(.+\/.+)$/, "…/$1")}</span>
+          <span class="ctx-{contextLevel(current)}" title={contextTitle(current)}>{current.context_tokens > 0 || current.context_window > 0 ? contextLabel(current.context_tokens, current.context_window) : "no context yet"}</span>
           <span class:cost={overBudget(current)} title={overBudget(current) ? `Over your cost warning of $${costCap} (defaults.cost_warning_usd)` : "What its headless runs cost, at API list prices"}>{current.runs} runs · ${current.cost_usd.toFixed(2)}{overBudget(current) ? " ⚠" : ""}</span>
           <span>updated {ago(current.updated)} ago</span>
         </div>
@@ -448,6 +457,8 @@
   .queued .body { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 4.5em; overflow: hidden; }
   footer { display: flex; gap: 8px; padding: 10px 16px; border-top: 1px solid var(--border); align-items: flex-end; }
   .cost { color: var(--yellow); border-color: var(--yellow); }
+  .ctx-warn { color: var(--yellow); border-color: var(--yellow); }
+  .ctx-over { color: var(--red); border-color: var(--red); }
   .stage { color: var(--green); border-color: var(--green); }
   button.on { border-color: var(--accent); color: var(--accent); }
   button.armed, button.armed:hover { background: var(--red); color: #fff; border-color: var(--red); opacity: 1; }

@@ -3352,6 +3352,9 @@ fn result_line(v: &Value, harness: &dyn Harness, costs: &mut Costs) -> Line {
     if let Some(turns) = v["num_turns"].as_i64() {
         text += &format!(" · {turns} turns");
     }
+    if let Some(ctx) = v["context_tokens"].as_u64().filter(|t| *t > 0) {
+        text += &format!(" · {} context", crate::context::short(ctx));
+    }
     Line {
         kind: "final".into(),
         text,
@@ -3400,7 +3403,22 @@ fn run_logs() -> &'static Mutex<HashMap<PathBuf, RunLog>> {
 
 /// A run log's events, parsing only what was added since the last call.
 fn rendered_log(path: &Path, harness: &dyn Harness) -> Arc<Vec<Rendered>> {
-    rendered_log_by(path, &|v, run| harness.parse(v, run))
+    // The harness keeps its own state under "h"; the context of the latest
+    // step goes under "ctx", for the run's end when it doesn't say.
+    rendered_log_by(path, &|v, run| {
+        if let Some(t) = harness.context_tokens(&v.to_string()) {
+            run["ctx"] = json!(t);
+        }
+        match harness.parse(v, &mut run["h"]) {
+            Event::End(mut end) => {
+                if end["context_tokens"].is_null() && run["ctx"].is_u64() {
+                    end["context_tokens"] = run["ctx"].clone();
+                }
+                Event::End(end)
+            }
+            other => other,
+        }
+    })
 }
 
 /// A log of JSON lines read with `parse`, parsing only what was added
@@ -4562,7 +4580,7 @@ esac
                 "tool: shell ls",
                 "result: a.rs",
                 "text: Fixed.",
-                "final: finished in 2s · $0.250 · 1 turns",
+                "final: finished in 2s · $0.250 · 1 turns · 20 context",
                 // A long prompt sent through a file shows what the file said.
                 "prompt: A long ticket\nwith two lines",
             ]
@@ -5263,6 +5281,31 @@ esac
         let killed = engine.store.spend_since(0.0).unwrap().pop().unwrap();
         assert_eq!((killed.run, killed.cost_usd), (3, None));
         let _ = std::fs::remove_dir_all(engine.agent_dir(&name));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_runs_result_line_shows_the_context_it_ended_at() {
+        let dir = std::env::temp_dir().join(format!("drovr-ctxline-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("1.jsonl");
+        let log = [
+            json!({ "type": "assistant", "message": { "usage": { "input_tokens": 4000, "cache_read_input_tokens": 180_000 } } }),
+            json!({ "type": "result", "total_cost_usd": 0.5, "session_id": "s" }),
+        ]
+        .map(|v| v.to_string())
+        .join("\n");
+        std::fs::write(&path, log + "\n").unwrap();
+        let line = rendered_log(&path, &harness::CLAUDE)
+            .iter()
+            .find_map(|r| match r {
+                Rendered::Result(v) => {
+                    Some(result_line(v, &harness::CLAUDE, &mut Costs::default()))
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(line.text.contains("184k context"), "{}", line.text);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

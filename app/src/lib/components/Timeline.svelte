@@ -2,6 +2,7 @@
   import { api, type RecordEvent, type TicketRecord } from "#lib/api.ts";
   import { app, toast } from "#lib/state.svelte.ts";
   import Modal from "./Modal.svelte";
+  import { fmtTokens } from "#lib/context.ts";
 
   // A ticket's record: every run, question, answer, decision, message and
   // wake, oldest first, from the ledger.jsonl files in the plans folder.
@@ -66,6 +67,7 @@
     const line = String(s ?? "").trim().split("\n")[0];
     return line.length > max ? line.slice(0, max) + "…" : line;
   };
+  const ctx = (n: unknown) => (typeof n === "number" && n > 0 ? fmtTokens(n) : "?");
   const tokens = (t: any) => (t && (t.input != null || t.output != null) ? ` · ${t.input ?? 0} in, ${t.output ?? 0} out` : "");
 
   // One line for each kind of event; the rest of it is under the row.
@@ -75,12 +77,16 @@
       case "handoff": return [`Handoff: ${e.stage}`, `→ ${e.next ?? "done"} · ${first(e.summary, 120)}`];
       case "handoff_approved": return ["Handoff approved", `${e.stage} → ${e.next ?? "done"}${e.model ? ` · next on ${e.model}` : ""}`];
       case "handoff_sent_back": return ["Sent back", `${e.stage}: ${first(e.notes, 120)}`];
-      case "checkpoint_due": return ["Checkpoint due", `${e.context_tokens} tokens · $${(Number(e.session_usd) || 0).toFixed(2)}`];
+      case "checkpoint_due": return ["Checkpoint due", `${ctx(e.context_tokens)}${e.limit ? ` of ${ctx(e.limit)}` : ""} · ${e.reason === "manual" ? "you asked" : e.reason === "usd" ? `$${(Number(e.session_usd) || 0).toFixed(2)} session` : "past the limit"}`];
+      case "context_warned": return ["Context warning", `${ctx(e.tokens)} of ${ctx(e.limit)}`];
+      case "context_started_high": return ["Started high", `at ${ctx(e.baseline)}, over the warning line of ${ctx(e.warn)}`];
+      case "compacted": return ["Compacted by the CLI", `${ctx(e.from)} → ${ctx(e.to)}`];
+      case "restart_pending": return ["Waiting for you to restart", String(e.file ?? "")];
       case "checkpoint": return [`Checkpoint ${e.n}`, String(e.file ?? "")];
       case "rehydrated": return ["Fresh session", `from ${e.from}`];
       case "agent_removed": return ["Removed", ""];
       case "run_start": return [`Run ${e.run}`, `${e.model || "default model"} · ${e.session} session — ${first(e.prompt)}`];
-      case "run_end": return [`Run ${e.run} ${e.state}`, `$${(Number(e.cost_usd) || 0).toFixed(3)}${e.duration_ms ? ` · ${Math.round(e.duration_ms / 1000)}s` : ""}${tokens(e.tokens)}${e.models?.length ? ` · ${e.models.join(", ")}` : ""}`];
+      case "run_end": return [`Run ${e.run} ${e.state}`, `$${(Number(e.cost_usd) || 0).toFixed(3)}${e.duration_ms ? ` · ${Math.round(e.duration_ms / 1000)}s` : ""}${tokens(e.tokens)}${e.models?.length ? ` · ${e.models.join(", ")}` : ""}${e.context_tokens ? ` · ${ctx(e.context_tokens)} context` : ""}`];
       case "herdr_prompt": return ["Prompt (herdr)", first(e.prompt)];
       case "asked": return [ITEM[e.type] ?? e.type, first(e.title)];
       case "answered": return [`${e.status === "answered" ? "Answered" : e.status === "rejected" ? "Declined" : "Dismissed"}`, `${first(e.title, 80)} → ${first(e.answer, 120) || "(no answer)"}`];

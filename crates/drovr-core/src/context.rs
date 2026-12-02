@@ -106,6 +106,18 @@ pub fn hook(
     Ok(text)
 }
 
+/// A token count the way the app shows it: `950`, `184k`, `1.2M`.
+pub fn short(n: u64) -> String {
+    if n >= 1_000_000 {
+        let m = format!("{:.1}", n as f64 / 1_000_000.0);
+        format!("{}M", m.trim_end_matches(".0"))
+    } else if n >= 1000 {
+        format!("{}k", n / 1000)
+    } else {
+        n.to_string()
+    }
+}
+
 /// How full a known window is, in whole percent.
 pub fn percent(tokens: u64, window: Option<u64>) -> Option<u8> {
     let w = window.filter(|w| *w > 0)?;
@@ -268,6 +280,19 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(engine.agent_dir(&name));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tokens_read_short() {
+        for (n, want) in [
+            (950, "950"),
+            (184_000, "184k"),
+            (184_499, "184k"),
+            (1_000_000, "1M"),
+            (1_200_000, "1.2M"),
+        ] {
+            assert_eq!(short(n), want, "{n}");
+        }
     }
 
     #[test]

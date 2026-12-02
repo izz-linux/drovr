@@ -139,6 +139,7 @@ In the agent list, click a group's name to collapse or expand it; a collapsed gr
 
 The Agents view shows each agent's output as it runs: text, tool calls with their results, and the cost of each run. Costs are Claude Code's estimate at API list prices (`total_cost_usd`): what your plan actually charges may differ. Claude Code reports a running total for the whole conversation, so drovr counts only what each run added. OpenCode reports what each step cost, and drovr adds up each run's. The total next to an agent covers its headless runs and its herdr runs; Codex reports tokens rather than a cost. An agent that has cost more than `defaults.cost_warning_usd` ($10 by default) is flagged in yellow in the list and its header.
 
+- **Context:** next to the cost, each agent shows the context its session carries now: `184k · 18%` in the list, `184k / 1M · 18%` in its header (tokens, then the share of its model's window when drovr knows it). It turns yellow at the warning line and red past the limit; hover for the limit and where it comes from. Each run's **finished** line in the output, and each run in the ticket's timeline, shows the context it ended at, so you can watch it grow turn by turn. **Checkpoint & restart** asks the agent for a checkpoint now and continues it fresh from it (`drovr checkpoint <agent>`); **Restart now** shows when a herdr lead or solo agent has written one and waits for you. See [Context budget](#context-budget).
 - **Prompt:** type in the box and send. If the agent is busy, your text is queued: it shows above the box, marked **Queued**, until the agent reads it, either when it checks its messages or when its run ends. Each queued message has two buttons:
   - **Send now** stops the current run and starts a new one with that message, plus anything else waiting for the agent before it. The agent is told its last run was cut short.
   - **✕** takes the message back and puts its text in the box to edit.
@@ -980,6 +981,7 @@ drovr cleanup --dry-run                   # what archiving old plans and pruning
 drovr review https://github.com/o/r/pull/7   # start a read-only reviewer for a PR
 drovr review poll                         # look now for PRs to review
 drovr wait api o/lib v1.13.0              # correct the release an agent waits for
+drovr checkpoint pay-api-lead             # have an agent checkpoint and continue in a fresh session
 drovr config                              # where drovr reads its config and keeps its data
 drovr remote                              # the phone page's sign-in link and QR code
 ```

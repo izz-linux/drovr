@@ -237,6 +237,21 @@ drovr resume pay-api-sweeper "Continue with the cleanup"
 drovr rm pay-api-sweeper
 ```
 
+### Keep context in check
+
+Context is what each step of an agent's turn pays for again, so a big one makes every tool call expensive.
+
+1. **Watch it.** Each agent shows its context next to its cost: `184k · 18%` in the list, `184k / 1M · 18%` in its header. Yellow means it's past the warning line, red means past its limit. Each run's **finished** line, and each run in a ticket's timeline, shows the context the run ended at.
+2. **Set the budget** in Settings, under `[context]`: `limit_percent` of the model's window and `limit_tokens`, whichever is lower, and `warn_at_percent_of_limit`. If a model's window isn't known, add it under `[context.windows]`.
+3. **Let it run.** Agents are told their budget and warned mid-turn as they near it (Claude Code), then write a checkpoint and continue in a fresh session. Every agent is checked again when a run ends.
+4. **Do it now:** **Checkpoint & restart** in the agent's header, or `drovr checkpoint <agent>`. A busy agent gets the request as a message.
+5. **herdr leads and solo agents** wait for you after their checkpoint, since you may be typing in their pane: click **Restart now**, or run `drovr restart <agent>`.
+
+```sh
+drovr checkpoint pay-api-lead
+drovr restart pay-api-lead
+```
+
 ### Clean up old plans and Inbox items
 
 Both are off until you set them (`0` means off):
