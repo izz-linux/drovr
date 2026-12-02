@@ -38,7 +38,7 @@ pub const KINDS: &[&str] = &[
 const KEYS: &[&str] = &[
     "stages.models.",
     "stages.order",
-    "stages.build_checkpoint_tokens",
+    "context.limit_tokens",
     "stages.build_checkpoint_usd",
     "stages.tidy_on_close",
     "watch.rules.",
@@ -333,7 +333,8 @@ impl Engine {
         std::fs::write(dir.join("retro.json"), serde_json::to_string_pretty(&meta)?)?;
         let setup = json!({
             "stages": { "order": self.cfg.stages.order, "models": self.cfg.stages.models,
-                        "build_checkpoint_tokens": self.cfg.stages.build_checkpoint_tokens, "build_checkpoint_usd": self.cfg.stages.build_checkpoint_usd },
+                        "build_checkpoint_usd": self.cfg.stages.build_checkpoint_usd },
+            "context": { "limit_percent": self.cfg.context.limit_percent, "limit_tokens": self.cfg.context.limit_tokens },
             "watch.rules": self.cfg.watch.rules,
             "default_model": self.cfg.defaults.model,
         });
@@ -360,7 +361,7 @@ Don't propose again what {you} dismissed unless the evidence is new, and say wha
 {note}
 Look for rework (handoffs sent back, CI failures, changes requested), dismissals (Inbox items declined or dismissed, drafts discarded), misses (problems found late, PRs closed unmerged, decisions reversed), overrides (a stage's model changed at a handoff), and cost by stage and model. Then call `submit_proposals` with what you'd change, each with its evidence:
 - model: a stage's model, as {{"config": {{"key": "stages.models.<stage>", "value": "<model>"}}}}, written as the harness takes it (as in `started_as`). A cheaper model where rework stays low, a stronger one where rework costs more than it saves.
-- threshold: {{"config": {{"key": "stages.build_checkpoint_tokens" or "stages.build_checkpoint_usd", "value": <number>}}}}
+- threshold: {{"config": {{"key": "context.limit_tokens" or "stages.build_checkpoint_usd", "value": <number>}}}}
 - wake_rule: {{"config": {{"key": "watch.rules.<rule>", "value": "wake" | "ask" | "ignore"}}}}
 - process: a setting when it maps to one, else {{}} with, in why, what you checked (config keys, watch.rules, skills, drovr's MCP tools) and why none of them does it.{process_code}
 - skill_edit: {{"skill": {{"name": "<an existing skill>", "content": "<the whole new SKILL.md>"}}}}
@@ -1055,12 +1056,9 @@ mod tests {
             ),
             ("ask", "claude-haiku-5-5")
         );
-        let out = set_in(&out, "stages.build_checkpoint_tokens", &json!(90000)).unwrap();
+        let out = set_in(&out, "context.limit_tokens", &json!(90000)).unwrap();
         assert_eq!(
-            crate::config::parse(&out)
-                .unwrap()
-                .stages
-                .build_checkpoint_tokens,
+            crate::config::parse(&out).unwrap().context.limit_tokens,
             90000
         );
         let out = set_in("", "stages.order", &json!(["triage", "build"])).unwrap();
@@ -1087,6 +1085,15 @@ mod tests {
         assert!(
             check_change(&json!({ "config": { "key": "stages.models.", "value": "m" } })).is_err()
         );
+        // The context limit moved out of stages.
+        assert!(check_change(
+            &json!({ "config": { "key": "context.limit_tokens", "value": 90000 } })
+        )
+        .is_ok());
+        assert!(check_change(
+            &json!({ "config": { "key": "stages.build_checkpoint_tokens", "value": 90000 } })
+        )
+        .is_err());
         assert!(check_change(&json!({ "skill": { "name": "../evil", "content": "x" } })).is_err());
         assert!(
             check_change(&json!({ "skill": { "name": "release-risk", "content": "" } })).is_err()

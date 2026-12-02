@@ -1674,7 +1674,7 @@ impl Engine {
         crate::self_improve::on_run_end(self, &agent, &builder_end);
         // A stage agent may be asked for a checkpoint, or continued fresh.
         if (next == "idle" || next == "done")
-            && self.after_stage_run(&agent, &end, log.as_deref().unwrap_or(""))?
+            && self.after_run(&agent, &end, log.as_deref().unwrap_or(""))?
         {
             return Ok(());
         }
@@ -3198,7 +3198,7 @@ Plan the work, spawn workers with spawn_worker (or coordinate the agents already
             self.store.set_agent(&agent.name, "run_state", state)?;
             if ended {
                 let end = self.herdr_end_run(&agent, state)?;
-                if self.after_stage_run(&self.agent(&agent.name)?, &end, "")? {
+                if self.after_run(&self.agent(&agent.name)?, &end, "")? {
                     continue;
                 }
             }
@@ -5056,11 +5056,13 @@ esac
             ("cost", "build", 20.0, 0, true),
             ("tokens", "build", 0.5, 1000, true),
             ("under", "build", 0.5, 2000, false),
-            ("research", "research", 20.0, 1000, false),
+            // Any agent past the context limit; cost only counts for build.
+            ("research", "research", 0.5, 1000, true),
+            ("research-cost", "research", 20.0, 2000, false),
         ] {
             let (mut engine, name, dir) =
                 engine_with_herdr_agent(&format!("cp-{case}"), |a| a.stage = stage.into());
-            engine.cfg.stages.build_checkpoint_tokens = limit_tokens;
+            engine.cfg.context.limit_tokens = limit_tokens;
             status_line(&name, "s1", 0.0);
             engine.prompt(&name, "do it").unwrap();
             status_line(&name, "s1", total);

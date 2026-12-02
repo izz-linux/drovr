@@ -365,7 +365,7 @@ Turning it on doesn't change groups you already have: only groups created while 
 
 1. **Dispatch it as a group:** **Dispatch…** in Pipeline, or **Hand off to agents…** in Jira, defaults to **New group + orchestrator** with the workflow on. The `<ticket>-lead` starts the first stage (by default triage → research → blueprint → build → close).
 2. **Approve each handoff** in the Inbox: read it, change the next stage's model in the box if you want, and **Approve**, or **Send back** with notes. The finished stage's agent stops; the lead starts the next.
-3. **Long builds** write a checkpoint and continue in a fresh session once a session reaches `stages.build_checkpoint_tokens` or `stages.build_checkpoint_usd`.
+3. **Long sessions** write a checkpoint and continue fresh once an agent's context passes its budget (`[context]`), or a build session passes `stages.build_checkpoint_usd`. This applies to every agent, not only the build stage.
 4. **Models per stage:** `[stages.models]`, e.g. `triage = "claude-haiku-5-5"`.
 5. **Review builds as they happen:** set `stages.review = true`, `stages.models.review` to the reviewer's model and, optionally, `stages.review_skill` to a SKILL.md. Each build agent then gets `<builder>-review` alongside it. The builder messages it when something works, and it replies with findings and diffs. It can't edit files itself, and it stops when its builder does.
 

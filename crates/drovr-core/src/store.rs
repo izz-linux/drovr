@@ -231,7 +231,8 @@ pub struct Agent {
     pub context_tokens: i64,
     /// Its model's context window, in tokens; 0 when unknown.
     pub context_window: i64,
-    /// The context its current session started with, in tokens.
+    /// The context its current session started with, in tokens: 0 for a
+    /// session drovr didn't start fresh, -1 until a fresh one's first figure.
     pub context_baseline: i64,
 }
 
@@ -646,13 +647,13 @@ impl Store {
     }
 
     /// The context an agent's session carries now, and its model's window
-    /// when known (None keeps the one stored). The first figure of a session
-    /// is its starting point.
+    /// when known (None keeps the one stored). After `reset_context`, the
+    /// first figure is the fresh session's starting point.
     pub fn set_context(&self, name: &str, tokens: u64, window: Option<u64>) -> Result<()> {
         self.db.execute(
             "UPDATE agents SET context_tokens = ?1, \
              context_window = COALESCE(?2, context_window), \
-             context_baseline = CASE WHEN context_baseline = 0 THEN ?1 ELSE context_baseline END \
+             context_baseline = CASE WHEN context_baseline < 0 THEN ?1 ELSE context_baseline END \
              WHERE name = ?3",
             params![tokens as i64, window.map(|w| w as i64), name],
         )?;
@@ -662,7 +663,7 @@ impl Store {
     /// A fresh session: no context yet.
     pub fn reset_context(&self, name: &str) -> Result<()> {
         self.db.execute(
-            "UPDATE agents SET context_tokens = 0, context_window = 0, context_baseline = 0 WHERE name = ?1",
+            "UPDATE agents SET context_tokens = 0, context_window = 0, context_baseline = -1 WHERE name = ?1",
             params![name],
         )?;
         Ok(())
@@ -1447,22 +1448,22 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
+        // A session drovr didn't start fresh has no starting point.
         st.set_context("api", 40_000, Some(1_000_000)).unwrap();
         st.set_context("api", 90_000, None).unwrap();
         let a = st.agent("api").unwrap().unwrap();
         assert_eq!(
             (a.context_tokens, a.context_window, a.context_baseline),
-            (90_000, 1_000_000, 40_000)
+            (90_000, 1_000_000, 0)
         );
+        // After a checkpoint, the fresh session's first figure is its start.
         st.reset_context("api").unwrap();
         let a = st.agent("api").unwrap().unwrap();
-        assert_eq!(
-            (a.context_tokens, a.context_window, a.context_baseline),
-            (0, 0, 0)
-        );
+        assert_eq!((a.context_tokens, a.context_window), (0, 0));
         st.set_context("api", 12_000, Some(200_000)).unwrap();
+        st.set_context("api", 50_000, None).unwrap();
         let a = st.agent("api").unwrap().unwrap();
-        assert_eq!((a.context_tokens, a.context_baseline), (12_000, 12_000));
+        assert_eq!((a.context_tokens, a.context_baseline), (50_000, 12_000));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

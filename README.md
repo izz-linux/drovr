@@ -334,11 +334,11 @@ Part of the ticket workflow (`workflow.enabled`). A ticket goes through stages, 
   - **Approve:** the stage's agent stops, and the lead is told to start the next stage from that file. Change the model in the box first to run the next stage on another one.
   - **Send back** with notes: the agent gets them and hands off again. This counts as rework in the record.
   - **The last stage:** approving it removes the stopped stage agents (`stages.tidy_on_close`). Their sessions and the record stay.
-- **Build checkpoints:** once the build stage's context passes `stages.build_checkpoint_tokens` (150,000), or its session has cost `stages.build_checkpoint_usd` ($15), whichever comes first, drovr checks at the end of a run:
-  1. It asks the agent for a checkpoint (`checkpoints/build-NN.md`: done, left, branch/PR/test state, decisions).
-  2. It continues the agent in a fresh session that starts from that checkpoint, the handoffs, the decisions so far and the PR's status.
+- **Checkpoints:** every agent (leads, workers, reviewers, solo agents) has a context budget: `context.limit_percent` of its model's window or `context.limit_tokens`, whichever is lower (see [Context budget](#context-budget)). The build stage also checkpoints once its session has cost `stages.build_checkpoint_usd` ($15). Past the limit, drovr checks at the end of a run:
+  1. It asks the agent for a checkpoint: done, left, branch/PR/test state, decisions, and what's in flight. A ticket's agents write `checkpoints/<stage>-NN.md` in the ticket's folder; others write `<group>/checkpoints/<agent>-NN.md` in the plans folder.
+  2. It continues the agent in a fresh session that starts from that checkpoint (and, on a ticket, the handoffs, the decisions so far and the PR's status).
 
-  A long build doesn't carry its whole history, and you're not paying to re-read it.
+  A long run doesn't carry its whole history, and you're not paying to re-read it.
 - **Reviews alongside the build:** with `stages.review` on, drovr starts a reviewer with every build agent, `<builder>-review`. It isn't a stage in `stages.order`: it runs at the same time as its builder, in the builder's folder, on `stages.models.review`, with the same harness, and doesn't count toward `orchestrator.max_workers`.
   - The builder sends it each piece that works. The reviewer reviews it, following `stages.review_skill` when that's set, and replies with findings and proposed diffs. The builder applies them or says why not, and gets a final review of the whole change before it hands off.
   - The reviewer can't change files. Claude Code runs it with `--disallowedTools Edit,Write,MultiEdit,NotebookEdit`. OpenCode gets a `deny` rule for edits in the agent's config, which holds in herdr panes too, and drovr's plugin refuses edits. Codex runs it in the `read-only` sandbox. On Claude Code and OpenCode the shell can still write files: the reviewer is told not to.
@@ -361,7 +361,7 @@ Part of the ticket workflow (`workflow.enabled`), and it runs only when you star
 
    It also publishes a short report to Reports.
 3. **You decide:** proposals appear under **Retros** in Insights. **Approve** one at a time, or **Approve all**, or **Dismiss**. **Approve all** skips `skill_link`, `skill_unlink` and `drovr_change`, which you approve one at a time. Approving applies it:
-   - **Config changes:** written to your `config.toml` with its comments and layout kept. The file before the change is saved beside it as `config.toml.before-retro`. drovr only changes these keys: `stages.models.<stage>`, `stages.order`, `stages.build_checkpoint_tokens`, `stages.build_checkpoint_usd`, `stages.tidy_on_close`, `watch.rules.<rule>`, `watch.merged_transition`, `retro.model`, `watch.jira_poll_secs`, `watch.pr_poll_secs`, `agent_queries.model` and `reports.archive_after_days`. Anything else, such as `defaults.instructions` or `permissions.auto_allow`, is yours to change.
+   - **Config changes:** written to your `config.toml` with its comments and layout kept. The file before the change is saved beside it as `config.toml.before-retro`. drovr only changes these keys: `stages.models.<stage>`, `stages.order`, `context.limit_tokens`, `stages.build_checkpoint_usd`, `stages.tidy_on_close`, `watch.rules.<rule>`, `watch.merged_transition`, `retro.model`, `watch.jira_poll_secs`, `watch.pr_poll_secs`, `agent_queries.model` and `reports.archive_after_days`. Anything else, such as `defaults.instructions` or `permissions.auto_allow`, is yours to change.
    - **Skills:** written to `retro.skills_dir/<name>/SKILL.md` (`~/.claude/skills`), with the one it replaces kept beside it.
    - **Links:** written under `## Always load` in the standing file, with the file before the change kept beside it.
    - **The record:** every approval and dismissal goes into the tickets' records and the retro's `decisions.jsonl`. Every later retro is told about them, whichever tickets it's on.

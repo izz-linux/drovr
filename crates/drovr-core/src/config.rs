@@ -150,10 +150,8 @@ pub struct Stages {
     /// The model for each stage's agent; a stage that isn't listed (or is
     /// empty) uses the harness's default.
     pub models: std::collections::BTreeMap<String, String>,
-    /// The build stage starts a fresh session from a checkpoint once its
-    /// context passes this many tokens, or its session has cost this many
-    /// dollars, whichever comes first. 0 turns that limit off.
-    pub build_checkpoint_tokens: u64,
+    /// The build stage also checkpoints once its session has cost this many
+    /// dollars; its context limit is `[context]`. 0 turns this off.
     pub build_checkpoint_usd: f64,
     /// Remove stopped stage agents when the last stage's handoff is
     /// approved. Their sessions and the record stay.
@@ -174,7 +172,6 @@ impl Default for Stages {
                 .map(String::from)
                 .to_vec(),
             models: Default::default(),
-            build_checkpoint_tokens: 150_000,
             build_checkpoint_usd: 15.0,
             tidy_on_close: true,
             review: false,

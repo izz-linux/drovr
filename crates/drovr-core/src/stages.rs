@@ -19,6 +19,10 @@ use std::path::{Path, PathBuf};
 const CHECKPOINTING: &str = "checkpointing";
 const REHYDRATE: &str = "rehydrate";
 const FRESH: &str = "fresh";
+/// The current session started over the warning line; recorded once.
+const STARTED_HIGH: &str = "context-started-high";
+/// What an agent is asked to do when it's due a checkpoint.
+pub(crate) const CHECKPOINT_ASK: &str = "Write a checkpoint now with the `checkpoint` tool: what's done, what's left, the state of your branch, PR and tests, decisions, and anything in flight. Then end your turn: drovr continues you in a fresh session that starts from it.";
 
 impl Engine {
     /// Where an agent's ticket records are: its group's plans folder (or
@@ -288,13 +292,11 @@ impl Engine {
         )
     }
 
-    /// After a stage agent's run: ask the build stage for a checkpoint when
-    /// its session is past a limit, or continue it fresh from one it wrote.
+    /// After any agent's run: ask it for a checkpoint when its context is
+    /// past its budget (or, for the build stage, its session past
+    /// `build_checkpoint_usd`), or continue it fresh from one it wrote.
     /// True when it was prompted, so nothing else should wake it now.
-    pub(crate) fn after_stage_run(&self, agent: &Agent, end: &Value, log: &str) -> Result<bool> {
-        if !self.cfg.workflow.enabled || agent.stage.is_empty() {
-            return Ok(false);
-        }
+    pub(crate) fn after_run(&self, agent: &Agent, end: &Value, log: &str) -> Result<bool> {
         let dir = self.agent_dir(&agent.name);
         if let Ok(path) = std::fs::read_to_string(dir.join(REHYDRATE)) {
             let _ = std::fs::remove_file(dir.join(REHYDRATE));
@@ -304,32 +306,70 @@ impl Engine {
             self.prompt(&agent.name, &text)?;
             return Ok(true);
         }
-        if agent.stage != "build" || dir.join(CHECKPOINTING).exists() {
+        // Finished agents and ones already asked are left alone.
+        if dir.join(CHECKPOINTING).exists() || agent.status.starts_with("done:") {
             return Ok(false);
         }
-        let s = &self.cfg.stages;
         let tokens = end["context_tokens"]
             .as_u64()
-            .or_else(|| crate::harness::of(agent).context_tokens(log))
-            .unwrap_or(0);
-        let cost = end["total_cost_usd"].as_f64().unwrap_or(0.0);
-        let over_tokens = s.build_checkpoint_tokens > 0 && tokens >= s.build_checkpoint_tokens;
-        let over_cost = s.build_checkpoint_usd > 0.0 && cost >= s.build_checkpoint_usd;
-        if !(over_tokens || over_cost) {
-            return Ok(false);
+            .or_else(|| crate::harness::of(agent).context_tokens(log));
+        let stored = self.agent(&agent.name)?;
+        if let Some(t) = tokens.filter(|t| *t != stored.context_tokens.max(0) as u64) {
+            self.note_context(&stored, t, None)?;
         }
+        let a = self.agent(&agent.name)?;
+        let tokens = tokens.unwrap_or(a.context_tokens.max(0) as u64);
+        let window = (a.context_window > 0).then_some(a.context_window as u64);
+        let budget = crate::context::budget(&self.cfg, window);
+        let baseline = a.context_baseline.max(0) as u64;
+        // A session that started over the warning line (a big prompt, a big
+        // checkpoint) is asked again only once it has grown a quarter of
+        // its limit, so it can't loop and can't grow without bound.
+        let rearm = match budget {
+            Some(b) if baseline >= b.warn => {
+                if !dir.join(STARTED_HIGH).exists() {
+                    std::fs::write(dir.join(STARTED_HIGH), "")?;
+                    self.record(
+                        &agent.name,
+                        "context_started_high",
+                        json!({ "baseline": baseline, "warn": b.warn }),
+                    );
+                }
+                baseline + b.limit / 4
+            }
+            _ => 0,
+        };
+        let cost = end["total_cost_usd"].as_f64().unwrap_or(0.0);
+        let usd = self.cfg.stages.build_checkpoint_usd;
+        let reason = if budget.is_some_and(|b| tokens >= b.limit && tokens >= rearm) {
+            "tokens"
+        } else if agent.stage == "build" && usd > 0.0 && cost >= usd {
+            "usd"
+        } else {
+            return Ok(false);
+        };
+        let limit = budget.map(|b| b.limit);
         std::fs::write(dir.join(CHECKPOINTING), "")?;
         self.record(
             &agent.name,
             "checkpoint_due",
-            json!({ "context_tokens": tokens, "session_usd": cost, "limit_tokens": s.build_checkpoint_tokens, "limit_usd": s.build_checkpoint_usd }),
+            json!({
+                "context_tokens": tokens,
+                "context_window": window,
+                "limit": limit,
+                "warn": budget.map(|b| b.warn),
+                "session_usd": cost,
+                "limit_usd": usd,
+                "reason": reason,
+            }),
         );
-        self.prompt(
-            &agent.name,
-            &format!(
-                "[drovr] Your session is getting large ({tokens} tokens of context, ${cost:.2} so far). Write a checkpoint now with the `checkpoint` tool: what's done, what's left, the state of the branch, PR and tests, and decisions made since the blueprint. Then end your turn: drovr continues you in a fresh session that starts from it."
-            ),
-        )?;
+        let why = match (reason, limit) {
+            ("tokens", Some(limit)) => {
+                format!("Your context is {tokens} tokens, past your limit of {limit}.")
+            }
+            _ => format!("Your session has cost ${cost:.2}, past the build stage's ${usd:.2}."),
+        };
+        self.prompt(&agent.name, &format!("[drovr] {why} {CHECKPOINT_ASK}"))?;
         Ok(true)
     }
 
@@ -342,6 +382,7 @@ impl Engine {
         }
         let _ = std::fs::remove_file(dir.join("resumed"));
         self.store.reset_context(&agent.name)?;
+        let _ = std::fs::remove_file(dir.join(STARTED_HIGH));
         let id = if crate::harness::of(agent).picks_session_id() {
             uuid::Uuid::new_v4().to_string()
         } else {
@@ -596,6 +637,89 @@ mod tests {
             .unread(&worker.name, "plain")
             .unwrap()
             .is_empty());
+    }
+
+    fn kinds(engine: &Engine, kind: &str) -> Vec<Value> {
+        ledger::timeline(&engine.cfg, "SRE-3229")
+            .into_iter()
+            .filter(|e| e["kind"] == kind)
+            .collect()
+    }
+
+    /// A worker on the group's ticket, with no stage: how most workers run.
+    fn plain_worker(engine: &Engine, id: &str) -> Agent {
+        let w = Agent {
+            name: format!("w-{id}"),
+            group_name: "g".into(),
+            role: "worker".into(),
+            run_state: "working".into(),
+            ..Agent::default()
+        };
+        engine.store.add_agent(&w).unwrap();
+        w
+    }
+
+    #[test]
+    fn a_worker_without_a_stage_is_asked_for_a_checkpoint_past_the_limit() {
+        let (dir, engine, id) = setup("ctx-worker");
+        let worker = plain_worker(&engine, &id);
+        let end = |t: u64| json!({ "context_tokens": t });
+        assert!(!engine.after_run(&worker, &end(100_000), "").unwrap());
+        assert!(engine.after_run(&worker, &end(160_000), "").unwrap());
+        let asked = engine.store.queued(&worker.name).unwrap();
+        assert!(
+            asked[0].body.contains("past your limit of 150000"),
+            "{}",
+            asked[0].body
+        );
+        let got = kinds(&engine, "checkpoint_due");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0]["reason"], "tokens");
+        assert_eq!(got[0]["limit"], 150_000);
+        // Asked once until it writes one.
+        assert!(!engine.after_run(&worker, &end(170_000), "").unwrap());
+        cleanup(&dir, &engine);
+    }
+
+    #[test]
+    fn no_limits_means_no_automatic_checkpoints() {
+        let (_dir, mut engine, worker, _) = ticketless("ctx-off");
+        engine.cfg.context.limit_percent = 0;
+        engine.cfg.context.limit_tokens = 0;
+        assert!(!engine
+            .after_run(&worker, &json!({ "context_tokens": 900_000 }), "")
+            .unwrap());
+    }
+
+    #[test]
+    fn a_session_that_starts_big_is_asked_again_only_after_it_grows() {
+        let (dir, engine, id) = setup("ctx-high");
+        let worker = plain_worker(&engine, &id);
+        // A fresh session whose first figure is over the warning line (120k).
+        engine.store.reset_context(&worker.name).unwrap();
+        engine
+            .store
+            .set_context(&worker.name, 130_000, None)
+            .unwrap();
+        let end = |t: u64| json!({ "context_tokens": t });
+        assert!(!engine.after_run(&worker, &end(160_000), "").unwrap());
+        assert!(!engine.after_run(&worker, &end(167_000), "").unwrap());
+        assert!(engine.after_run(&worker, &end(170_000), "").unwrap());
+        assert_eq!(kinds(&engine, "context_started_high").len(), 1);
+        cleanup(&dir, &engine);
+    }
+
+    #[test]
+    fn the_build_stage_still_checkpoints_on_cost_with_context_limits_off() {
+        let (dir, mut engine, id) = setup("build-usd");
+        engine.cfg.context.limit_percent = 0;
+        engine.cfg.context.limit_tokens = 0;
+        engine.cfg.stages.build_checkpoint_usd = 15.0;
+        let build = stage_agent(&engine, &format!("build-{id}"), "build");
+        let end = json!({ "context_tokens": 1000, "total_cost_usd": 16.0 });
+        assert!(engine.after_run(&build, &end, "").unwrap());
+        assert_eq!(kinds(&engine, "checkpoint_due")[0]["reason"], "usd");
+        cleanup(&dir, &engine);
     }
 
     /// `setup` for reviews, its agents' runs (and drovr's hook) `true`: they
@@ -905,7 +1029,7 @@ mod tests {
     #[test]
     fn the_build_stage_checkpoints_and_continues_fresh() {
         let (dir, mut engine, id) = setup("build");
-        engine.cfg.stages.build_checkpoint_tokens = 1000;
+        engine.cfg.context.limit_tokens = 1000;
         engine.cfg.stages.build_checkpoint_usd = 0.0;
         let build = stage_agent(&engine, &format!("build-{id}"), "build");
         engine
@@ -915,13 +1039,13 @@ mod tests {
         let build = engine.agent(&build.name).unwrap();
         let small = r#"{"type":"assistant","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":500}}}"#;
         let big = r#"{"type":"assistant","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":900,"cache_creation_input_tokens":200}}}"#;
-        assert!(!engine.after_stage_run(&build, &json!({}), small).unwrap());
-        assert!(engine.after_stage_run(&build, &json!({}), big).unwrap());
+        assert!(!engine.after_run(&build, &json!({}), small).unwrap());
+        assert!(engine.after_run(&build, &json!({}), big).unwrap());
         assert!(engine.store.queued(&build.name).unwrap()[0]
             .body
             .contains("Write a checkpoint now"));
         // Asked once until it writes one.
-        assert!(!engine.after_stage_run(&build, &json!({}), big).unwrap());
+        assert!(!engine.after_run(&build, &json!({}), big).unwrap());
 
         engine.record(
             &build.name,
@@ -938,7 +1062,7 @@ mod tests {
             PathBuf::from(cp["checkpoint"].as_str().unwrap()).ends_with("checkpoints/build-01.md")
         );
         // Its next end of run continues it fresh, from the checkpoint.
-        assert!(engine.after_stage_run(&build, &json!({}), small).unwrap());
+        assert!(engine.after_run(&build, &json!({}), small).unwrap());
         let rehydrate = &engine.store.queued(&build.name).unwrap()[1].body;
         assert!(rehydrate.contains("in a fresh session"));
         assert!(rehydrate.contains("API and tests"));
