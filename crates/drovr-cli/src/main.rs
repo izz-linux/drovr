@@ -36,6 +36,8 @@ usage:
   drovr wait <agent> <owner/repo> --clear    stop waiting on the repo
   drovr prompt <agent> <text...>             send an agent a prompt
   drovr stop <agent> | resume <agent> [text] stop or resume an agent
+  drovr checkpoint <agent>                   ask an agent for a checkpoint; it continues fresh from it
+  drovr restart <agent>                      continue a herdr lead or solo agent fresh from its checkpoint
   drovr rm <agent>                           stop and forget an agent
   drovr log <agent> [lines] [--pane]         an agent's output (--pane: a herdr agent's
                                              pane as it is on screen)
@@ -418,6 +420,11 @@ fn run() -> Result<()> {
             engine.prompt_from_you(arg(&args, 1, "agent")?, &rest(&args, 2))?
         ),
         "stop" => engine.stop_by_you(arg(&args, 1, "agent")?)?,
+        "checkpoint" => println!("{}", engine.request_checkpoint(arg(&args, 1, "agent")?)?),
+        "restart" => println!(
+            "{}",
+            engine.restart_from_checkpoint(arg(&args, 1, "agent")?)?
+        ),
         "resume" => println!(
             "{}",
             engine.resume_by_you(arg(&args, 1, "agent")?, &rest(&args, 2))?

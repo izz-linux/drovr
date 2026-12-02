@@ -494,6 +494,8 @@ Agent and group names are lowercase letters, digits, `-` and `_`, starting with 
 | `drovr prompt <agent> <text…>` | Send an agent a prompt (queued if it's busy) |
 | `drovr stop <agent>` | Stop an agent's current run |
 | `drovr resume <agent> [text…]` | Resume a stopped, failed or interrupted agent |
+| `drovr checkpoint <agent>` | Ask an agent for a checkpoint now; it continues in a fresh session from it. A busy agent gets the request as a message |
+| `drovr restart <agent>` | Continue a herdr lead or solo agent in a fresh session from the checkpoint it wrote (they wait for you; see [Keep context in check](#keep-context-in-check)) |
 | `drovr rm <agent>` | Stop an agent and forget it; says if its worktree was kept |
 | `drovr log <agent> [lines] [--pane]` | Show an agent's output. A herdr agent's is its session, as for a headless agent; `--pane` shows its pane's screen |
 | `drovr attach <agent>` | Print a command that opens the agent's session in a terminal |

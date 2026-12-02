@@ -19,6 +19,8 @@ use std::path::{Path, PathBuf};
 const CHECKPOINTING: &str = "checkpointing";
 const REHYDRATE: &str = "rehydrate";
 const FRESH: &str = "fresh";
+/// A herdr lead's or solo agent's checkpoint, waiting for you to restart it.
+const RESTART_PENDING: &str = "restart-pending";
 /// The current session started over the warning line; recorded once.
 const STARTED_HIGH: &str = "context-started-high";
 /// What an agent is asked to do when it's due a checkpoint.
@@ -300,14 +302,34 @@ impl Engine {
         let dir = self.agent_dir(&agent.name);
         if let Ok(path) = std::fs::read_to_string(dir.join(REHYDRATE)) {
             let _ = std::fs::remove_file(dir.join(REHYDRATE));
+            // A herdr lead or solo agent may be the pane you're typing in:
+            // it waits for you to restart it.
+            if agent.backend == "herdr" && matches!(agent.role.as_str(), "orchestrator" | "solo") {
+                std::fs::write(dir.join(RESTART_PENDING), path.trim())?;
+                self.store.set_agent(
+                    &agent.name,
+                    "status",
+                    "checkpoint saved: restart when ready",
+                )?;
+                self.record(
+                    &agent.name,
+                    "restart_pending",
+                    json!({ "file": path.trim() }),
+                );
+                return Ok(true);
+            }
             std::fs::write(dir.join(FRESH), "")?;
             let text = self.rehydration(agent, Path::new(path.trim()));
             self.record(&agent.name, "rehydrated", json!({ "from": path.trim() }));
             self.prompt(&agent.name, &text)?;
             return Ok(true);
         }
-        // Finished agents and ones already asked are left alone.
-        if dir.join(CHECKPOINTING).exists() || agent.status.starts_with("done:") {
+        // Finished agents, ones already asked, and ones waiting for you to
+        // restart them are left alone.
+        if dir.join(CHECKPOINTING).exists()
+            || dir.join(RESTART_PENDING).exists()
+            || agent.status.starts_with("done:")
+        {
             return Ok(false);
         }
         let tokens = end["context_tokens"]
@@ -371,6 +393,58 @@ impl Engine {
         };
         self.prompt(&agent.name, &format!("[drovr] {why} {CHECKPOINT_ASK}"))?;
         Ok(true)
+    }
+
+    /// You ask an agent for a checkpoint now. A busy agent gets it as a
+    /// message, like anything else you send it.
+    pub fn request_checkpoint(&self, name: &str) -> Result<String> {
+        let agent = self.agent(name)?;
+        let dir = self.agent_dir(name);
+        if dir.join(CHECKPOINTING).exists() || dir.join(RESTART_PENDING).exists() {
+            bail!("{name} already has a checkpoint pending");
+        }
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join(CHECKPOINTING), "")?;
+        let window = (agent.context_window > 0).then_some(agent.context_window as u64);
+        let budget = crate::context::budget(&self.cfg, window);
+        self.record(
+            name,
+            "checkpoint_due",
+            json!({
+                "context_tokens": agent.context_tokens,
+                "context_window": window,
+                "limit": budget.map(|b| b.limit),
+                "warn": budget.map(|b| b.warn),
+                "reason": "manual",
+            }),
+        );
+        self.prompt(
+            name,
+            &format!(
+                "[drovr] {} asked for a checkpoint. {CHECKPOINT_ASK}",
+                self.cfg.your_name()
+            ),
+        )
+    }
+
+    /// Whether an agent's checkpoint is waiting for you to restart it.
+    pub fn restart_pending(&self, name: &str) -> bool {
+        self.agent_dir(name).join(RESTART_PENDING).exists()
+    }
+
+    /// Continue a herdr lead or solo agent in a fresh session from the
+    /// checkpoint it wrote.
+    pub fn restart_from_checkpoint(&self, name: &str) -> Result<String> {
+        let dir = self.agent_dir(name);
+        let path = std::fs::read_to_string(dir.join(RESTART_PENDING))
+            .map_err(|_| anyhow!("{name} has no checkpoint waiting to restart from"))?;
+        let _ = std::fs::remove_file(dir.join(RESTART_PENDING));
+        let agent = self.agent(name)?;
+        self.store.set_agent(name, "status", "")?;
+        std::fs::write(dir.join(FRESH), "")?;
+        let text = self.rehydration(&agent, Path::new(path.trim()));
+        self.record(name, "rehydrated", json!({ "from": path.trim() }));
+        self.prompt(name, &text)
     }
 
     /// A stage agent whose next run starts a fresh session (after a
@@ -719,6 +793,73 @@ mod tests {
         let end = json!({ "context_tokens": 1000, "total_cost_usd": 16.0 });
         assert!(engine.after_run(&build, &end, "").unwrap());
         assert_eq!(kinds(&engine, "checkpoint_due")[0]["reason"], "usd");
+        cleanup(&dir, &engine);
+    }
+
+    #[test]
+    fn you_can_ask_any_agent_for_a_checkpoint_once_at_a_time() {
+        let (dir, engine, id) = setup("cp-manual");
+        let worker = plain_worker(&engine, &id);
+        // It's working: the request waits for it like any message.
+        engine.request_checkpoint(&worker.name).unwrap();
+        let queued = engine.store.queued(&worker.name).unwrap();
+        assert_eq!(queued.len(), 1);
+        assert!(
+            queued[0].body.contains("asked for a checkpoint"),
+            "{}",
+            queued[0].body
+        );
+        assert!(queued[0].body.contains("`checkpoint` tool"));
+        assert_eq!(kinds(&engine, "checkpoint_due")[0]["reason"], "manual");
+        assert!(engine.request_checkpoint(&worker.name).is_err());
+        assert_eq!(engine.store.queued(&worker.name).unwrap().len(), 1);
+        cleanup(&dir, &engine);
+    }
+
+    #[test]
+    fn a_herdr_lead_waits_for_you_to_restart_it() {
+        let (dir, engine, id) = setup("cp-lead");
+        let lead = format!("lead-{id}");
+        engine.store.set_agent(&lead, "backend", "herdr").unwrap();
+        engine
+            .store
+            .set_agent(&lead, "session_id", "old-session")
+            .unwrap();
+        let me = engine.agent(&lead).unwrap();
+        engine
+            .checkpoint(
+                &me,
+                &json!({ "done": "planned the sprint", "left": "assign" }),
+            )
+            .unwrap();
+        assert!(engine.after_run(&me, &json!({}), "").unwrap());
+        assert!(engine.restart_pending(&lead));
+        assert_eq!(kinds(&engine, "restart_pending").len(), 1);
+        assert!(engine.store.queued(&lead).unwrap().is_empty());
+        assert!(engine
+            .agent(&lead)
+            .unwrap()
+            .status
+            .contains("restart when ready"));
+        // Its next run end doesn't restart it either.
+        assert!(!engine.after_run(&me, &json!({}), "").unwrap());
+        assert!(engine.store.queued(&lead).unwrap().is_empty());
+
+        // Restarted by you (as headless here, so the prompt queues).
+        engine
+            .store
+            .set_agent(&lead, "backend", "headless")
+            .unwrap();
+        engine.restart_from_checkpoint(&lead).unwrap();
+        assert!(!engine.restart_pending(&lead));
+        let queued = engine.store.queued(&lead).unwrap();
+        assert!(queued[0].body.contains("planned the sprint"));
+        let fresh = engine
+            .take_fresh(&engine.agent(&lead).unwrap())
+            .unwrap()
+            .unwrap();
+        assert_ne!(fresh.session_id, "old-session");
+        assert!(engine.restart_from_checkpoint(&lead).is_err());
         cleanup(&dir, &engine);
     }
 
