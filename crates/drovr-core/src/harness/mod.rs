@@ -224,6 +224,14 @@ pub trait Harness: Sync {
         None
     }
 
+    /// The context a session carries now, from what its CLI hands drovr's
+    /// per-step hook (`drovr hook context`): tokens, and the window when it
+    /// says. None when this CLI has no such hook or the input can't be read.
+    fn step_context(&self, hook_input: &Value) -> Option<(u64, Option<u64>)> {
+        let _ = hook_input;
+        None
+    }
+
     // -- finding sessions -----------------------------------------------------
 
     /// The CLI's own transcript of a session, which Code review and the
@@ -476,7 +484,8 @@ mod tests {
         );
         let args = claude(&other);
         assert_eq!(flag(&args, "--add-dir"), None);
-        assert_eq!(flag(&args, "--settings"), None);
+        let settings: Value = serde_json::from_str(&flag(&args, "--settings").unwrap()).unwrap();
+        assert!(settings.get("permissions").is_none());
 
         let codex = |a: &Agent, sandbox: &str| {
             let mut cfg = cfg.clone();

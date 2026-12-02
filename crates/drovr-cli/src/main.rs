@@ -54,7 +54,8 @@ usage:
   drovr mcp --agent <name>                   (internal) MCP server for an agent
   drovr hook finished <agent>                (internal) called when a headless run exits
   drovr hook guard <agent> <pid> <log>       (internal) stops a builder's run not billing its own key
-  drovr hook permission <agent>              (internal) an OpenCode agent's permission prompt";
+  drovr hook permission <agent>              (internal) an OpenCode agent's permission prompt
+  drovr hook context <agent>                 (internal) after each tool call: keeps an agent's context, warns it near its limit";
 
 fn rest(args: &[String], from: usize) -> String {
     args.get(from..).map(|a| a.join(" ")).unwrap_or_default()
@@ -215,6 +216,25 @@ fn run() -> Result<()> {
                 let req: serde_json::Value = serde_json::from_str(&req)?;
                 let answer = drovr_core::harness::opencode::permission(engine, &name, &req)?;
                 println!("{answer}");
+            }
+            // Claude Code's PostToolUse hook, after every tool call. It never
+            // fails the call: anything wrong goes to stderr.
+            Some("context") => {
+                let name = arg(&args, 2, "agent")?.to_string();
+                let mut input = String::new();
+                let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
+                let input = serde_json::from_str(&input).unwrap_or_default();
+                match drovr_core::context::hook(&engine, &name, &input) {
+                    Ok(Some(text)) => println!(
+                        "{}",
+                        serde_json::json!({ "hookSpecificOutput": {
+                            "hookEventName": "PostToolUse",
+                            "additionalContext": text,
+                        } })
+                    ),
+                    Ok(None) => {}
+                    Err(e) => eprintln!("drovr: context hook: {e}"),
+                }
             }
             _ => bail!("unknown hook"),
         },

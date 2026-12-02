@@ -47,6 +47,65 @@ pub fn budget(cfg: &Config, window: Option<u64>) -> Option<Budget> {
     })
 }
 
+/// The agent was warned it's near its limit, this session.
+pub(crate) const WARNED: &str = "context-warned";
+
+/// What the agent is told after a step: nothing below the warning line;
+/// once, past it; every step, past the limit.
+pub fn warning(tokens: u64, b: &Budget, already_warned: bool) -> Option<String> {
+    let limit = b.limit;
+    if tokens >= limit {
+        Some(format!("[drovr] Your context is {tokens}, past your {limit}-token limit. Call `checkpoint` now and end your turn."))
+    } else if tokens >= b.warn && !already_warned {
+        Some(format!("[drovr] Your context is {tokens} of your {limit}-token limit. Finish the step you're on, then call `checkpoint` and end your turn."))
+    } else {
+        None
+    }
+}
+
+/// `drovr hook context <agent>`, after each tool call: keep the agent's
+/// context, and the text to warn it with, if any. Anything it can't read
+/// is no warning: the hook must never get in a tool call's way.
+pub fn hook(
+    engine: &crate::Engine,
+    name: &str,
+    input: &serde_json::Value,
+) -> anyhow::Result<Option<String>> {
+    let Ok(Some(agent)) = engine.store.agent(name) else {
+        return Ok(None);
+    };
+    let h = crate::harness::of(&agent);
+    let Some((tokens, reported)) = h.step_context(input) else {
+        return Ok(None);
+    };
+    if tokens.abs_diff(agent.context_tokens.max(0) as u64) >= 1000 {
+        engine.note_context(&agent, tokens, reported)?;
+    }
+    let model = crate::harness::model_of(h, &agent, &engine.cfg);
+    let Some(b) = budget(&engine.cfg, window_for(&engine.cfg, &model, reported)) else {
+        return Ok(None);
+    };
+    // A session that started over the warning line hears nothing until it
+    // has grown a quarter of its limit (see `Engine::after_run`).
+    let baseline = agent.context_baseline.max(0) as u64;
+    if baseline >= b.warn && tokens < baseline + b.limit / 4 {
+        return Ok(None);
+    }
+    let marker = engine.agent_dir(name).join(WARNED);
+    let warned = marker.exists();
+    let text = warning(tokens, &b, warned);
+    if text.is_some() && !warned {
+        std::fs::create_dir_all(engine.agent_dir(name))?;
+        std::fs::write(&marker, "")?;
+        engine.record(
+            name,
+            "context_warned",
+            serde_json::json!({ "tokens": tokens, "limit": b.limit }),
+        );
+    }
+    Ok(text)
+}
+
 /// How full a known window is, in whole percent.
 pub fn percent(tokens: u64, window: Option<u64>) -> Option<u8> {
     let w = window.filter(|w| *w > 0)?;
@@ -101,6 +160,114 @@ mod tests {
         c.context.windows.insert("claude-opus-5".into(), 500_000);
         assert_eq!(window_for(&c, "claude-opus-5-5", None), Some(500_000));
         assert_eq!(window_for(&c, "claude-opus-4-1", None), Some(1_000_000));
+    }
+
+    #[test]
+    fn the_warning_depends_on_the_line_crossed() {
+        let b = Budget {
+            limit: 150_000,
+            warn: 120_000,
+            window: None,
+        };
+        assert_eq!(warning(110_000, &b, false), None);
+        let first = warning(125_000, &b, false).unwrap();
+        assert!(first.contains("Finish the step"), "{first}");
+        assert!(
+            first.contains("125000 of your 150000-token limit"),
+            "{first}"
+        );
+        assert_eq!(warning(125_000, &b, true), None);
+        let over = warning(151_000, &b, true).unwrap();
+        assert!(over.contains("now"), "{over}");
+    }
+
+    fn hook_engine(case: &str) -> (crate::Engine, String, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("drovr-hook-{case}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = Config::default();
+        cfg.workflow.enabled = true;
+        cfg.reports.dir = dir.join("plans").display().to_string();
+        let engine = crate::Engine::with(
+            crate::Store::open(&dir.join("t.db")).unwrap(),
+            cfg,
+            "drovr".into(),
+        );
+        let name = format!("hook-{case}-{}", std::process::id());
+        engine
+            .store
+            .add_agent(&crate::store::Agent {
+                name: name.clone(),
+                harness: "claude".into(),
+                model: "claude-opus-5-5".into(),
+                ticket: "SRE-1".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        (engine, name, dir)
+    }
+
+    fn transcript(dir: &std::path::Path, tokens: u64) -> serde_json::Value {
+        let path = dir.join(format!("t-{tokens}.jsonl"));
+        let line = serde_json::json!({ "type": "assistant", "message": { "usage": { "input_tokens": 1, "cache_read_input_tokens": tokens - 1 } } });
+        std::fs::write(&path, format!("{{\"type\":\"user\"}}\n{line}\n")).unwrap();
+        serde_json::json!({ "hook_event_name": "PostToolUse", "transcript_path": path })
+    }
+
+    #[test]
+    fn the_hook_warns_once_then_at_the_limit() {
+        let (engine, name, dir) = hook_engine("warn");
+        assert_eq!(
+            hook(&engine, &name, &transcript(&dir, 50_000)).unwrap(),
+            None
+        );
+        assert_eq!(engine.agent(&name).unwrap().context_tokens, 50_000);
+        let first = hook(&engine, &name, &transcript(&dir, 125_000)).unwrap();
+        assert!(first.unwrap().contains("Finish the step"));
+        assert_eq!(
+            hook(&engine, &name, &transcript(&dir, 130_000)).unwrap(),
+            None
+        );
+        let over = hook(&engine, &name, &transcript(&dir, 155_000)).unwrap();
+        assert!(over.unwrap().contains("now"));
+        let warned: Vec<_> = crate::ledger::timeline(&engine.cfg, "SRE-1")
+            .into_iter()
+            .filter(|e| e["kind"] == "context_warned")
+            .collect();
+        assert_eq!(warned.len(), 1);
+        let _ = std::fs::remove_dir_all(engine.agent_dir(&name));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_hook_says_nothing_without_a_readable_transcript() {
+        let (engine, name, dir) = hook_engine("bad");
+        let truncated = dir.join("cut.jsonl");
+        std::fs::write(&truncated, "{\"type\":\"assistant\",\"message\":{\"us").unwrap();
+        for input in [
+            serde_json::json!({}),
+            serde_json::json!({ "transcript_path": dir.join("missing.jsonl") }),
+            serde_json::json!({ "transcript_path": truncated }),
+        ] {
+            assert_eq!(hook(&engine, &name, &input).unwrap(), None, "{input}");
+        }
+        assert_eq!(
+            hook(&engine, "nobody", &serde_json::json!({})).unwrap(),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_hook_is_quiet_with_the_limits_off() {
+        let (mut engine, name, dir) = hook_engine("off");
+        engine.cfg.context.limit_percent = 0;
+        engine.cfg.context.limit_tokens = 0;
+        assert_eq!(
+            hook(&engine, &name, &transcript(&dir, 900_000)).unwrap(),
+            None
+        );
+        let _ = std::fs::remove_dir_all(engine.agent_dir(&name));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

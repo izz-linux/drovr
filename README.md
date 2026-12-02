@@ -297,6 +297,17 @@ drovr records what each run cost, in its database (`drovr.db` in its state folde
 - **Models go by one name,** however the run was started (`opus`, or a gateway's path in OpenCode); the name it was started with is kept too.
 - **Earlier runs** are added once, from the tickets' records, the first time the app runs with the log. Records don't say whether a zero cost was reported, so those count as unknown.
 
+### Context budget
+
+Every step of a turn sends the agent's whole session to the model again, so an agent carrying 400k tokens of context pays for about 400k tokens on each tool call. drovr keeps each agent under a budget and has it continue in a fresh session before it gets there.
+
+- **The budget** is `context.limit_percent` (60) of the model's context window or `context.limit_tokens` (150,000), whichever is lower; `0` turns either off. The window comes from Claude Code's status line when it reports one, and otherwise from `context.windows`, by model-id prefix. A model with no known window uses only `context.limit_tokens`.
+- **Agents know it.** Each agent's instructions give its limit and where it'll be warned, and ask it to checkpoint at a natural boundary (after a commit, a review round, a finished subtask) once it's past about half.
+- **Warned mid-turn (Claude Code).** After every tool call, a `PostToolUse` hook (`drovr hook context`) reads the session's context. Past `context.warn_at_percent_of_limit` (80%) of the limit, the agent is told once to finish its step and checkpoint; past the limit, it's told on every step to checkpoint now. The hook never blocks a tool call. OpenCode and Codex have no such hook in drovr, so they're checked only when a run ends.
+- **Checked when a run ends (every harness).** An agent past its limit is asked for a checkpoint, then continues in a fresh session from it. A session that starts over the warning line (a huge prompt or checkpoint) is shown as **started high** and asked again only once it has grown another quarter of its limit, so it can't loop.
+- **herdr leads and solo agents wait for you.** Their pane may be the one you're typing in, so after they checkpoint they show **Restart now** (or `drovr restart <agent>`) instead of restarting on their own. herdr workers and every headless agent restart straight away.
+- **When the CLI compacts on its own,** for example because the limit is set close to the window, a sharp drop in context shows as **Compacted by the CLI** in the record. `context.limit_percent` can be at most 90, so drovr acts first.
+
 ### Insights
 
 **Insights** (⌘0) adds up the spend log, whether or not the workflow is on:
@@ -764,7 +775,7 @@ Agents read text other people write (tickets, pages, Slack messages), and that t
 | `publish_report` | Save an HTML report to your plans folder; the same title again replaces it (`keep_versions` keeps the old one, only when the human asks) |
 | `spawn_worker`, `stop_agent` | Orchestrators only. With `workflow.enabled`, in a group made with it on, `spawn_worker` takes a `stage` and a `model` |
 | `handoff` | A stage agent ends its stage; you approve it or send it back. Only with `workflow.enabled`, in a group made with it on |
-| `checkpoint` | The build stage writes where it is, to continue in a fresh session. Only with `workflow.enabled`, in a group made with it on |
+| `checkpoint` | Any agent writes down where it is (done, left, state, decisions, what's in flight), to continue in a fresh session: when drovr asks, when you press **Checkpoint & restart**, or on its own near its context limit |
 | `submit_proposals` | A retro's agent submits its proposals, each with evidence. Only with `workflow.enabled` |
 | `report_ready` | A self-improvement builder's work is committed: drovr checks its commits, signs them, pushes its branch and opens the PR with the given title and description. Needs the proposal **building**. Builders only |
 | `report_done` | Mark the task finished, with a summary |

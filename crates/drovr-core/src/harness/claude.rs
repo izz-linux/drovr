@@ -117,6 +117,22 @@ impl Harness for Claude {
             .collect()
     }
 
+    /// The `PostToolUse` hook gets the session's transcript: its last
+    /// assistant message, read from the file's tail so a long session stays
+    /// quick on every tool call.
+    fn step_context(&self, hook_input: &Value) -> Option<(u64, Option<u64>)> {
+        use std::io::{Read, Seek, SeekFrom};
+        let path = hook_input["transcript_path"].as_str()?;
+        let mut f = std::fs::File::open(path).ok()?;
+        let len = f.metadata().ok()?.len();
+        f.seek(SeekFrom::Start(len.saturating_sub(TRANSCRIPT_TAIL)))
+            .ok()?;
+        let mut tail = Vec::new();
+        f.read_to_end(&mut tail).ok()?;
+        let tokens = self.context_tokens(&String::from_utf8_lossy(&tail))?;
+        Some((tokens, None))
+    }
+
     /// The last assistant message's input: fresh, read from the cache and
     /// written to it, which is everything the model was given.
     fn context_tokens(&self, log: &str) -> Option<u64> {
@@ -207,6 +223,9 @@ fn headless_start(run: &Run) -> Vec<String> {
     args
 }
 
+/// How much of a transcript's end the context hook reads, in bytes.
+const TRANSCRIPT_TAIL: u64 = 512 * 1024;
+
 /// A builder's own flags, apart from your usual Claude Code setup: no
 /// `claude.extra_args` or memory settings, only user settings, its own budget
 /// and model, and every permission through drovr.
@@ -266,9 +285,24 @@ fn claude_common(run: &Run) -> Vec<String> {
     if let Some(source) = super::retro_source(cfg, run.agent) {
         args.extend(["--add-dir".into(), source.display().to_string()]);
     }
-    if let Some(settings) = crate::memory::settings(cfg, run.agent) {
-        args.extend(["--settings".into(), settings.to_string()]);
-    }
+    let mut settings = crate::memory::settings(cfg, run.agent).unwrap_or_else(|| json!({}));
+    // After every tool call, drovr checks the context and warns the agent
+    // as it nears its budget.
+    settings["hooks"] = json!({
+        "PostToolUse": [{
+            "matcher": "*",
+            "hooks": [{
+                "type": "command",
+                "command": format!(
+                    "DROVR_HOME={} {} hook context {}",
+                    quote(&run.home.display().to_string()),
+                    quote(&run.cli.display().to_string()),
+                    quote(&run.agent.name),
+                ),
+            }],
+        }],
+    });
+    args.extend(["--settings".into(), settings.to_string()]);
     args.extend(cfg.claude.extra_args.iter().cloned());
     args
 }
@@ -478,7 +512,12 @@ mod tests {
                 session: Session::New,
             })
         };
-        assert!(!run(&cfg).contains(&"--settings".to_string()));
+        // Without shared memory, only the context hook.
+        let args = run(&cfg);
+        let at = args.iter().position(|a| a == "--settings").unwrap();
+        let s: Value = serde_json::from_str(&args[at + 1]).unwrap();
+        assert!(s.get("autoMemoryDirectory").is_none());
+        assert!(s["hooks"]["PostToolUse"].is_array());
         cfg.memory.dir = "/m/memory".into();
         let args = run(&cfg);
         let at = args.iter().position(|a| a == "--settings").unwrap();
@@ -512,6 +551,42 @@ mod tests {
         assert_eq!(reviewer[at(&reviewer).unwrap() + 1], "user");
         assert!(at(&args("worker")).is_none());
         assert!(!args("pr-reviewer").contains(&"--strict-mcp-config".to_string()));
+    }
+
+    #[test]
+    fn every_claude_run_gets_the_context_hook() {
+        let a = Agent {
+            name: "worker".into(),
+            session_id: "s".into(),
+            ..Agent::default()
+        };
+        with(&a, Session::New, |run| {
+            let args = Claude.headless_args(run).unwrap();
+            let at = args
+                .iter()
+                .position(|x| x == "--settings")
+                .expect("--settings");
+            let settings: Value = serde_json::from_str(&args[at + 1]).unwrap();
+            let cmd = settings["hooks"]["PostToolUse"][0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap();
+            assert!(cmd.ends_with("hook context worker"), "{cmd}");
+            assert_eq!(settings["hooks"]["PostToolUse"][0]["matcher"], "*");
+        });
+    }
+
+    #[test]
+    fn a_steps_context_comes_from_the_transcript_tail() {
+        let dir = std::env::temp_dir().join(format!("drovr-step-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.jsonl");
+        let filler = "{\"type\":\"user\",\"message\":{\"content\":\"x\"}}\n".repeat(20_000);
+        let last = r#"{"type":"assistant","message":{"usage":{"input_tokens":5,"cache_read_input_tokens":995}}}"#;
+        std::fs::write(&path, format!("{last}\n{filler}{last}\n")).unwrap();
+        let got = Claude.step_context(&json!({ "transcript_path": path }));
+        assert_eq!(got, Some((1000, None)));
+        assert_eq!(Claude.step_context(&json!({})), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
