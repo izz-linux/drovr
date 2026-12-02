@@ -4,6 +4,7 @@
 pub mod cleanup;
 pub mod config;
 pub mod confluence;
+pub mod context;
 pub mod datadog;
 pub mod engine;
 pub mod harness;

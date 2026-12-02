@@ -73,10 +73,19 @@ merged = "ask"                # plus Jira drafts
 pr_closed = "ask"
 jira_changed = "ask"          # status, assignee, comments, or it left the sprint
 
+[context]                     # every agent writes a checkpoint and continues in a fresh session before its context gets too big
+limit_percent = 60            # ...past this share of its model's window (at most 90; 0 = off)
+limit_tokens = 150000         # ...or this many tokens, whichever comes first (0 = off; both 0 turns automatic checkpoints off)
+warn_at_percent_of_limit = 80 # warn the agent mid-turn this far toward the limit, so it checkpoints at a good moment
+[context.windows]             # context windows for models the CLI doesn't report, by prefix of the model id (longest wins)
+"claude-opus" = 1000000
+"claude-sonnet" = 1000000
+"claude-haiku" = 200000
+"gpt-" = 400000
+
 [stages]                      # the ticket workflow's stages: one agent each, spawned by the group's lead; you approve every handoff
 order = ["triage", "research", "blueprint", "build", "close"]
-build_checkpoint_tokens = 150000   # the build stage checkpoints and starts a fresh session past this much context (0 = off)
-build_checkpoint_usd = 15          # ...or once its session has cost this much (0 = off)
+build_checkpoint_usd = 15          # the build stage also checkpoints once its session has cost this much (0 = off); its context limit is [context]
 tidy_on_close = true               # remove stopped stage agents when the last handoff is approved
 review = false                     # pair each build agent with a reviewer that can't edit files and proposes diffs to it
 review_skill = ""                  # a SKILL.md the build reviewers and PR reviewers follow, e.g. "~/.claude/skills/code-review/SKILL.md"

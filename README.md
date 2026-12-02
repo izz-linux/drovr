@@ -826,8 +826,11 @@ drovr reads `~/.config/drovr/config.toml`. Every key is optional, and [`config.e
 | `jira.ticket_skill` | `""` | The skill an agent follows to write a ticket for its own task (New agent → **Create a Jira ticket**), e.g. `"~/.claude/skills/ticket-writing/SKILL.md"`; empty asks for a summary, description and acceptance criteria |
 | `stages.order` | triage, research, blueprint, build, close | The ticket workflow's stages, in order |
 | `stages.models.<stage>` | none | The model a stage's agent runs on (e.g. `stages.models.triage = "claude-haiku-5-5"`); `stages.models.review` is also the model of build reviewers and PR reviewers |
-| `stages.build_checkpoint_tokens` | `150000` | The build stage checkpoints and starts fresh past this much context; `0` turns it off |
-| `stages.build_checkpoint_usd` | `15` | …or once its session has cost this much; `0` turns it off |
+| `context.limit_percent` | `60` | Every agent writes a checkpoint and starts fresh once its context passes this share of its model's window; at most `90`, `0` turns it off |
+| `context.limit_tokens` | `150000` | …or this many tokens, whichever comes first; `0` turns it off. Before `[context]` this was `stages.build_checkpoint_tokens`, which is still read when `context.limit_tokens` isn't set |
+| `context.warn_at_percent_of_limit` | `80` | Warn the agent mid-turn this far toward its limit |
+| `context.windows.<prefix>` | Opus and Sonnet 1M, Haiku 200k, `gpt-` 400k | Context windows for models whose CLI doesn't report one, by prefix of the model id; the longest prefix wins |
+| `stages.build_checkpoint_usd` | `15` | The build stage also checkpoints once its session has cost this much; `0` turns it off |
 | `stages.tidy_on_close` | `true` | Remove stopped stage agents when the last stage's handoff is approved |
 | `stages.review` | `false` | Pair each build agent with a reviewer that runs alongside it, can't edit files, and proposes diffs to it (see [Reviews alongside the build](#stages)); its model is `stages.models.review` |
 | `stages.review_skill` | `""` | A SKILL.md the build reviewers and PR reviewers follow, e.g. `"~/.claude/skills/code-review/SKILL.md"`; empty, they review on their own |
