@@ -145,6 +145,11 @@ pub trait Harness: Sync {
     /// Its effort for agents with none of their own or by model.
     fn default_effort<'a>(&self, cfg: &'a Config) -> &'a str;
 
+    /// Why this run can't get its agent's effort, when it can't.
+    fn effort_skipped(&self, _run: &Run) -> Option<String> {
+        None
+    }
+
     /// Whether drovr picks the session ID before the first run. When it
     /// doesn't, the run reports one (`Event::Session`) and drovr keeps it.
     fn picks_session_id(&self) -> bool;

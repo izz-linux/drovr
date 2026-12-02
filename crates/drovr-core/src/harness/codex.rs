@@ -127,6 +127,10 @@ fn codex_common(run: &Run) -> Result<Vec<String>> {
     if !model.is_empty() {
         args.extend(["-m".into(), model]);
     }
+    let (effort, _) = super::effort_of(&Codex, run.agent, cfg);
+    if !effort.is_empty() {
+        args.extend(["-c".into(), format!("model_reasoning_effort={effort}")]);
+    }
     args.extend(cfg.codex.extra_args.iter().cloned());
     Ok(args)
 }
@@ -234,6 +238,26 @@ fn codex_event(v: &Value) -> Event {
 mod tests {
     use super::*;
     use crate::harness::testing::{agent, with};
+
+    #[test]
+    fn codex_gets_its_effort_as_reasoning_effort() {
+        let mut cfg = Config::default();
+        let args = |cfg: Config| {
+            crate::harness::testing::with_config(&agent(""), Session::New, cfg, |r| {
+                Codex.headless_args(r).unwrap()
+            })
+        };
+        assert!(!args(cfg.clone())
+            .iter()
+            .any(|a| a.starts_with("model_reasoning_effort")));
+        cfg.codex.effort = "high".into();
+        let got = args(cfg);
+        let i = got
+            .iter()
+            .position(|a| a == "model_reasoning_effort=high")
+            .unwrap();
+        assert_eq!(got[i - 1], "-c");
+    }
 
     #[test]
     fn codex_args() {

@@ -254,6 +254,9 @@ fn builder_args(run: &Run) -> Vec<String> {
     if !si.model.trim().is_empty() {
         args.extend(["--model".into(), si.model.trim().to_string()]);
     }
+    if !run.agent.effort.trim().is_empty() {
+        args.extend(["--effort".into(), run.agent.effort.trim().to_string()]);
+    }
     let disallowed = super::disallowed(run.cfg, run.agent);
     if !disallowed.is_empty() {
         args.push("--disallowedTools".into());
@@ -277,6 +280,10 @@ fn claude_common(run: &Run) -> Vec<String> {
     let model = super::model_of(&Claude, run.agent, cfg);
     if !model.is_empty() {
         args.extend(["--model".into(), model]);
+    }
+    let (effort, _) = super::effort_of(&Claude, run.agent, cfg);
+    if !effort.is_empty() {
+        args.extend(["--effort".into(), effort]);
     }
     let disallowed = super::disallowed(cfg, run.agent);
     if !disallowed.is_empty() {
@@ -478,6 +485,45 @@ mod tests {
     use super::*;
     use crate::harness::testing::{agent, with};
     use crate::store::Agent;
+
+    #[test]
+    fn claude_gets_its_effort_and_a_builder_only_its_own() {
+        use crate::harness::testing::with_config;
+        let effort = |args: &[String]| {
+            args.iter()
+                .position(|a| a == "--effort")
+                .map(|i| args[i + 1].clone())
+        };
+        let mut cfg = Config::default();
+        let a = agent("s1");
+        let args = with_config(&a, Session::New, cfg.clone(), |r| {
+            Claude.headless_args(r).unwrap()
+        });
+        assert_eq!(effort(&args), None);
+        cfg.defaults.effort = "high".into();
+        let args = with_config(&a, Session::New, cfg.clone(), |r| {
+            Claude.headless_args(r).unwrap()
+        });
+        assert_eq!(effort(&args).as_deref(), Some("high"));
+        // A self-improvement builder keeps clear of your work setup: only
+        // its own effort (self_improve.effort, stored on it).
+        let builder = Agent {
+            stage: crate::self_improve::STAGE.into(),
+            ..agent("s1")
+        };
+        let args = with_config(&builder, Session::New, cfg.clone(), |r| {
+            Claude.headless_args(r).unwrap()
+        });
+        assert_eq!(effort(&args), None);
+        let builder = Agent {
+            effort: "low".into(),
+            ..builder
+        };
+        let args = with_config(&builder, Session::New, cfg, |r| {
+            Claude.headless_args(r).unwrap()
+        });
+        assert_eq!(effort(&args).as_deref(), Some("low"));
+    }
 
     #[test]
     fn a_runs_end_gives_its_main_models_context_window() {
