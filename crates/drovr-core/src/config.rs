@@ -65,6 +65,10 @@ impl Default for Context {
                 ("claude-opus", 1_000_000),
                 ("claude-sonnet", 1_000_000),
                 ("claude-haiku", 200_000),
+                // Claude Code's aliases.
+                ("opus", 1_000_000),
+                ("sonnet", 1_000_000),
+                ("haiku", 200_000),
                 ("gpt-", 400_000),
             ]
             .into_iter()

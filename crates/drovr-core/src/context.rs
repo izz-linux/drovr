@@ -74,6 +74,14 @@ pub fn hook(
     let Ok(Some(agent)) = engine.store.agent(name) else {
         return Ok(None);
     };
+    // It has written its checkpoint, or waits for you to restart it: there's
+    // nothing more to ask of it this session.
+    let dir = engine.agent_dir(name);
+    if dir.join(crate::stages::REHYDRATE).exists()
+        || dir.join(crate::stages::RESTART_PENDING).exists()
+    {
+        return Ok(None);
+    }
     let h = crate::harness::of(&agent);
     let Some((tokens, reported)) = h.step_context(input) else {
         return Ok(None);
@@ -81,6 +89,8 @@ pub fn hook(
     if tokens.abs_diff(agent.context_tokens.max(0) as u64) >= 1000 {
         engine.note_context(&agent, tokens, reported)?;
     }
+    // A fresh session's first figure has just become its starting point.
+    let agent = engine.store.agent(name)?.unwrap_or(agent);
     let model = crate::harness::model_of(h, &agent, &engine.cfg);
     let Some(b) = budget(&engine.cfg, window_for(&engine.cfg, &model, reported)) else {
         return Ok(None);
@@ -104,6 +114,12 @@ pub fn hook(
         );
     }
     Ok(text)
+}
+
+/// Whether a fresh session started over its warning line (`baseline` is
+/// the agent's `context_baseline`).
+pub fn started_high(baseline: i64, warn: Option<u64>) -> bool {
+    warn.is_some_and(|w| baseline > 0 && baseline as u64 >= w)
 }
 
 /// A token count the way the app shows it: `950`, `184k`, `1.2M`.
@@ -168,6 +184,10 @@ mod tests {
             Some(200_000)
         );
         assert_eq!(window_for(&c, "mystery", None), None);
+        // Claude Code's model aliases.
+        assert_eq!(window_for(&c, "opus", None), Some(1_000_000));
+        assert_eq!(window_for(&c, "sonnet", None), Some(1_000_000));
+        assert_eq!(window_for(&c, "haiku", None), Some(200_000));
         assert_eq!(window_for(&c, "", None), None);
         c.context.windows.insert("claude-opus-5".into(), 500_000);
         assert_eq!(window_for(&c, "claude-opus-5-5", None), Some(500_000));
@@ -267,6 +287,56 @@ mod tests {
             None
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_hook_lets_a_fresh_session_that_starts_big_settle() {
+        let (mut engine, name, dir) = hook_engine("fresh");
+        engine.cfg.context.limit_tokens = 50_000;
+        engine.store.reset_context(&name).unwrap();
+        // Its first step is already past the limit: its prompt and checkpoint.
+        assert_eq!(
+            hook(&engine, &name, &transcript(&dir, 52_000)).unwrap(),
+            None
+        );
+        assert!(!engine.agent_dir(&name).join(WARNED).exists());
+        // Once it has grown a quarter of its limit, it hears about it.
+        assert!(hook(&engine, &name, &transcript(&dir, 65_000))
+            .unwrap()
+            .is_some());
+        let _ = std::fs::remove_dir_all(engine.agent_dir(&name));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_hook_is_quiet_once_the_agent_has_checkpointed() {
+        let (engine, name, dir) = hook_engine("done");
+        let me = engine.agent(&name).unwrap();
+        engine
+            .checkpoint(&me, &serde_json::json!({ "done": "d", "left": "l" }))
+            .unwrap();
+        assert_eq!(
+            hook(&engine, &name, &transcript(&dir, 155_000)).unwrap(),
+            None
+        );
+        // Nor while a herdr lead waits for you to restart it.
+        let agent_dir = engine.agent_dir(&name);
+        let _ = std::fs::remove_file(agent_dir.join("rehydrate"));
+        std::fs::write(agent_dir.join("restart-pending"), "x").unwrap();
+        assert_eq!(
+            hook(&engine, &name, &transcript(&dir, 156_000)).unwrap(),
+            None
+        );
+        let _ = std::fs::remove_dir_all(engine.agent_dir(&name));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_session_started_high_when_its_start_is_over_the_warning_line() {
+        assert!(started_high(130_000, Some(120_000)));
+        assert!(!started_high(0, Some(120_000)));
+        assert!(!started_high(-1, Some(120_000)));
+        assert!(!started_high(130_000, None));
     }
 
     #[test]

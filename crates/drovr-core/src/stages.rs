@@ -17,10 +17,10 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 const CHECKPOINTING: &str = "checkpointing";
-const REHYDRATE: &str = "rehydrate";
+pub(crate) const REHYDRATE: &str = "rehydrate";
 const FRESH: &str = "fresh";
 /// A herdr lead's or solo agent's checkpoint, waiting for you to restart it.
-const RESTART_PENDING: &str = "restart-pending";
+pub(crate) const RESTART_PENDING: &str = "restart-pending";
 /// The current session started over the warning line; recorded once.
 const STARTED_HIGH: &str = "context-started-high";
 /// What an agent is asked to do when it's due a checkpoint.
@@ -324,13 +324,20 @@ impl Engine {
             self.prompt(&agent.name, &text)?;
             return Ok(true);
         }
-        // Finished agents, ones already asked, and ones waiting for you to
-        // restart them are left alone.
-        if dir.join(CHECKPOINTING).exists()
-            || dir.join(RESTART_PENDING).exists()
-            || agent.status.starts_with("done:")
-        {
+        // Finished agents and ones waiting for you to restart them are left
+        // alone.
+        if dir.join(RESTART_PENDING).exists() || agent.status.starts_with("done:") {
             return Ok(false);
+        }
+        // Already asked: wait for the run that answers it. If that run ended
+        // without a checkpoint, ask again after the next one, so an ignored
+        // ask never switches the checks off (and never loops run to run).
+        if let Ok(asked) = std::fs::read_to_string(dir.join(CHECKPOINTING)) {
+            let asked: i64 = asked.trim().parse().unwrap_or(0);
+            if self.agent(&agent.name)?.runs < asked + 2 {
+                return Ok(false);
+            }
+            let _ = std::fs::remove_file(dir.join(CHECKPOINTING));
         }
         let tokens = end["context_tokens"]
             .as_u64()
@@ -371,7 +378,7 @@ impl Engine {
             return Ok(false);
         };
         let limit = budget.map(|b| b.limit);
-        std::fs::write(dir.join(CHECKPOINTING), "")?;
+        std::fs::write(dir.join(CHECKPOINTING), a.runs.to_string())?;
         self.record(
             &agent.name,
             "checkpoint_due",
@@ -400,11 +407,13 @@ impl Engine {
     pub fn request_checkpoint(&self, name: &str) -> Result<String> {
         let agent = self.agent(name)?;
         let dir = self.agent_dir(name);
-        if dir.join(CHECKPOINTING).exists() || dir.join(RESTART_PENDING).exists() {
-            bail!("{name} already has a checkpoint pending");
+        // Asking again is fine, so a request it didn't act on is never stuck;
+        // once it has written one, there's nothing to ask.
+        if dir.join(REHYDRATE).exists() || dir.join(RESTART_PENDING).exists() {
+            bail!("{name} has already written its checkpoint; it continues fresh from it");
         }
         std::fs::create_dir_all(&dir)?;
-        std::fs::write(dir.join(CHECKPOINTING), "")?;
+        std::fs::write(dir.join(CHECKPOINTING), agent.runs.to_string())?;
         let window = (agent.context_window > 0).then_some(agent.context_window as u64);
         let budget = crate::context::budget(&self.cfg, window);
         self.record(
@@ -812,8 +821,28 @@ mod tests {
         );
         assert!(queued[0].body.contains("`checkpoint` tool"));
         assert_eq!(kinds(&engine, "checkpoint_due")[0]["reason"], "manual");
+        // A request it didn't act on can be sent again: it's never stuck.
+        engine.request_checkpoint(&worker.name).unwrap();
+        assert_eq!(engine.store.queued(&worker.name).unwrap().len(), 2);
+        // Not once it has written one and waits for you to restart it.
+        std::fs::write(engine.agent_dir(&worker.name).join(RESTART_PENDING), "x").unwrap();
         assert!(engine.request_checkpoint(&worker.name).is_err());
-        assert_eq!(engine.store.queued(&worker.name).unwrap().len(), 1);
+        cleanup(&dir, &engine);
+    }
+
+    #[test]
+    fn an_ignored_checkpoint_ask_is_repeated_after_another_run() {
+        let (dir, engine, id) = setup("cp-ignored");
+        let worker = plain_worker(&engine, &id);
+        let end = |t: u64| json!({ "context_tokens": t });
+        assert!(engine.after_run(&worker, &end(160_000), "").unwrap());
+        // The run that answered the ask ended without a checkpoint.
+        engine.store.set_agent(&worker.name, "runs", "1").unwrap();
+        assert!(!engine.after_run(&worker, &end(165_000), "").unwrap());
+        // A run later, it's asked again.
+        engine.store.set_agent(&worker.name, "runs", "2").unwrap();
+        assert!(engine.after_run(&worker, &end(170_000), "").unwrap());
+        assert_eq!(kinds(&engine, "checkpoint_due").len(), 2);
         cleanup(&dir, &engine);
     }
 

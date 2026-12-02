@@ -2968,6 +2968,11 @@ Plan the work, spawn workers with spawn_worker (or coordinate the agents already
     fn herdr_end_run(&self, agent: &Agent, state: &str) -> Result<Value> {
         let (mut run, live) = self.herdr_track_cost(&agent.name)?;
         let model = live.as_ref().map(|l| l.model.clone());
+        // Context only from its current session, as in `herdr_track_cost`.
+        let session = self.agent(&agent.name)?.session_id;
+        let context = live
+            .as_ref()
+            .filter(|l| l.session.is_empty() || l.session == session);
         let n = self.agent(&agent.name)?.runs;
         let event = json!({
             "run": n,
@@ -2978,8 +2983,8 @@ Plan the work, spawn workers with spawn_worker (or coordinate the agents already
             "turns": null,
             "tokens": null,
             "models": model.filter(|m| !m.is_empty()).map(|m| vec![m]),
-            "context_tokens": live.as_ref().map(|l| l.context_tokens),
-            "context_window": live.as_ref().and_then(|l| l.context_window),
+            "context_tokens": context.map(|l| l.context_tokens),
+            "context_window": context.and_then(|l| l.context_window),
         });
         self.log_spend(agent, n, live.is_some(), &event);
         self.record(&agent.name, "run_end", event);
@@ -2987,7 +2992,7 @@ Plan the work, spawn workers with spawn_worker (or coordinate the agents already
         self.herdr_save_run(&agent.name, &run)?;
         Ok(json!({
             "total_cost_usd": live.as_ref().map(|l| l.total_cost_usd),
-            "context_tokens": live.as_ref().map(|l| l.context_tokens),
+            "context_tokens": context.map(|l| l.context_tokens),
         }))
     }
 
@@ -5004,6 +5009,18 @@ esac
         engine.herdr_track_cost(&name).unwrap();
         let a = engine.agent(&name).unwrap();
         assert_eq!((a.context_tokens, a.context_window), (1000, 200_000));
+    }
+
+    #[test]
+    fn a_herdr_run_end_ignores_a_stale_sessions_context() {
+        let (engine, name, _) = engine_with_herdr_agent("stale-end", |_| {});
+        engine.store.reset_context(&name).unwrap();
+        status_line(&name, "old", 1.0);
+        let end = engine
+            .herdr_end_run(&engine.agent(&name).unwrap(), "idle")
+            .unwrap();
+        assert!(end["context_tokens"].is_null(), "{end}");
+        assert_eq!(engine.agent(&name).unwrap().context_baseline, -1);
     }
 
     #[test]

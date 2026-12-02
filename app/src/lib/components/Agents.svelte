@@ -295,6 +295,7 @@
               <span class="name grow" class:lettered={a.role === "orchestrator"}>{a.role === "orchestrator" ? "★ " : ""}{a.name}</span>
               {#if a.stage}<span class="pill stage" title="Its stage in the ticket workflow">{a.stage}</span>{/if}
               {#if a.context_tokens > 0}<span class="pill ctx-{contextLevel(a)}" title={contextTitle(a)}>{fmtTokens(a.context_tokens)}{a.context_window > 0 ? ` · ${Math.floor((a.context_tokens * 100) / a.context_window)}%` : ""}</span>{/if}
+              {#if a.context_started_high}<span class="pill ctx-warn" title="This session started over the warning line, so it's asked again only once it grows another quarter of its limit">started high</span>{/if}
               {#if a.restart_pending}<span class="pill ctx-warn" title="It wrote a checkpoint and waits for you to restart it">restart?</span>{/if}
               {#if overBudget(a)}<span class="pill cost" title={`Over your cost warning of $${costCap} (defaults.cost_warning_usd)`}>${a.cost_usd.toFixed(2)}</span>{/if}
               <span class="pill s-{a.state}">{a.state}</span>

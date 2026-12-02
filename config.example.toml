@@ -81,6 +81,9 @@ warn_at_percent_of_limit = 80 # warn the agent mid-turn this far toward the limi
 "claude-opus" = 1000000
 "claude-sonnet" = 1000000
 "claude-haiku" = 200000
+"opus" = 1000000              # Claude Code's aliases
+"sonnet" = 1000000
+"haiku" = 200000
 "gpt-" = 400000
 
 [stages]                      # the ticket workflow's stages: one agent each, spawned by the group's lead; you approve every handoff

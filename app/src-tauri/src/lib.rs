@@ -62,6 +62,8 @@ struct AgentView {
     context_warn: Option<u64>,
     /// Its checkpoint is waiting for you to restart it.
     restart_pending: bool,
+    /// Its current session started over the warning line.
+    context_started_high: bool,
 }
 
 #[derive(Serialize)]
@@ -95,6 +97,10 @@ async fn snapshot() -> Res<Snapshot> {
                     context_limit: budget.map(|b| b.limit),
                     context_warn: budget.map(|b| b.warn),
                     restart_pending: e.restart_pending(&a.name),
+                    context_started_high: drovr_core::context::started_high(
+                        a.context_baseline,
+                        budget.map(|b| b.warn),
+                    ),
                     state: e.display_state(&a),
                     pending: e.store.pending_count(&a.name).unwrap_or(0),
                     queued: e.store.queued(&a.name).unwrap_or_default(),

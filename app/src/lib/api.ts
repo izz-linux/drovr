@@ -20,6 +20,8 @@ export type Agent = {
   context_warn: number | null;
   /** Its checkpoint is waiting for you to restart it (herdr leads and solo agents). */
   restart_pending: boolean;
+  /** Its current session started over the warning line (a big prompt or checkpoint). */
+  context_started_high: boolean;
   /** Your messages it hasn't read yet. */
   queued: Message[];
   /** The releases it waits for (wait_for_release, drovr wait). */
