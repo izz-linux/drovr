@@ -11,21 +11,39 @@ pub struct Budget {
     pub window: Option<u64>,
 }
 
-/// A model's context window: what its CLI reports, else the longest prefix
-/// of its id in `context.windows`.
+/// A model's context window: what its CLI reports, else your
+/// `context.windows`, else models.dev's catalogue.
 pub fn window_for(cfg: &Config, model: &str, reported: Option<u64>) -> Option<u64> {
+    window_in(
+        cfg,
+        model,
+        reported,
+        &crate::catalogue::cached(&crate::config::home()),
+    )
+}
+
+/// `window_for` against a given catalogue. Overrides match by the longest
+/// prefix of the whole id, then of the id without OpenCode's `provider/`s.
+pub fn window_in(
+    cfg: &Config,
+    model: &str,
+    reported: Option<u64>,
+    catalogue: &crate::catalogue::Windows,
+) -> Option<u64> {
     if let Some(w) = reported.filter(|w| *w > 0) {
         return Some(w);
     }
-    if model.is_empty() {
-        return None;
-    }
-    cfg.context
-        .windows
-        .iter()
-        .filter(|(prefix, _)| model.starts_with(prefix.as_str()))
-        .max_by_key(|(prefix, _)| prefix.len())
-        .map(|(_, w)| *w)
+    let lookup = |id: &str| {
+        cfg.context
+            .windows
+            .iter()
+            .filter(|(prefix, _)| !id.is_empty() && id.starts_with(prefix.as_str()))
+            .max_by_key(|(prefix, _)| prefix.len())
+            .map(|(_, w)| *w)
+    };
+    lookup(model)
+        .or_else(|| lookup(model.rsplit('/').next().unwrap_or("")))
+        .or_else(|| crate::catalogue::lookup(catalogue, model))
 }
 
 /// The lower of `limit_percent` of the window and `limit_tokens`, leaving
@@ -92,7 +110,8 @@ pub fn hook(
     // A fresh session's first figure has just become its starting point.
     let agent = engine.store.agent(name)?.unwrap_or(agent);
     let model = crate::harness::model_of(h, &agent, &engine.cfg);
-    let Some(b) = budget(&engine.cfg, window_for(&engine.cfg, &model, reported)) else {
+    let known = reported.or((agent.context_window > 0).then_some(agent.context_window as u64));
+    let Some(b) = budget(&engine.cfg, window_for(&engine.cfg, &model, known)) else {
         return Ok(None);
     };
     // A session that started over the warning line hears nothing until it
@@ -175,23 +194,42 @@ mod tests {
     }
 
     #[test]
-    fn a_models_window_comes_from_the_cli_or_the_longest_prefix() {
+    fn a_models_window_comes_from_the_cli_then_your_overrides_then_models_dev() {
         let mut c = Config::default();
-        assert_eq!(window_for(&c, "claude-opus-5-5", None), Some(1_000_000));
-        assert_eq!(window_for(&c, "claude-haiku-5-5", None), Some(200_000));
+        assert!(c.context.windows.is_empty(), "no built-in guesses");
+        let cat: std::collections::BTreeMap<String, u64> = [
+            ("cloudflare-ai-gateway/openai/gpt-6.2-sol", 1_050_000),
+            ("anthropic/claude-haiku-5-5", 1_000_000),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        let w =
+            |c: &Config, model: &str, reported: Option<u64>| window_in(c, model, reported, &cat);
+        // The catalogue, by full id or bare name.
         assert_eq!(
-            window_for(&c, "claude-opus-5-5", Some(200_000)),
-            Some(200_000)
+            w(&c, "cloudflare-ai-gateway/openai/gpt-6.2-sol", None),
+            Some(1_050_000)
         );
-        assert_eq!(window_for(&c, "mystery", None), None);
-        // Claude Code's model aliases.
-        assert_eq!(window_for(&c, "opus", None), Some(1_000_000));
-        assert_eq!(window_for(&c, "sonnet", None), Some(1_000_000));
-        assert_eq!(window_for(&c, "haiku", None), Some(200_000));
-        assert_eq!(window_for(&c, "", None), None);
-        c.context.windows.insert("claude-opus-5".into(), 500_000);
-        assert_eq!(window_for(&c, "claude-opus-5-5", None), Some(500_000));
-        assert_eq!(window_for(&c, "claude-opus-4-1", None), Some(1_000_000));
+        assert_eq!(w(&c, "claude-haiku-5-5", None), Some(1_000_000));
+        assert_eq!(w(&c, "mystery", None), None);
+        assert_eq!(w(&c, "", None), None);
+        // What the CLI reports wins over everything.
+        assert_eq!(w(&c, "claude-haiku-5-5", Some(200_000)), Some(200_000));
+        // Your overrides win over the catalogue, by prefix, with or without
+        // OpenCode's provider in front.
+        c.context.windows.insert("claude-haiku".into(), 300_000);
+        assert_eq!(w(&c, "claude-haiku-5-5", None), Some(300_000));
+        c.context.windows.insert("gpt-6.2".into(), 900_000);
+        assert_eq!(
+            w(&c, "cloudflare-ai-gateway/openai/gpt-6.2-sol", None),
+            Some(900_000)
+        );
+        c.context.windows.insert("gpt-6.2-sol".into(), 800_000);
+        assert_eq!(
+            w(&c, "cloudflare-ai-gateway/openai/gpt-6.2-sol", None),
+            Some(800_000)
+        );
     }
 
     #[test]
@@ -243,6 +281,21 @@ mod tests {
         let line = serde_json::json!({ "type": "assistant", "message": { "usage": { "input_tokens": 1, "cache_read_input_tokens": tokens - 1 } } });
         std::fs::write(&path, format!("{{\"type\":\"user\"}}\n{line}\n")).unwrap();
         serde_json::json!({ "hook_event_name": "PostToolUse", "transcript_path": path })
+    }
+
+    #[test]
+    fn the_hook_uses_the_window_drovr_already_knows() {
+        let (mut engine, name, dir) = hook_engine("known");
+        engine.cfg.context.limit_tokens = 0;
+        // Its last run said 200k: 60% is 120k, warned at 96k.
+        engine
+            .store
+            .set_context(&name, 10_000, Some(200_000))
+            .unwrap();
+        let text = hook(&engine, &name, &transcript(&dir, 100_000)).unwrap();
+        assert!(text.unwrap().contains("of your 120000-token limit"));
+        let _ = std::fs::remove_dir_all(engine.agent_dir(&name));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

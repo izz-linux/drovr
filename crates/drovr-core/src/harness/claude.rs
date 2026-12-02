@@ -455,6 +455,12 @@ fn claude_event(v: &Value) -> Event {
                 "cache_write": v["usage"]["cache_creation_input_tokens"],
             },
             "models": v["modelUsage"].as_object().map(|m| m.keys().cloned().collect::<Vec<_>>()),
+            // The main model's: the one that read the most.
+            "context_window": v["modelUsage"].as_object().and_then(|m| {
+                m.values()
+                    .max_by_key(|u| u["inputTokens"].as_u64().unwrap_or(0) + u["cacheReadInputTokens"].as_u64().unwrap_or(0))
+                    .and_then(|u| u["contextWindow"].as_u64())
+            }),
             "model_totals": v["modelUsage"].as_object().map(|m| {
                 m.iter().map(|(k, u)| (k.clone(), u["costUSD"].clone())).collect::<serde_json::Map<_, _>>()
             }),
@@ -468,6 +474,24 @@ mod tests {
     use super::*;
     use crate::harness::testing::{agent, with};
     use crate::store::Agent;
+
+    #[test]
+    fn a_runs_end_gives_its_main_models_context_window() {
+        // Real modelUsage shape from Claude Code: the main model did most of
+        // the reading; a subagent ran on another.
+        let v = json!({ "type": "result", "session_id": "s", "modelUsage": {
+            "claude-opus-5-5": { "inputTokens": 106, "cacheReadInputTokens": 4171450, "contextWindow": 1000000 },
+            "claude-haiku-5-5": { "inputTokens": 900, "cacheReadInputTokens": 20000, "contextWindow": 200000 },
+        } });
+        let Event::End(end) = claude_event(&v) else {
+            panic!("not an end")
+        };
+        assert_eq!(end["context_window"], 1_000_000);
+        let Event::End(end) = claude_event(&json!({ "type": "result" })) else {
+            panic!("not an end")
+        };
+        assert!(end["context_window"].is_null());
+    }
 
     #[test]
     fn claude_args_match_what_drovr_always_ran() {

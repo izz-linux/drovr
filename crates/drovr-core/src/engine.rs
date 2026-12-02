@@ -1652,7 +1652,7 @@ impl Engine {
             .as_u64()
             .or_else(|| harness::of(&agent).context_tokens(log.as_deref().unwrap_or("")));
         if let Some(tokens) = context {
-            self.note_context(&agent, tokens, None)?;
+            self.note_context(&agent, tokens, end["context_window"].as_u64())?;
         }
         let stored = self.agent(name)?;
         let event = json!({
@@ -4948,7 +4948,7 @@ esac
                 "session_id": session,
                 "cost": { "total_cost_usd": total },
                 "model": { "id": "claude-haiku-5-5" },
-                "context_window": { "current_usage": { "input_tokens": 1000 } },
+                "context_window": { "context_window_size": 200000, "current_usage": { "input_tokens": 1000 } },
             })
             .to_string(),
         )
@@ -5173,7 +5173,9 @@ esac
         let runs = engine.agent_dir(&name).join("runs");
         let log = [
             json!({ "type": "assistant", "message": { "usage": { "input_tokens": 2, "cache_read_input_tokens": 22487, "cache_creation_input_tokens": 22249 } } }),
-            json!({ "type": "result", "session_id": "s", "total_cost_usd": 0.5 }),
+            // The window comes from the run's own report.
+            json!({ "type": "result", "session_id": "s", "total_cost_usd": 0.5,
+                    "modelUsage": { "claude-opus-5-5": { "inputTokens": 2, "contextWindow": 1000000 } } }),
         ]
         .map(|v| v.to_string())
         .join("\n");

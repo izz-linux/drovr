@@ -61,19 +61,7 @@ impl Default for Context {
             limit_percent: 60,
             limit_tokens: 150_000,
             warn_at_percent_of_limit: 80,
-            windows: [
-                ("claude-opus", 1_000_000),
-                ("claude-sonnet", 1_000_000),
-                ("claude-haiku", 200_000),
-                // Claude Code's aliases.
-                ("opus", 1_000_000),
-                ("sonnet", 1_000_000),
-                ("haiku", 200_000),
-                ("gpt-", 400_000),
-            ]
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), v))
-            .collect(),
+            windows: Default::default(),
         }
     }
 }

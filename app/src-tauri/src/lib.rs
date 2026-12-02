@@ -1065,6 +1065,16 @@ pub fn run() {
         }
         std::thread::sleep(Duration::from_secs(4));
     });
+    // Models' context windows from models.dev, once a day.
+    std::thread::spawn(|| loop {
+        let home = config::home();
+        if drovr_core::catalogue::due(&home) {
+            if let Err(err) = drovr_core::catalogue::refresh(&home) {
+                eprintln!("drovr: fetching context windows from models.dev: {err:#}");
+            }
+        }
+        std::thread::sleep(Duration::from_secs(60 * 60));
+    });
     // The ticket workflow's watcher: Jira and PR status, polled as each
     // falls due (watch.jira_poll_secs, watch.pr_poll_secs).
     std::thread::spawn(|| loop {
