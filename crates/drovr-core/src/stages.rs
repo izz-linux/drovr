@@ -4,10 +4,10 @@
 //! every one in the Inbox: approving stops the stage's agent and tells the
 //! lead to start the next; sending it back returns it with your notes.
 //!
-//! The build stage, the heaviest, checkpoints when its session passes
-//! `stages.build_checkpoint_tokens` of context or `build_checkpoint_usd`:
-//! it writes down where it is, and its next run starts a fresh session
-//! from the checkpoint, the handoffs and the decisions so far.
+//! Any agent checkpoints when its context passes its budget (`[context]`),
+//! and the build stage also past `build_checkpoint_usd`: it writes down
+//! where it is, and its next run starts a fresh session from the
+//! checkpoint (and, on a ticket, the handoffs and decisions so far).
 
 use crate::engine::{capitalize, truncate, Engine};
 use crate::ledger;
@@ -219,35 +219,64 @@ impl Engine {
         Ok(())
     }
 
-    /// The build stage writes down where it is; its next run starts fresh
-    /// from it.
+    /// An agent writes down where it is; its next run starts fresh from it.
+    /// A ticket's agents write into the ticket's folder; others into their
+    /// group's plans folder (or the plans folder, solo).
     pub fn checkpoint(&self, me: &Agent, a: &Value) -> Result<Value> {
         let text = |k: &str| a[k].as_str().unwrap_or("").trim().to_string();
         if text("done").is_empty() || text("left").is_empty() {
             bail!("done and left are required");
         }
         let (folder, keys) = self.ticket_place(me);
-        let ticket = keys
-            .first()
-            .cloned()
-            .ok_or_else(|| anyhow!("you have no ticket"))?;
-        let dir = ledger::dir(&self.cfg, &folder, &ticket).join("checkpoints");
-        std::fs::create_dir_all(&dir)?;
-        let n = std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0) + 1;
-        let stage = if me.stage.is_empty() {
-            "work"
-        } else {
-            &me.stage
+        // A ticket's checkpoints are numbered together; elsewhere, per agent.
+        let (dir, title, prefix, counted) = match keys.first() {
+            Some(ticket) => {
+                let stage = if me.stage.is_empty() {
+                    "work"
+                } else {
+                    &me.stage
+                };
+                (
+                    ledger::dir(&self.cfg, &folder, ticket).join("checkpoints"),
+                    format!("{ticket} · {stage}"),
+                    stage.to_string(),
+                    String::new(),
+                )
+            }
+            None => {
+                let root = self.cfg.reports.path();
+                let base = if folder.is_empty() {
+                    root
+                } else {
+                    root.join(&folder)
+                };
+                (
+                    base.join("checkpoints"),
+                    me.name.clone(),
+                    me.name.clone(),
+                    format!("{}-", me.name),
+                )
+            }
         };
-        let file = dir.join(format!("{stage}-{n:02}.md"));
+        std::fs::create_dir_all(&dir)?;
+        let n = std::fs::read_dir(&dir)
+            .map(|d| {
+                d.flatten()
+                    .filter(|e| e.file_name().to_string_lossy().starts_with(&counted))
+                    .count()
+            })
+            .unwrap_or(0)
+            + 1;
+        let file = dir.join(format!("{prefix}-{n:02}.md"));
         let doc = format!(
-            "# {ticket} · {stage} checkpoint {n}\n\nBy `{}`, {}.\n\n## Done\n{}\n\n## Left\n{}\n\n## State (branch, PR, tests)\n{}\n\n## Decisions since the blueprint\n{}\n",
+            "# {title} checkpoint {n}\n\nBy `{}`, {}.\n\n## Done\n{}\n\n## Left\n{}\n\n## State (branch, PR, tests)\n{}\n\n## Decisions\n{}\n\n## Open\n{}\n",
             me.name,
             ledger::iso(crate::store::now()),
             text("done"),
             text("left"),
             or_none(&text("state")),
             or_none(&text("decisions")),
+            or_none(&text("open")),
         );
         std::fs::write(&file, ledger::redact(&doc))?;
         let agent_dir = self.agent_dir(&me.name);
@@ -323,9 +352,11 @@ impl Engine {
     }
 
     /// What a fresh build session starts from.
-    fn rehydration(&self, agent: &Agent, checkpoint: &Path) -> String {
+    pub(crate) fn rehydration(&self, agent: &Agent, checkpoint: &Path) -> String {
         let (folder, keys) = self.ticket_place(agent);
-        let ticket = keys.first().cloned().unwrap_or_default();
+        let Some(ticket) = keys.first().cloned() else {
+            return self.plain_rehydration(agent, checkpoint);
+        };
         let dir = ledger::dir(&self.cfg, &folder, &ticket);
         let mut handoffs: Vec<PathBuf> = std::fs::read_dir(dir.join("handoffs"))
             .into_iter()
@@ -399,6 +430,49 @@ impl Engine {
     }
 }
 
+impl Engine {
+    /// What a fresh session starts from for an agent without a ticket: its
+    /// checkpoint, its task, who it works with, and what's waiting for it.
+    fn plain_rehydration(&self, agent: &Agent, checkpoint: &Path) -> String {
+        let mut s = format!(
+            "[drovr] You're continuing as `{}` in a fresh session. Your last session was checkpointed; carry on from it.\n\nYour checkpoint ({}):\n\n{}\n",
+            agent.name,
+            checkpoint.display(),
+            std::fs::read_to_string(checkpoint).unwrap_or_default(),
+        );
+        if !agent.task.trim().is_empty() {
+            s += &format!("\nYour task, as first given:\n\n{}\n", agent.task.trim());
+        }
+        if !agent.group_name.is_empty() {
+            let lead = self
+                .store
+                .agents(Some(&agent.group_name))
+                .unwrap_or_default()
+                .into_iter()
+                .find(|a| a.role == "orchestrator" && a.name != agent.name);
+            s += &format!("\nYou're in group `{}`", agent.group_name);
+            if let Some(lead) = lead {
+                s += &format!(", led by `{}`", lead.name);
+            }
+            s += ".\n";
+        }
+        let unread = self
+            .store
+            .unread(&agent.name, &agent.group_name)
+            .unwrap_or_default();
+        if !unread.is_empty() {
+            s += "\nMessages waiting for you:\n";
+            for m in &unread {
+                s += &format!("- From {}: {}\n", self.cfg.display_name(&m.sender), m.body);
+            }
+            if let Some(last) = unread.last() {
+                let _ = self.store.mark_read(&agent.name, last.id);
+            }
+        }
+        s
+    }
+}
+
 fn or_none(s: &str) -> String {
     if s.is_empty() {
         "None.".into()
@@ -451,6 +525,77 @@ mod tests {
             })
             .unwrap();
         (dir, engine, id)
+    }
+
+    /// A group with no ticket, and a worker in it; and a solo agent.
+    fn ticketless(name: &str) -> (PathBuf, Engine, Agent, Agent) {
+        let (dir, engine, id) = setup_with(name, |c| c.workflow.enabled = false);
+        engine
+            .store
+            .add_group("plain", "", "", "/tmp", "", false)
+            .unwrap();
+        let worker = Agent {
+            name: format!("w-{id}"),
+            group_name: "plain".into(),
+            role: "worker".into(),
+            run_state: "working".into(),
+            task: "migrate the billing jobs".into(),
+            ..Agent::default()
+        };
+        let solo = Agent {
+            name: format!("s-{id}"),
+            role: "solo".into(),
+            run_state: "working".into(),
+            ..Agent::default()
+        };
+        engine.store.add_agent(&worker).unwrap();
+        engine.store.add_agent(&solo).unwrap();
+        (dir, engine, worker, solo)
+    }
+
+    #[test]
+    fn an_agent_without_a_ticket_checkpoints_into_its_groups_plans() {
+        let (dir, engine, worker, solo) = ticketless("cp-plain");
+        let a = json!({ "done": "d", "left": "l", "open": "waiting on the lead" });
+        let first = engine.checkpoint(&worker, &a).unwrap();
+        let want = dir.join(format!("plans/plain/checkpoints/{}-01.md", worker.name));
+        assert_eq!(first["checkpoint"], json!(want));
+        let doc = std::fs::read_to_string(&want).unwrap();
+        for part in ["## Done", "## Left", "## Open", "waiting on the lead"] {
+            assert!(doc.contains(part), "{part}: {doc}");
+        }
+        engine.checkpoint(&worker, &a).unwrap();
+        assert!(dir
+            .join(format!("plans/plain/checkpoints/{}-02.md", worker.name))
+            .exists());
+        engine.checkpoint(&solo, &a).unwrap();
+        assert!(dir
+            .join(format!("plans/checkpoints/{}-01.md", solo.name))
+            .exists());
+    }
+
+    #[test]
+    fn an_agent_without_a_ticket_continues_from_its_checkpoint_task_and_messages() {
+        let (_dir, engine, worker, _) = ticketless("cp-rehydrate");
+        let out = engine
+            .checkpoint(
+                &worker,
+                &json!({ "done": "half the jobs", "left": "the rest" }),
+            )
+            .unwrap();
+        engine
+            .store
+            .send("lead", &worker.name, "also do cron", "plain")
+            .unwrap();
+        let text = engine.rehydration(&worker, Path::new(out["checkpoint"].as_str().unwrap()));
+        for part in ["half the jobs", "migrate the billing jobs", "also do cron"] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert!(engine
+            .store
+            .unread(&worker.name, "plain")
+            .unwrap()
+            .is_empty());
     }
 
     /// `setup` for reviews, its agents' runs (and drovr's hook) `true`: they
