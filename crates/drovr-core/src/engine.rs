@@ -143,6 +143,8 @@ pub struct NewAgent {
     /// The model to run on; empty for the configured default (for a
     /// stage agent, `stages.models.<stage>`).
     pub model: String,
+    /// The effort to run at; empty for the stage's, the model's or the CLI's.
+    pub effort: String,
     /// With no ticket: the agent first writes and creates one for its task
     /// (with `jira.ticket_skill`), then takes it with `set_ticket`.
     pub create_ticket: bool,
@@ -205,6 +207,15 @@ fn agent_model(cfg: &Config, picked: &str, stage: &str) -> String {
         ("", "") => String::new(),
         ("", stage) => cfg.stages.model(stage).to_string(),
         (m, _) => m.to_string(),
+    }
+}
+
+/// A new agent's effort: the one picked for it, else its stage's
+/// (`stages.efforts`), else empty for its model's or its CLI's.
+fn agent_effort(cfg: &Config, picked: &str, stage: &str) -> String {
+    match (picked.trim(), stage) {
+        ("", stage) => cfg.stages.effort(stage).to_string(),
+        (e, _) => e.to_string(),
     }
 }
 
@@ -966,6 +977,7 @@ impl Engine {
             task: spec.task.clone(),
             stage: spec.stage.clone(),
             model: agent_model(&self.cfg, &spec.model, &spec.stage),
+            effort: agent_effort(&self.cfg, &spec.effort, &spec.stage),
             ..Agent::default()
         };
         self.store.add_agent(&agent)?;
@@ -4034,6 +4046,26 @@ mod tests {
         ] {
             assert_eq!(
                 agent_model(&cfg, picked, stage),
+                want,
+                "{picked:?} {stage:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_new_agents_effort_is_the_picked_one_else_its_stages() {
+        let mut cfg = Config::default();
+        cfg.stages.efforts.insert("research".into(), "low".into());
+        for (picked, stage, want) in [
+            ("", "", ""),
+            ("high", "", "high"),
+            ("", "research", "low"),
+            ("high", "research", "high"),
+            (" high ", "build", "high"),
+            ("  ", "research", "low"),
+        ] {
+            assert_eq!(
+                agent_effort(&cfg, picked, stage),
                 want,
                 "{picked:?} {stage:?}"
             );

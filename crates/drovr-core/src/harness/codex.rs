@@ -23,6 +23,10 @@ impl Harness for Codex {
         &cfg.codex.command
     }
 
+    fn default_effort<'a>(&self, cfg: &'a Config) -> &'a str {
+        &cfg.codex.effort
+    }
+
     fn model<'a>(&self, cfg: &'a Config) -> &'a str {
         &cfg.codex.model
     }

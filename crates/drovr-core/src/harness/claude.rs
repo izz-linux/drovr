@@ -26,6 +26,10 @@ impl Harness for Claude {
         &cfg.claude.command
     }
 
+    fn default_effort<'a>(&self, cfg: &'a Config) -> &'a str {
+        &cfg.defaults.effort
+    }
+
     fn model<'a>(&self, cfg: &'a Config) -> &'a str {
         &cfg.defaults.model
     }

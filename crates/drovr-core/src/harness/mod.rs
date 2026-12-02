@@ -95,6 +95,37 @@ pub fn model_of(h: &dyn Harness, agent: &Agent, cfg: &Config) -> String {
     }
 }
 
+/// An agent's effort and where it came from: its own (picked, or its
+/// stage's or job's) as "agent"; else `[effort]` by the longest prefix of its
+/// model (whole id, then without `provider/`s; a `#variant` ignored) as
+/// "effort"; else its CLI's default as "cli"; else empty for none.
+pub fn effort_of(h: &dyn Harness, agent: &Agent, cfg: &Config) -> (String, &'static str) {
+    let own = agent.effort.trim();
+    if !own.is_empty() {
+        return (own.to_string(), "agent");
+    }
+    let model = model_of(h, agent, cfg);
+    let model = model.split('#').next().unwrap_or("");
+    let by_prefix = |id: &str| {
+        cfg.effort
+            .iter()
+            .filter(|(prefix, level)| {
+                !id.is_empty() && !level.trim().is_empty() && id.starts_with(prefix.as_str())
+            })
+            .max_by_key(|(prefix, _)| prefix.len())
+            .map(|(_, level)| level.trim().to_string())
+    };
+    if let Some(level) =
+        by_prefix(model).or_else(|| by_prefix(model.rsplit('/').next().unwrap_or("")))
+    {
+        return (level, "effort");
+    }
+    match h.default_effort(cfg).trim() {
+        "" => (String::new(), ""),
+        level => (level.to_string(), "cli"),
+    }
+}
+
 /// An agent's harness. Agents stored before harnesses existed have none:
 /// they're Claude Code agents.
 pub fn of(agent: &Agent) -> &'static dyn Harness {
@@ -111,6 +142,8 @@ pub trait Harness: Sync {
 
     /// The model it's configured to use; empty for the CLI's own default.
     fn model<'a>(&self, cfg: &'a Config) -> &'a str;
+    /// Its effort for agents with none of their own or by model.
+    fn default_effort<'a>(&self, cfg: &'a Config) -> &'a str;
 
     /// Whether drovr picks the session ID before the first run. When it
     /// doesn't, the run reports one (`Event::Session`) and drovr keeps it.
@@ -405,6 +438,61 @@ pub(crate) mod testing {
 mod tests {
     use super::*;
     use crate::harness::testing::{agent, with};
+
+    #[test]
+    fn an_agents_effort_comes_from_it_then_its_model_then_its_cli() {
+        let mut cfg = Config::default();
+        let on = |model: &str, effort: &str, harness: &str| Agent {
+            model: model.into(),
+            effort: effort.into(),
+            harness: harness.into(),
+            ..agent("s")
+        };
+        let gpt = "cloudflare-ai-gateway/openai/gpt-6.2-sol";
+        // Nothing set: no effort, as before.
+        assert_eq!(
+            effort_of(of(&on(gpt, "", "opencode")), &on(gpt, "", "opencode"), &cfg),
+            (String::new(), "")
+        );
+        // Each CLI's default.
+        cfg.defaults.effort = "medium".into();
+        cfg.opencode.effort = "low".into();
+        cfg.codex.effort = "high".into();
+        for (harness, want) in [("claude", "medium"), ("opencode", "low"), ("codex", "high")] {
+            let a = on("", "", harness);
+            assert_eq!(
+                effort_of(of(&a), &a, &cfg),
+                (want.to_string(), "cli"),
+                "{harness}"
+            );
+        }
+        // By model, over the CLI's: longest prefix, by the whole id or
+        // without its provider/s, ignoring a #variant.
+        cfg.effort.insert("gpt-6".into(), "high".into());
+        cfg.effort.insert("gpt-6.2-sol".into(), "xhigh".into());
+        cfg.effort
+            .insert("cloudflare-ai-gateway/openai/gpt-6.2".into(), "max".into());
+        for (model, want) in [
+            (gpt, "max"),
+            ("openai/gpt-6.2-sol#low", "xhigh"),
+            ("gpt-6.1-sol", "high"),
+            ("claude-haiku-5-5", "low"),
+        ] {
+            let a = on(model, "", "opencode");
+            assert_eq!(effort_of(of(&a), &a, &cfg).0, want, "{model}");
+        }
+        let a = on("claude-haiku-5-5", "", "opencode");
+        assert_eq!(effort_of(of(&a), &a, &cfg).1, "cli");
+        let a = on(gpt, "", "opencode");
+        assert_eq!(effort_of(of(&a), &a, &cfg).1, "effort");
+        // The agent's own (picked, or from its stage or job) wins.
+        let a = on(gpt, "none", "opencode");
+        assert_eq!(effort_of(of(&a), &a, &cfg), ("none".to_string(), "agent"));
+        // No model on the agent: the CLI's default model is matched.
+        cfg.opencode.model = "x/gpt-6.2-sol".into();
+        let a = on("", "", "opencode");
+        assert_eq!(effort_of(of(&a), &a, &cfg).0, "xhigh");
+    }
 
     #[test]
     fn a_reviewer_cant_change_files_in_any_harness() {

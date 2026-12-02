@@ -34,6 +34,9 @@ pub struct Config {
     pub inbox: Inbox,
     pub self_improve: SelfImprove,
     pub context: Context,
+    /// Effort by model: `"<model-id prefix>" = "<level>"`, the longest
+    /// prefix winning, over each CLI's default effort.
+    pub effort: std::collections::BTreeMap<String, String>,
 }
 
 /// How much context an agent may carry before drovr has it write a
@@ -91,6 +94,8 @@ pub struct SelfImprove {
     pub source_dir: String,
     /// The builder's model; empty for the harness default.
     pub model: String,
+    /// The builder's effort; empty for its model's or Claude Code's.
+    pub effort: String,
     /// The most one builder run may spend, in US dollars.
     pub max_budget_usd: f64,
     /// The commit author email for the builder.
@@ -108,6 +113,7 @@ impl Default for SelfImprove {
         SelfImprove {
             source_dir: String::new(),
             model: String::new(),
+            effort: String::new(),
             max_budget_usd: 10.0,
             git_email: String::new(),
             signing_key: String::new(),
@@ -131,6 +137,8 @@ pub struct InsightsConfig {
 pub struct RetroConfig {
     /// The retro agent's model; empty for the default.
     pub model: String,
+    /// The retro agent's effort; empty for its model's or its CLI's.
+    pub effort: String,
     /// Where approved skill proposals are written.
     pub skills_dir: String,
     /// Hide a ticket from the picker once you've decided every proposal of
@@ -142,6 +150,7 @@ impl Default for RetroConfig {
     fn default() -> Self {
         RetroConfig {
             model: String::new(),
+            effort: String::new(),
             skills_dir: "~/.claude/skills".into(),
             hide_decided: true,
         }
@@ -158,6 +167,9 @@ pub struct Stages {
     /// The model for each stage's agent; a stage that isn't listed (or is
     /// empty) uses the harness's default.
     pub models: std::collections::BTreeMap<String, String>,
+    /// The effort for each stage's agent; a stage that isn't listed uses its
+    /// model's or its CLI's.
+    pub efforts: std::collections::BTreeMap<String, String>,
     /// The build stage also checkpoints once its session has cost this many
     /// dollars; its context limit is `[context]`. 0 turns this off.
     pub build_checkpoint_usd: f64,
@@ -180,6 +192,7 @@ impl Default for Stages {
                 .map(String::from)
                 .to_vec(),
             models: Default::default(),
+            efforts: Default::default(),
             build_checkpoint_usd: 15.0,
             tidy_on_close: true,
             review: false,
@@ -197,6 +210,10 @@ impl Stages {
 
     pub fn model(&self, stage: &str) -> &str {
         self.models.get(stage).map(String::as_str).unwrap_or("")
+    }
+
+    pub fn effort(&self, stage: &str) -> &str {
+        self.efforts.get(stage).map(String::as_str).unwrap_or("")
     }
 }
 
@@ -513,6 +530,8 @@ pub struct Defaults {
     /// Directory new agents and groups start in when none is given.
     pub cwd: String,
     pub model: String,
+    /// Claude Code's effort (`--effort`); empty for its own default.
+    pub effort: String,
     pub permission_mode: String,
     /// Give each agent its own git worktree so parallel agents don't collide.
     pub worktrees: bool,
@@ -557,6 +576,8 @@ pub struct Codex {
     pub command: String,
     /// Empty: Codex's own default model.
     pub model: String,
+    /// `model_reasoning_effort`; empty for Codex's own.
+    pub effort: String,
     /// read-only, workspace-write or danger-full-access.
     pub sandbox: String,
     pub extra_args: Vec<String>,
@@ -567,6 +588,7 @@ impl Default for Codex {
         Codex {
             command: "codex".into(),
             model: String::new(),
+            effort: String::new(),
             sandbox: "workspace-write".into(),
             extra_args: vec![],
         }
@@ -584,6 +606,8 @@ pub struct OpenCode {
     /// `provider/model`, e.g. `anthropic/claude-sonnet-5-5`. Empty:
     /// OpenCode's own default (`model` in its config).
     pub model: String,
+    /// The model's variant (`-m model#variant`); empty for its default.
+    pub effort: String,
     /// The OpenCode agent to run as (`--agent`). Empty: its default agent.
     pub agent: String,
     pub extra_args: Vec<String>,
@@ -594,6 +618,7 @@ impl Default for OpenCode {
         OpenCode {
             command: "opencode".into(),
             model: String::new(),
+            effort: String::new(),
             agent: String::new(),
             extra_args: vec![],
         }
@@ -813,6 +838,7 @@ impl Default for Config {
             review: Review::default(),
             quick_wins: QuickWins::default(),
             stages: Stages::default(),
+            effort: Default::default(),
             retro: RetroConfig::default(),
             insights: InsightsConfig::default(),
             inbox: Inbox::default(),
@@ -829,6 +855,7 @@ impl Default for Defaults {
             harness: "claude".into(),
             cwd: String::new(),
             model: String::new(),
+            effort: String::new(),
             permission_mode: "acceptEdits".into(),
             worktrees: false,
             auto_wake: true,
@@ -1161,6 +1188,33 @@ mod tests {
                 .contains("context.stages.build.limit_percent"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn efforts_are_read_from_every_place_a_model_is_set() {
+        let c = super::parse(
+            "[defaults]\neffort = \"high\"\n[opencode]\neffort = \"low\"\n[codex]\neffort = \"medium\"\n\
+             [stages.efforts]\nresearch = \"xhigh\"\n[retro]\neffort = \"max\"\n[self_improve]\neffort = \"low\"\n\
+             [effort]\n\"gpt-6.2-sol\" = \"xhigh\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                c.defaults.effort.as_str(),
+                c.opencode.effort.as_str(),
+                c.codex.effort.as_str()
+            ),
+            ("high", "low", "medium")
+        );
+        assert_eq!(c.stages.effort("research"), "xhigh");
+        assert_eq!(c.stages.effort("build"), "");
+        assert_eq!(
+            (c.retro.effort.as_str(), c.self_improve.effort.as_str()),
+            ("max", "low")
+        );
+        assert_eq!(c.effort["gpt-6.2-sol"], "xhigh");
+        let d = super::parse("").unwrap();
+        assert!(d.effort.is_empty() && d.defaults.effort.is_empty());
     }
 
     #[test]

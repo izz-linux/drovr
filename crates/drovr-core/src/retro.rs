@@ -411,6 +411,7 @@ Then publish a short report with `publish_report` (title "Retro: {tickets}"): wh
             task,
             stage: "retro".into(),
             model: self.cfg.retro.model.clone(),
+            effort: self.cfg.retro.effort.clone(),
             ..Default::default()
         })?;
         for t in &tickets {

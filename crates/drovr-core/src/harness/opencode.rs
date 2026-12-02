@@ -49,6 +49,10 @@ impl Harness for OpenCode {
         &cfg.opencode.command
     }
 
+    fn default_effort<'a>(&self, cfg: &'a Config) -> &'a str {
+        &cfg.opencode.effort
+    }
+
     fn model<'a>(&self, cfg: &'a Config) -> &'a str {
         &cfg.opencode.model
     }
