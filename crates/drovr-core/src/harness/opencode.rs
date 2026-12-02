@@ -19,6 +19,7 @@ use crate::config::Config;
 use crate::engine::truncate;
 use crate::sessions::SavedSession;
 use crate::shell::quote;
+use crate::store::Agent;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -164,9 +165,9 @@ impl Harness for OpenCode {
         Ok(args)
     }
 
-    fn effort_skipped(&self, run: &Run) -> Option<String> {
-        let (effort, _) = super::effort_of(self, run.agent, run.cfg);
-        (!effort.is_empty() && super::model_of(self, run.agent, run.cfg).is_empty()).then(|| {
+    fn effort_skipped(&self, agent: &Agent, cfg: &Config) -> Option<String> {
+        let (effort, _) = super::effort_of(self, agent, cfg);
+        (!effort.is_empty() && super::model_of(self, agent, cfg).is_empty()).then(|| {
             format!("effort {effort} skipped: OpenCode takes it as the model's variant (model#{effort}), and this agent has no model set in drovr (opencode.model, its stage's or its own)")
         })
     }
@@ -1029,7 +1030,6 @@ fn claude_input(args: &Value) -> Value {
 mod tests {
     use super::*;
     use crate::harness::testing::{agent, with};
-    use crate::store::Agent;
 
     #[test]
     fn opencode_args() {
@@ -1071,9 +1071,7 @@ mod tests {
             OpenCode.headless_args(r).unwrap()
         });
         assert_eq!(m(&args), None);
-        let note = with_config(&a, Session::Resume, cfg.clone(), |r| {
-            OpenCode.effort_skipped(r)
-        });
+        let note = OpenCode.effort_skipped(&a, &cfg);
         assert!(note.unwrap().contains("no model set"));
         // With one: headless on the command line, in herdr in the TUI's config.
         cfg.opencode.model = "gw/openai/gpt-6.2-sol".into();
@@ -1086,11 +1084,7 @@ mod tests {
         });
         let tui: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         assert_eq!(tui["model"], "gw/openai/gpt-6.2-sol#high");
-        assert_eq!(
-            with_config(&a, Session::Resume, cfg.clone(), |r| OpenCode
-                .effort_skipped(r)),
-            None
-        );
+        assert_eq!(OpenCode.effort_skipped(&a, &cfg), None);
         // A model already written with its variant is left as it is.
         let picked = Agent {
             model: "gw/openai/gpt-6.2-sol#low".into(),

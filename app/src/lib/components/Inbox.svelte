@@ -1,4 +1,5 @@
 <script lang="ts">
+  import EffortPick from "./EffortPick.svelte";
   import { api, ago, type Item, type QuickWin } from "#lib/api.ts";
   import { app, act, select, toast } from "#lib/state.svelte.ts";
   import { md } from "#lib/md.ts";
@@ -27,6 +28,7 @@
     watch: "Watcher", jira: "Jira draft", handoff: "Handoff", confluence: "Confluence", review: "PR review", release_wait: "Release", quick_win: "Quick win",
   };
   let models = $state<Record<number, string>>({});
+  let efforts = $state<Record<number, string>>({});
 
   // The wins behind the quick_win items, for the card's facts.
   let wins = $state<Record<string, QuickWin>>({});
@@ -88,7 +90,9 @@
   /** Start a worker on the model in its box: the lead's pick, else its default. */
   function startWorker(item: Item) {
     const model = (models[item.id] ?? item.payload.model ?? "").trim();
-    return once(item.id, () => api.answer(item.id, model ? `approve model=${model}` : "approve"), "Worker started");
+    const effort = (efforts[item.id] ?? "").trim();
+    const picks = [model && `model=${model}`, effort && `effort=${effort}`].filter(Boolean).join(" ");
+    return once(item.id, () => api.answer(item.id, picks ? `approve ${picks}` : "approve"), "Worker started");
   }
   const declineWorker = (item: Item) =>
     once(item.id, () => api.reject(item.id, `${app.you.charAt(0).toUpperCase()}${app.you.slice(1)} declined this worker.`));
@@ -184,6 +188,8 @@
           <button class="primary" onclick={() => startWorker(item)}>Start worker <span class="kbd">A</span></button>
           <span class="muted small">on</span>
           <input style="max-width: 200px" placeholder={item.payload.default_model || "the default model"} value={models[item.id] ?? item.payload.model ?? ""} oninput={(e) => (models[item.id] = e.currentTarget.value)} />
+          <EffortPick compact id={`effort-${item.id}`} harness={item.payload.harness ?? ""} model={models[item.id] ?? item.payload.model ?? ""} stage={item.payload.stage ?? ""}
+            bind:effort={() => efforts[item.id] ?? "", (v) => (efforts[item.id] = v)} />
           <button class="danger" onclick={() => declineWorker(item)}>Decline <span class="kbd">D</span></button>
         </div>
       {:else if item.kind === "handoff"}

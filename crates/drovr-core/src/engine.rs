@@ -167,6 +167,8 @@ pub struct Dispatch {
     pub harness: String,
     /// The agent's model (the lead's, for a group).
     pub model: String,
+    /// The agent's effort (the lead's, for a group); empty for the default.
+    pub effort: String,
     /// Your notes for the agent, added to the ticket.
     pub notes: String,
     /// With `existing`: the group, and the agent in it (empty: its lead).
@@ -191,6 +193,8 @@ pub struct NewGroup {
     pub lead: bool,
     /// The orchestrator's model; empty for the harness's default.
     pub model: String,
+    /// The orchestrator's effort; empty for its model's or its CLI's.
+    pub effort: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -234,13 +238,39 @@ fn worker_model(lead: &Agent, auto_spawn: bool, stage: &str, asked: &str) -> Str
     }
 }
 
+/// `key=value` typed in an approval ("Approve model=<name> effort=<level>").
+fn picked(answer: &str, key: &str) -> Option<String> {
+    let (_, rest) = answer.split_once(&format!("{key}="))?;
+    rest.split_whitespace()
+        .next()
+        .filter(|v| !v.contains('='))
+        .map(String::from)
+}
+
 /// The model in an approval like "Approve model=<name>", if one was typed.
 pub(crate) fn picked_model(answer: &str) -> Option<String> {
-    answer
-        .split_once("model=")
-        .map(|(_, m)| m.trim().to_string())
-        .filter(|m| !m.is_empty())
+    picked(answer, "model")
 }
+
+/// The effort in an approval like "Approve effort=<level>", if one was typed.
+pub(crate) fn picked_effort(answer: &str) -> Option<String> {
+    picked(answer, "effort")
+}
+
+/// What a new agent's Effort picker offers.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct EffortChoices {
+    /// The model's levels; empty when it doesn't reason; None when unknown
+    /// (type one).
+    pub levels: Option<Vec<String>>,
+    /// What it runs at if you leave it on Default, and where that comes
+    /// from (see `harness::effort_of`).
+    pub default: String,
+    pub source: String,
+}
+
+/// Claude Code's `--effort` levels, for Claude models the catalogue lacks.
+const CLAUDE_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
 /// Find the `drovr` CLI that agents' MCP configs and run wrappers call.
 pub fn locate_cli() -> PathBuf {
@@ -1459,7 +1489,7 @@ impl Engine {
                 "harness": harness.name(),
                 "model": harness::model_of(harness, agent, &self.cfg),
                 "effort": harness::effort_of(harness, agent, &self.cfg).0,
-                "effort_skipped": harness.effort_skipped(&start),
+                "effort_skipped": harness.effort_skipped(agent, &self.cfg),
                 "session": format!("{session:?}").to_lowercase(),
                 "prompt": truncate(text, 4000),
             }),
@@ -1572,6 +1602,43 @@ impl Engine {
                     None,
                 )
             })
+    }
+
+    /// What the Effort picker offers for a new agent on `harness` and
+    /// `model` (empty: its stage's or its CLI's) in `stage`.
+    pub fn effort_choices(&self, harness: &str, model: &str, stage: &str) -> EffortChoices {
+        self.effort_choices_in(
+            harness,
+            model,
+            stage,
+            &crate::catalogue::cached(&crate::config::home()),
+        )
+    }
+
+    pub(crate) fn effort_choices_in(
+        &self,
+        harness: &str,
+        model: &str,
+        stage: &str,
+        models: &crate::catalogue::Models,
+    ) -> EffortChoices {
+        let h = harness::named(harness).unwrap_or(&harness::CLAUDE as &dyn harness::Harness);
+        let would_be = Agent {
+            harness: h.name().into(),
+            stage: stage.into(),
+            model: agent_model(&self.cfg, model, stage),
+            effort: agent_effort(&self.cfg, "", stage),
+            ..Agent::default()
+        };
+        let resolved = harness::model_of(h, &would_be, &self.cfg);
+        let levels = crate::catalogue::efforts(models, &resolved)
+            .or_else(|| (h.name() == "claude").then(|| CLAUDE_EFFORTS.map(String::from).to_vec()));
+        let (default, source) = harness::effort_of(h, &would_be, &self.cfg);
+        EffortChoices {
+            levels,
+            default,
+            source: source.into(),
+        }
     }
 
     /// An agent's budget: its stage's under `context.stages`, else the default.
@@ -2052,8 +2119,15 @@ impl Engine {
         if !spec.lead {
             return Ok(None);
         }
-        self.add_lead(name, &spec.goal, &spec.backend, &spec.harness, &spec.model)
-            .map(Some)
+        self.add_lead(
+            name,
+            &spec.goal,
+            &spec.backend,
+            &spec.harness,
+            &spec.model,
+            &spec.effort,
+        )
+        .map(Some)
     }
 
     /// Hand a Jira ticket off, as Dispatch does in the app and on the phone
@@ -2080,6 +2154,7 @@ impl Engine {
                     harness: d.harness.clone(),
                     lead: true,
                     model,
+                    effort: d.effort.trim().to_string(),
                     ..NewGroup::default()
                 })?
                 .ok_or_else(|| anyhow!("the orchestrator didn't start")),
@@ -2091,6 +2166,7 @@ impl Engine {
                 ticket: ticket.key.clone(),
                 task,
                 model,
+                effort: d.effort.trim().to_string(),
                 ..NewAgent::default()
             }),
         }?;
@@ -2157,11 +2233,13 @@ impl Engine {
         backend: &str,
         harness: &str,
         model: &str,
+        effort: &str,
     ) -> Result<Agent> {
-        self.start_agent(self.lead_spec(group, goal, backend, harness, model)?)
+        self.start_agent(self.lead_spec(group, goal, backend, harness, model, effort)?)
     }
 
-    /// The orchestrator `add_lead` starts. An empty `model` is the default.
+    /// The orchestrator `add_lead` starts. An empty `model` or `effort` is
+    /// the default.
     pub(crate) fn lead_spec(
         &self,
         group: &str,
@@ -2169,6 +2247,7 @@ impl Engine {
         backend: &str,
         harness: &str,
         model: &str,
+        effort: &str,
     ) -> Result<NewAgent> {
         let g = self
             .store
@@ -2194,6 +2273,7 @@ Plan the work, spawn workers with spawn_worker (or coordinate the agents already
             ticket: g.ticket,
             task,
             model: model.trim().into(),
+            effort: effort.trim().into(),
             ..NewAgent::default()
         })
     }
@@ -2436,6 +2516,9 @@ Plan the work, spawn workers with spawn_worker (or coordinate the agents already
                 let mut spec: NewAgent = serde_json::from_value(item.payload.clone())?;
                 if let Some(model) = picked_model(answer) {
                     spec.model = model;
+                }
+                if let Some(effort) = picked_effort(answer) {
+                    spec.effort = effort;
                 }
                 // Other workers may have started since the lead asked.
                 let workers = self
@@ -4180,9 +4263,85 @@ mod tests {
             ("approve model=claude-opus-5-5", Some("claude-opus-5-5")),
             ("Approve model= claude-opus-5-5 ", Some("claude-opus-5-5")),
             ("Approve model=  ", None),
+            (
+                "approve model=gw/openai/gpt-6.2-sol effort=high",
+                Some("gw/openai/gpt-6.2-sol"),
+            ),
         ] {
             assert_eq!(picked_model(answer).as_deref(), want, "{answer:?}");
         }
+    }
+
+    #[test]
+    fn the_effort_you_pick_when_approving() {
+        for (answer, want) in [
+            ("approve", None),
+            ("approve effort=high", Some("high")),
+            ("approve model=x effort= xhigh ", Some("xhigh")),
+            ("approve effort= ", None),
+        ] {
+            assert_eq!(picked_effort(answer).as_deref(), want, "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn the_effort_choices_are_the_models_levels_and_what_the_config_gives() {
+        let dir =
+            std::env::temp_dir().join(format!("drovr-effort-choices-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = Config::default();
+        cfg.effort.insert("gpt-6.2-sol".into(), "xhigh".into());
+        cfg.stages.efforts.insert("research".into(), "low".into());
+        cfg.stages
+            .models
+            .insert("research".into(), "gw/openai/gpt-6.2-sol".into());
+        let engine = Engine::with(
+            Store::open(&dir.join("t.db")).unwrap(),
+            cfg,
+            PathBuf::from("drovr"),
+        );
+        let models: crate::catalogue::Models = [
+            ("gw/openai/gpt-6.2-sol", Some(vec!["low", "high", "xhigh"])),
+            ("gw/openai/gpt-4o", Some(vec![])),
+            ("gw/x/unsaid", None),
+        ]
+        .into_iter()
+        .map(|(k, e)| {
+            let efforts = e.map(|v| v.into_iter().map(String::from).collect());
+            (
+                k.to_string(),
+                crate::catalogue::Model {
+                    context: None,
+                    efforts,
+                },
+            )
+        })
+        .collect();
+        let c = |h: &str, m: &str, stage: &str| engine.effort_choices_in(h, m, stage, &models);
+        let levels = |v: &[&str]| Some(v.iter().map(|l| l.to_string()).collect::<Vec<_>>());
+        let got = c("opencode", "gw/openai/gpt-6.2-sol", "");
+        assert_eq!(got.levels, levels(&["low", "high", "xhigh"]));
+        assert_eq!(
+            (got.default.as_str(), got.source.as_str()),
+            ("xhigh", "effort")
+        );
+        // A stage's model and effort when none is picked.
+        let got = c("opencode", "", "research");
+        assert_eq!(got.levels, levels(&["low", "high", "xhigh"]));
+        assert_eq!(
+            (got.default.as_str(), got.source.as_str()),
+            ("low", "agent")
+        );
+        // No reasoning: nothing to pick.
+        assert_eq!(c("opencode", "gw/openai/gpt-4o", "").levels, Some(vec![]));
+        // Unknown: Claude Code's own levels for Claude, else free text.
+        assert_eq!(
+            c("claude", "opus", "").levels,
+            levels(&["low", "medium", "high", "xhigh", "max"])
+        );
+        assert_eq!(c("opencode", "gw/x/unsaid", "").levels, None);
+        assert_eq!(c("opencode", "", "").default, "");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -4204,7 +4363,7 @@ mod tests {
             })
             .unwrap();
         let spec = engine
-            .lead_spec("pay", "", "headless", "", "claude-opus-5-5")
+            .lead_spec("pay", "", "headless", "", "claude-opus-5-5", "")
             .unwrap();
         assert_eq!(
             (spec.name.as_str(), spec.role.as_str(), spec.model.as_str()),
@@ -4212,8 +4371,13 @@ mod tests {
         );
         assert!(spec.task.starts_with("ship refunds"));
         // Empty keeps the configured default.
-        assert_eq!(engine.lead_spec("pay", "", "", "", "").unwrap().model, "");
-        assert!(engine.lead_spec("nope", "", "", "", "").is_err());
+        assert_eq!(
+            engine.lead_spec("pay", "", "", "", "", "").unwrap().model,
+            ""
+        );
+        let spec = engine.lead_spec("pay", "", "", "", "", " high ").unwrap();
+        assert_eq!(spec.effort, "high");
+        assert!(engine.lead_spec("nope", "", "", "", "", "").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

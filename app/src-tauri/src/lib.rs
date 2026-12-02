@@ -64,6 +64,11 @@ struct AgentView {
     restart_pending: bool,
     /// Its current session started over the warning line.
     context_started_high: bool,
+    /// The effort it runs at (its own, its model's or its CLI's), where
+    /// that comes from, and why its CLI can't take it, if it can't.
+    run_effort: String,
+    effort_source: String,
+    effort_skipped: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -92,7 +97,12 @@ async fn snapshot() -> Res<Snapshot> {
             .into_iter()
             .map(|a| {
                 let budget = e.budget_of(&a);
+                let h = drovr_core::harness::of(&a);
+                let (run_effort, effort_source) = drovr_core::harness::effort_of(h, &a, &e.cfg);
                 AgentView {
+                    run_effort,
+                    effort_source: effort_source.into(),
+                    effort_skipped: h.effort_skipped(&a, &e.cfg),
                     context_limit: budget.map(|b| b.limit),
                     context_warn: budget.map(|b| b.warn),
                     restart_pending: e.restart_pending(&a.name),
@@ -181,9 +191,22 @@ async fn add_lead(
     backend: String,
     harness: String,
     model: Option<String>,
+    effort: Option<String>,
 ) -> Res<Agent> {
     let model = model.unwrap_or_default();
-    blocking(move |e| e.add_lead(&group, &goal, &backend, &harness, &model)).await
+    let effort = effort.unwrap_or_default();
+    blocking(move |e| e.add_lead(&group, &goal, &backend, &harness, &model, &effort)).await
+}
+
+/// What a new agent's Effort picker offers for this harness, model and stage.
+#[tauri::command]
+async fn effort_choices(
+    harness: String,
+    model: String,
+    stage: Option<String>,
+) -> Res<drovr_core::engine::EffortChoices> {
+    let stage = stage.unwrap_or_default();
+    blocking(move |e| Ok(e.effort_choices(&harness, &model, &stage))).await
 }
 
 /// The values a new agent gets when a field is left alone.
@@ -608,8 +631,10 @@ async fn dispatch_ticket(
     group: String,
     target: String,
     model: Option<String>,
+    effort: Option<String>,
 ) -> Res<Agent> {
     let d = Dispatch {
+        effort: effort.unwrap_or_default(),
         mode,
         name,
         cwd,
@@ -1169,6 +1194,7 @@ pub fn run() {
             new_agent,
             create_group,
             add_lead,
+            effort_choices,
             defaults,
             plans_folders,
             sessions,

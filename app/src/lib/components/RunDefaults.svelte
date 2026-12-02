@@ -1,14 +1,14 @@
 <script lang="ts">
   import type { Defaults } from "#lib/api.ts";
+  import EffortPick from "./EffortPick.svelte";
   import { app } from "#lib/state.svelte.ts";
 
   // What runs the agent (Claude Code, OpenCode or Codex) and where
   // (headless or herdr), preselected from the config.
   // `adopting`: picking up an existing session, which Codex can't. `model`
-  // is empty for the configured default.
-  let { defaults, backend = $bindable(), harness = $bindable(), model = $bindable(""), modelLabel = "Model", id, adopting = false }:
-    { defaults: Defaults | null; backend: string; harness: string; model?: string; modelLabel?: string; id: string; adopting?: boolean } = $props();
-
+  // is empty for the configured default, and so is `effort`.
+  let { defaults, backend = $bindable(), harness = $bindable(), model = $bindable(""), effort = $bindable(""), modelLabel = "Model", stage = "", id, adopting = false }:
+    { defaults: Defaults | null; backend: string; harness: string; model?: string; effort?: string; modelLabel?: string; stage?: string; id: string; adopting?: boolean } = $props();
   $effect(() => {
     if (defaults && !backend) backend = defaults.backend;
     if (defaults && !harness) harness = defaults.harness || "claude";
@@ -23,6 +23,7 @@
   const headlessOnly = $derived(codex);
   const label = $derived(codex ? "Codex" : opencode ? "OpenCode" : "Claude Code");
   const defaultModel = $derived((codex ? defaults?.codex_model : opencode ? defaults?.opencode_model : defaults?.model) || `${label} default`);
+
 </script>
 
 <div class="two">
@@ -48,9 +49,12 @@
     </select>
   </div>
 </div>
-<div class="model">
-  <label for={`${id}-model`}>{modelLabel}</label>
-  <input id={`${id}-model`} bind:value={model} placeholder={defaultModel} spellcheck="false" autocomplete="off" />
+<div class="two model">
+  <div>
+    <label for={`${id}-model`}>{modelLabel}</label>
+    <input id={`${id}-model`} bind:value={model} placeholder={defaultModel} spellcheck="false" autocomplete="off" />
+  </div>
+  <div><EffortPick {harness} {model} {stage} bind:effort id={`${id}-effort`} /></div>
 </div>
 {#if defaults}
   <p class="muted note">
