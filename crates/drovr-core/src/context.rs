@@ -275,6 +275,10 @@ mod tests {
             w(&c, "cloudflare-ai-gateway/openai/gpt-6.2-sol", None),
             Some(900_000)
         );
+        assert_eq!(
+            w(&c, "cloudflare-ai-gateway/openai/gpt-6.2-sol#high", None),
+            Some(900_000)
+        );
         c.context.windows.insert("gpt-6.2-sol".into(), 800_000);
         assert_eq!(
             w(&c, "cloudflare-ai-gateway/openai/gpt-6.2-sol", None),

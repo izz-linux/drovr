@@ -30,7 +30,8 @@ pub fn windows_from(api: &Value) -> Windows {
 /// A model's window by its full id (`gateway/maker/model`), else by its bare
 /// name, preferring the entry under the model's own maker.
 pub fn lookup(w: &Windows, model: &str) -> Option<u64> {
-    let model = model.split('[').next().unwrap_or("").trim();
+    // Claude Code's `[1m]` and OpenCode's `#variant` are the same model.
+    let model = model.split(['[', '#']).next().unwrap_or("").trim();
     if model.is_empty() {
         return None;
     }
@@ -164,6 +165,10 @@ mod tests {
         // Claude Code's ids have no provider: the model's maker wins.
         assert_eq!(lookup(&w, "claude-opus-5-5"), Some(1_000_000));
         assert_eq!(lookup(&w, "claude-opus-5-5[1m]"), Some(1_000_000));
+        assert_eq!(
+            lookup(&w, "cloudflare-ai-gateway/openai/gpt-6.2-sol#xhigh"),
+            Some(1_050_000)
+        );
         assert_eq!(lookup(&w, "cloudflare-ai-gateway/openai/mystery"), None);
         assert_eq!(lookup(&w, "mystery"), None);
         assert_eq!(lookup(&w, ""), None);

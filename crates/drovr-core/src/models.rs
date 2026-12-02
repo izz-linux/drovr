@@ -14,7 +14,8 @@ const ROUTERS: &[&str] = &["cloudflare/auto", "unbiased/pareto"];
 
 fn lowered(name: &str) -> String {
     let name = name.trim().to_lowercase();
-    match name.split_once('[') {
+    // Claude Code's `[1m]` and OpenCode's `#variant` (its effort).
+    match name.split_once(['[', '#']) {
         Some((before, _)) => before.to_string(),
         None => name,
     }
@@ -105,6 +106,8 @@ mod tests {
             ("anthropic/claude-haiku-4.5", "claude-haiku-4-5"),
             ("claude-opus-5-5", "claude-opus-5-5"),
             ("claude-opus-5-5[1m]", "claude-opus-5-5"),
+            // OpenCode's effort, `#variant`, is the same model.
+            ("cloudflare-ai-gateway/openai/gpt-5.5#high", "gpt-5.5"),
             ("claude-haiku-4-5-20251001", "claude-haiku-4-5"),
             (" Claude-Sonnet-5-5 ", "claude-sonnet-5-5"),
             ("cloudflare-ai-gateway/openai/gpt-5.5", "gpt-5.5"),
