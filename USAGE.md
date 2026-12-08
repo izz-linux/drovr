@@ -436,7 +436,7 @@ A drovr change is built on your personal Anthropic API key and signed as your pe
 
    - **The signing key:** with `ssh`, the path to a private key. With `openpgp`, a key id `gpg --list-secret-keys` shows. drovr signs outside the sandbox, so either works as it does for your own commits, your SSH agent or passphrase prompt included. Add it to GitHub as a signing key if you want the commits shown as verified.
    - **`claude_config_dir`** (default `~/.local/share/drovr/self-improve/claude`) holds each builder's Claude Code config. You don't need to log in there. A `settings.json` you put in it is the base each builder's settings start from.
-3. **Check it:** Settings → **Self-improvement** lists what's still missing: `source_dir` isn't a git repo, no key, no `git_email` or `signing_key`, or a `signing_format` other than `ssh` or `openpgp`. Once the list is gone, **Approve** works on `drovr_change` proposals.
+3. **Check it:** Settings → **Self-improvement** lists what's still missing: `source_dir` isn't a git repo, no key, no `git_email` or `signing_key`, a `signing_format` other than `ssh` or `openpgp`, or a `signing_key` that doesn't fit its format (a GPG key id with `ssh`, or an SSH key path or `key::` literal with `openpgp`). Once the list is gone, **Approve** works on `drovr_change` proposals.
 
 ### When a build fails
 
