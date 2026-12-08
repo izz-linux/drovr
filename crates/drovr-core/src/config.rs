@@ -259,6 +259,9 @@ pub struct Watch {
     /// work, `ask` you in the Inbox first, or `ignore` it (it's still in the
     /// record).
     pub rules: Rules,
+    /// The PR triggers the group's lead also hears about, as a short status,
+    /// when someone else owns the PR.
+    pub lead_copy: Vec<String>,
     /// When a ticket's PR merges, also draft moving the ticket with this
     /// transition (`{transition}` in `jira.transition_cmd`; for twg, its
     /// id); empty drafts only a comment.
@@ -339,6 +342,15 @@ impl Default for Watch {
             pr_poll_secs: 120,
             gh: "gh".into(),
             rules: Rules::default(),
+            lead_copy: [
+                "ci_passed",
+                "new_review",
+                "conflict",
+                "approved_green",
+                "merged",
+            ]
+            .map(String::from)
+            .to_vec(),
             merged_transition: String::new(),
             dispatch_transition: String::new(),
         }

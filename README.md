@@ -500,7 +500,7 @@ drovr runs twg for the watcher with `DO_NOT_TRACK=1`, which turns off its analyt
 
 #### What the watcher does about a change
 
-For each change, `watch.rules` says whether to **wake** the agent that owns the work, **ask** you in the Inbox first, or **ignore** it (it's still in the record). For a PR, the owner is the agent that pushed it: one that isn't stopped and has the PR's branch checked out in a clone of its repo, whether or not it took the ticket. Otherwise, and for a ticket's changes in Jira, it's the ticket's worker or solo agent that isn't stopped (the most recently active), else its group's lead. With no owner, a wake rule asks you instead. Agents are told not to watch their own checks after a push, but to end their turn and wait for the watcher.
+For each change, `watch.rules` says whether to **wake** the agent that owns the work, **ask** you in the Inbox first, or **ignore** it (it's still in the record). For a PR, the owner is the agent that pushed it: one that isn't stopped or a reviewer, and has the PR's branch checked out in a clone of its repo, whether or not it took the ticket. drovr remembers it, so the PR's events still go to it after it checks out another branch, until it's stopped. Otherwise, and for a ticket's changes in Jira, it's the ticket's worker or solo agent that isn't stopped (the most recently active), else its group's lead. If a PR has no such owner and two or more builders are on its ticket, its events go to the lead instead of a guess. With no owner, a wake rule asks you instead. Agents are told not to watch their own checks after a push, but to end their turn and wait for the watcher.
 
 | Rule | When | Default | What the agent gets |
 | --- | --- | --- | --- |
@@ -517,6 +517,8 @@ For each change, `watch.rules` says whether to **wake** the agent that owns the 
 
 - **Reruns:** a check run more than once on a head (a rerun, or a new run that cancelled the last one) counts only by its latest run, and one still going is the latest. So a cancelled run with a passing rerun is green. A cancelled run with no rerun fails, listed as `<check> (cancelled)`.
 - **Once per head:** a rule fires once per PR head commit (`new_review` once per review), so a failure that stays failed doesn't wake the agent again until it pushes.
+- **One prompt per poll:** everything that fires on a PR in one poll reaches each agent as one prompt, not one run per trigger.
+- **The lead's copy:** for the triggers in `watch.lead_copy` (by default `ci_passed`, `new_review`, `conflict`, `approved_green` and `merged`), the group's lead also gets a short status when another agent owns the PR: the triggers, the owner, the head, CI, mergeability, draft and review decision, with no instructions. Not when the lead is stopped. `ci_failed` is never copied unless you add it.
 - **Busy agents:** if the agent is working, the wake waits as a queued message (with **Send now**).
 - **Asked instead:** a stopped agent, or a PR nobody's on, is asked about instead of woken.
 - **Only recorded:** a Jira change on a ticket no agent is on (one that's finished, say, or rolled to the next sprint) goes in its record and nowhere else.
@@ -848,6 +850,7 @@ drovr reads `~/.config/drovr/config.toml`. Every key is optional, and [`config.e
 | `watch.pr_poll_secs` | `120` | How often it reads PRs (at most 60 while checks run). A retro can propose changing it |
 | `watch.gh` | `"gh"` | The GitHub CLI |
 | `watch.rules.<rule>` | see [the table](#what-the-watcher-does-about-a-change) | `wake`, `ask` or `ignore` for `ci_failed`, `ci_passed`, `changes_requested`, `new_review`, `ready_for_review`, `conflict`, `approved_green`, `merged`, `pr_closed`, `jira_changed` |
+| `watch.lead_copy` | `["ci_passed", "new_review", "conflict", "approved_green", "merged"]` | The PR triggers the group's lead also hears about, as a short status, when another agent owns the PR; `[]` for none |
 | `watch.merged_transition` | `""` | When a ticket's PR merges, also draft moving the ticket with this transition (twg: its id) |
 | `watch.dispatch_transition` | `""` | When you dispatch a ticket, move it with this transition straight away (twg: the id of the move to In Progress) |
 | `jira.comment_cmd`, `jira.transition_cmd` | `""` | How drovr posts Jira drafts you approve (see [Jira drafts](#jira-drafts)) |

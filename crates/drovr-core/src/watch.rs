@@ -77,6 +77,9 @@ pub struct Pr {
     pub lines: u64,
     /// What `watch.rules` already acted on, as `trigger@head`.
     pub fired: Vec<String>,
+    /// The agent found with the PR's branch checked out, which keeps its
+    /// events while it isn't stopped.
+    pub owner: String,
 }
 
 /// When a source was last read, and what went wrong if it failed.
@@ -419,6 +422,7 @@ fn poll_github(engine: &Engine, state: &mut State) {
             );
             if let Some(b) = before {
                 pr.fired = b.fired.clone();
+                pr.owner = b.owner.clone();
             }
             match gh_json(&cmd) {
                 Ok(v) => apply_view(&mut pr, &v),
