@@ -515,6 +515,7 @@ For each change, `watch.rules` says whether to **wake** the agent that owns the 
 | `pr_closed` | Closed without merging | ask | An item for you |
 | `jira_changed` | The ticket's status, assignee or comments changed, or it left the sprint. Not for changes drovr posted itself, or for a ticket no agent is on | ask | An item for you |
 
+- **Reruns:** a check run more than once on a head (a rerun, or a new run that cancelled the last one) counts only by its latest run, and one still going is the latest. So a cancelled run with a passing rerun is green. A cancelled run with no rerun fails, listed as `<check> (cancelled)`.
 - **Once per head:** a rule fires once per PR head commit (`new_review` once per review), so a failure that stays failed doesn't wake the agent again until it pushes.
 - **Busy agents:** if the agent is working, the wake waits as a queued message (with **Send now**).
 - **Asked instead:** a stopped agent, or a PR nobody's on, is asked about instead of woken.
