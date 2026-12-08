@@ -183,17 +183,14 @@ fn base_tools() -> Value {
     ])
 }
 
-/// A self-improvement builder's tools: `BUILDER_TOOLS`, less `approve`,
-/// which is its permission prompt.
+/// A self-improvement builder's tools: `BUILDER_TOOLS`. `approve` is listed
+/// because Claude Code finds its `--permission-prompt-tool` among them.
 fn builder_tools(cfg: &crate::config::Config) -> Value {
     let list: Vec<Value> = base_tools()
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|t| {
-            let name = t["name"].as_str().unwrap_or("");
-            name != "approve" && crate::self_improve::BUILDER_TOOLS.contains(&name)
-        })
+        .filter(|t| crate::self_improve::BUILDER_TOOLS.contains(&t["name"].as_str().unwrap_or("")))
         .cloned()
         .collect();
     let all = Value::Array(list);
@@ -1578,11 +1575,7 @@ mod tests {
                 .map(|t| t["name"].as_str().unwrap().to_string())
                 .collect()
         };
-        let mut want: Vec<&str> = crate::self_improve::BUILDER_TOOLS
-            .iter()
-            .copied()
-            .filter(|t| *t != "approve")
-            .collect();
+        let mut want: Vec<&str> = crate::self_improve::BUILDER_TOOLS.to_vec();
         want.sort();
         let mut got = names("self-b");
         got.sort();

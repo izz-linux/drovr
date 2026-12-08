@@ -61,6 +61,7 @@ github_repos = []             # e.g. ["yourorg/*", "someone/repo"]; a PR belongs
 jira_poll_secs = 300
 pr_poll_secs = 120            # 60 at most while a PR's checks are running
 gh = "gh"
+lead_copy = ["ci_passed", "new_review", "conflict", "approved_green", "merged"]  # PR triggers the group's lead also hears about when another agent owns the PR; [] for none
 merged_transition = ""        # when a ticket's PR merges, also draft this move (twg: the transition's id, e.g. "31")
 dispatch_transition = ""      # when you dispatch a ticket, make this move straight away, e.g. the id of "In Progress"
 

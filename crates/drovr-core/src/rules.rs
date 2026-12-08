@@ -18,6 +18,19 @@ use std::time::Duration;
 /// or solo agent on it that isn't stopped (the most recent first), else its
 /// group's lead.
 pub fn owner_of(engine: &Engine, ticket: &str) -> Option<Agent> {
+    let on = agents_on(engine, ticket);
+    let active = |a: &&Agent| !matches!(a.run_state.as_str(), "stopped");
+    on.iter()
+        .filter(active)
+        .find(|a| a.stage == "build")
+        .or_else(|| on.iter().filter(active).find(|a| a.role != "orchestrator"))
+        .or_else(|| on.iter().find(|a| a.role == "orchestrator"))
+        .cloned()
+}
+
+/// The agents on a ticket, by its own key or their group's, the most
+/// recent first.
+fn agents_on(engine: &Engine, ticket: &str) -> Vec<Agent> {
     let groups = engine.store.groups().unwrap_or_default();
     let mut on: Vec<Agent> = engine
         .store
@@ -36,24 +49,62 @@ pub fn owner_of(engine: &Engine, ticket: &str) -> Option<Agent> {
         })
         .collect();
     on.sort_by(|a, b| b.updated.total_cmp(&a.updated));
-    let active = |a: &&Agent| !matches!(a.run_state.as_str(), "stopped");
-    on.iter()
-        .filter(active)
-        .find(|a| a.stage == "build")
-        .or_else(|| on.iter().filter(active).find(|a| a.role != "orchestrator"))
-        .or_else(|| on.iter().find(|a| a.role == "orchestrator"))
-        .cloned()
+    on
 }
 
-/// The agent that pushed a PR: one that isn't stopped and has the PR's
-/// branch checked out in a clone of its repo, the most recent first. It
-/// needn't have taken the ticket.
+/// Who acts on a PR's events: the agent that pushed it, kept in
+/// `pr.owner` once found, while it isn't stopped. Failing that, the
+/// ticket's owner, unless two or more builders are on it: then its group's
+/// lead, rather than a guess.
+fn pr_owner(engine: &Engine, pr: &mut Pr, ticket: &str) -> Option<Agent> {
+    let active = |a: &Agent| a.run_state != "stopped";
+    if !pr.owner.is_empty() {
+        if let Some(a) = engine.store.agent(&pr.owner).ok().flatten().filter(active) {
+            return Some(a);
+        }
+    }
+    if let Some(a) = pusher_of(engine, pr) {
+        pr.owner.clone_from(&a.name);
+        return Some(a);
+    }
+    let on = agents_on(engine, ticket);
+    if on
+        .iter()
+        .filter(|a| active(a) && a.stage == "build")
+        .count()
+        >= 2
+    {
+        return on.into_iter().find(|a| a.role == "orchestrator");
+    }
+    owner_of(engine, ticket)
+}
+
+/// The lead of the group `owner` is in, else of the ticket's group.
+fn lead_of(engine: &Engine, ticket: &str, owner: Option<&Agent>) -> Option<Agent> {
+    let lead = |a: &Agent| a.role == "orchestrator";
+    match owner
+        .map(|o| o.group_name.as_str())
+        .filter(|g| !g.is_empty())
+    {
+        Some(group) => engine
+            .store
+            .agents(None)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|a| lead(a) && a.group_name == group),
+        None => agents_on(engine, ticket).into_iter().find(lead),
+    }
+}
+
+/// The agent that pushed a PR: one that isn't stopped or reviewing, and has
+/// the PR's branch checked out in a clone of its repo, the most recent
+/// first. It needn't have taken the ticket.
 fn pusher_of(engine: &Engine, pr: &Pr) -> Option<Agent> {
     if pr.branch.is_empty() {
         return None;
     }
     let mut on = engine.store.agents(None).unwrap_or_default();
-    on.retain(|a| a.run_state != "stopped");
+    on.retain(|a| a.run_state != "stopped" && a.stage != crate::config::REVIEW);
     on.sort_by(|a, b| b.updated.total_cmp(&a.updated));
     on.into_iter().find(|a| {
         review::roots(&a.cwd, &engine.transcripts(a))
@@ -108,27 +159,35 @@ pub fn on_pr(engine: &Engine, before: &Pr, pr: &mut Pr) {
     if pr.state == "CLOSED" && before.state != "CLOSED" {
         triggers.push("pr_closed");
     }
-    // Who acts, found once and only if something fires.
-    let mut owner: Option<Option<Agent>> = None;
+    let mut fresh = vec![];
     for trigger in triggers {
         let key = if trigger == "new_review" {
             format!("new_review@{}#{}", pr.head, pr.reviews)
         } else {
             format!("{trigger}@{}", pr.head)
         };
-        if pr.fired.contains(&key) {
-            continue;
+        if !pr.fired.contains(&key) {
+            pr.fired.push(key);
+            fresh.push(trigger);
         }
-        pr.fired.push(key);
-        let Some(ticket) = pr.tickets.first().cloned() else {
-            continue;
-        };
-        let owner = owner
-            .get_or_insert_with(|| pusher_of(engine, pr).or_else(|| owner_of(engine, &ticket)))
-            .clone();
+    }
+    let Some(ticket) = pr.tickets.first().cloned() else {
+        return;
+    };
+    if fresh.is_empty() {
+        return;
+    }
+    let owner = pr_owner(engine, pr, &ticket);
+    // Each agent gets one prompt for everything this poll found.
+    let mut wakes: Vec<(String, Vec<String>)> = vec![];
+    let mut wake = |agent: String, text: String| match wakes.iter_mut().find(|(a, _)| *a == agent) {
+        Some((_, texts)) => texts.push(text),
+        None => wakes.push((agent, vec![text])),
+    };
+    for &trigger in &fresh {
         let (text, todo) = pr_text(engine, trigger, pr);
         let title = format!("{ticket} · PR #{}: {}", pr.number, headline(trigger));
-        act(
+        if let Some((agent, text)) = act(
             engine,
             trigger,
             &ticket,
@@ -136,11 +195,61 @@ pub fn on_pr(engine: &Engine, before: &Pr, pr: &mut Pr) {
             &title,
             (&text, &todo),
             json!({ "pr": pr.url }),
-        );
+        ) {
+            wake(agent, text);
+        }
         if trigger == "merged" {
             draft_close(engine, &ticket, pr);
         }
     }
+    let copied: Vec<&str> = fresh
+        .iter()
+        .copied()
+        .filter(|t| engine.cfg.watch.lead_copy.iter().any(|c| c == t))
+        .collect();
+    if let (false, Some(lead)) = (copied.is_empty(), lead_of(engine, &ticket, owner.as_ref())) {
+        let owned_by_lead = owner.as_ref().is_some_and(|o| o.name == lead.name);
+        if lead.run_state != "stopped" && !owned_by_lead {
+            engine.record(
+                &lead.name,
+                "wake",
+                json!({ "reason": "lead_copy", "triggers": copied, "ticket": ticket, "by": "watcher", "pr": pr.url }),
+            );
+            wake(lead.name.clone(), lead_text(pr, owner.as_ref(), &copied));
+        }
+    }
+    for (agent, texts) in wakes {
+        if let Err(e) = engine.prompt(&agent, &texts.join("\n\n")) {
+            eprintln!("drovr: couldn't wake {agent}: {e:#}");
+        }
+    }
+}
+
+/// A PR's state for its group's lead, which doesn't own it: no instructions.
+fn lead_text(pr: &Pr, owner: Option<&Agent>, triggers: &[&str]) -> String {
+    let or_none = |s: &str| {
+        if s.is_empty() {
+            "none".to_string()
+        } else {
+            s.to_string()
+        }
+    };
+    format!(
+        "[drovr] For your information: PR #{} in {} ({}) for {}: {}.\n{}\n\
+         Owner: {}. head {}, CI {}, mergeable {}, draft {}, review {}.",
+        pr.number,
+        pr.repo,
+        pr.title,
+        pr.tickets.join(", "),
+        triggers.join(", "),
+        pr.url,
+        owner.map(|o| o.name.as_str()).unwrap_or("nobody"),
+        or_none(&pr.head),
+        or_none(&pr.ci),
+        or_none(&pr.mergeable),
+        pr.draft,
+        or_none(&pr.review),
+    )
 }
 
 /// Act on what changed on a ticket in Jira since the last poll, leaving
@@ -190,7 +299,7 @@ pub fn on_ticket(engine: &Engine, t: &Ticket, changes: &[(&'static str, Value)])
         t.url
     );
     let title = format!("{} changed in Jira", t.key);
-    act(
+    if let Some((agent, text)) = act(
         engine,
         "jira_changed",
         &t.key,
@@ -198,7 +307,11 @@ pub fn on_ticket(engine: &Engine, t: &Ticket, changes: &[(&'static str, Value)])
         &title,
         (&text, ""),
         json!({}),
-    );
+    ) {
+        if let Err(e) = engine.prompt(&agent, &text) {
+            eprintln!("drovr: couldn't wake {agent}: {e:#}");
+        }
+    }
 }
 
 fn headline(trigger: &str) -> &'static str {
@@ -232,7 +345,8 @@ fn drovrs_own(engine: &Engine, ticket: &str, kind: &str, d: &Value) -> bool {
 
 /// Wake the owner, or ask you, as `watch.rules` says for `trigger`. `what`
 /// is what happened and what the owner should do about it: the agent gets
-/// both; you see what happened, and what Send to would ask it.
+/// both; you see what happened, and what Send to would ask it. A wake is
+/// recorded and returned, as (agent, prompt), for the caller to send.
 fn act(
     engine: &Engine,
     trigger: &str,
@@ -241,7 +355,7 @@ fn act(
     title: &str,
     (happened, todo): (&str, &str),
     extra: Value,
-) {
+) -> Option<(String, String)> {
     let text = if todo.is_empty() {
         happened.to_string()
     } else {
@@ -259,9 +373,7 @@ fn act(
             let mut data = json!({ "reason": trigger, "ticket": ticket, "by": "watcher" });
             merge(&mut data, extra);
             engine.record(&o.name, "wake", data);
-            if let Err(e) = engine.prompt(&o.name, text) {
-                eprintln!("drovr: couldn't wake {}: {e:#}", o.name);
-            }
+            return Some((o.name.clone(), text.to_string()));
         }
         "ask" => {
             let options: Vec<String> = owner
@@ -287,6 +399,7 @@ fn act(
         }
         _ => {}
     }
+    None
 }
 
 fn merge(into: &mut Value, from: Value) {
@@ -1070,6 +1183,179 @@ mod tests {
             .unwrap()
             .iter()
             .any(|i| i.title.contains("CI")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A clone of `o/r` with `branch` checked out, and a way to switch it.
+    fn clone_on(dir: &std::path::Path, branch: &str) -> (String, impl Fn(&str)) {
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = {
+            let repo = repo.clone();
+            move |args: &str| {
+                shell::sh(
+                    &format!("git {args}"),
+                    Some(&repo),
+                    None,
+                    Duration::from_secs(10),
+                )
+                .unwrap()
+                .into_stdout("git")
+                .unwrap();
+            }
+        };
+        git(&format!("init -q -b {branch}"));
+        git("remote add origin git@github.com:o/r.git");
+        (repo.display().to_string(), move |b: &str| {
+            git(&format!("symbolic-ref HEAD refs/heads/{b}"))
+        })
+    }
+
+    /// Adds a busy agent in `wif`, so a wake is queued rather than run.
+    fn add_in_wif(engine: &Engine, name: &str, role: &str, stage: &str, cwd: &str) {
+        engine
+            .store
+            .add_agent(&Agent {
+                name: name.into(),
+                group_name: "wif".into(),
+                role: role.into(),
+                stage: stage.into(),
+                run_state: "working".into(),
+                cwd: cwd.into(),
+                ..Agent::default()
+            })
+            .unwrap();
+    }
+
+    fn on_branch(mut p: Pr) -> Pr {
+        p.branch = "feat/kinds".into();
+        p
+    }
+
+    #[test]
+    fn a_reviewer_on_the_branch_never_owns_the_pr() {
+        let (dir, engine) = setup("route-reviewer");
+        let (repo, _) = clone_on(&dir, "feat/kinds");
+        add_in_wif(&engine, "wif-api", "worker", "build", "/tmp");
+        add_in_wif(&engine, "wif-api-review", "worker", "review", &repo);
+        let before = on_branch(pr("pending", "REVIEW_REQUIRED", "MERGEABLE", "OPEN"));
+        let mut now = on_branch(pr("failure", "REVIEW_REQUIRED", "MERGEABLE", "OPEN"));
+        on_pr(&engine, &before, &mut now);
+        assert_eq!(engine.store.queued("wif-api").unwrap().len(), 1);
+        assert!(engine.store.queued("wif-api-review").unwrap().is_empty());
+        assert_eq!(now.owner, "", "only a pusher is kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_agent_that_pushed_keeps_the_pr() {
+        let (dir, mut engine) = setup("route-sticky");
+        let (repo, switch) = clone_on(&dir, "feat/kinds");
+        add_in_wif(&engine, "wif-route", "worker", "build", &repo);
+        let before = on_branch(pr("pending", "REVIEW_REQUIRED", "MERGEABLE", "OPEN"));
+        let mut now = on_branch(pr("failure", "REVIEW_REQUIRED", "MERGEABLE", "OPEN"));
+        on_pr(&engine, &before, &mut now);
+        assert_eq!(now.owner, "wif-route");
+        // It moves on to another branch, and another builder is more recent.
+        switch("feat/next");
+        assert!(pusher_of(&engine, &now).is_none());
+        add_in_wif(&engine, "wif-steps", "worker", "build", "/tmp");
+        let mut conflict = now.clone();
+        conflict.mergeable = "CONFLICTING".into();
+        on_pr(&engine, &now, &mut conflict);
+        assert_eq!(engine.store.queued("wif-route").unwrap().len(), 2);
+        assert!(engine.store.queued("wif-steps").unwrap().is_empty());
+        // Stopped, it gives the PR up.
+        engine
+            .store
+            .set_agent("wif-route", "run_state", "stopped")
+            .unwrap();
+        let mut merged = conflict.clone();
+        merged.state = "MERGED".into();
+        engine.cfg.watch.rules.merged = "wake".into();
+        on_pr(&engine, &conflict, &mut merged);
+        assert_eq!(engine.store.queued("wif-steps").unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_builders_and_no_pusher_go_to_the_lead() {
+        let (dir, engine) = setup("route-ambiguous");
+        add_in_wif(&engine, "wif-lead", "orchestrator", "", "/tmp");
+        add_in_wif(&engine, "wif-route", "worker", "build", "/tmp");
+        add_in_wif(&engine, "wif-steps", "worker", "build", "/tmp");
+        let before = on_branch(pr("pending", "REVIEW_REQUIRED", "MERGEABLE", "OPEN"));
+        let mut now = on_branch(pr("failure", "REVIEW_REQUIRED", "MERGEABLE", "OPEN"));
+        on_pr(&engine, &before, &mut now);
+        let lead = engine.store.queued("wif-lead").unwrap();
+        assert_eq!(lead.len(), 1);
+        assert!(lead[0].body.contains("CI failed"), "{}", lead[0].body);
+        assert!(engine.store.queued("wif-route").unwrap().is_empty());
+        assert!(engine.store.queued("wif-steps").unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_lead_gets_one_copy_per_poll() {
+        let (dir, engine) = setup("route-lead-copy");
+        add_in_wif(&engine, "wif-lead", "orchestrator", "", "/tmp");
+        add_in_wif(&engine, "wif-api", "worker", "build", "/tmp");
+        // CI passes and a review lands in the same poll.
+        let before = pr("pending", "REVIEW_REQUIRED", "MERGEABLE", "OPEN");
+        let mut now = pr("success", "REVIEW_REQUIRED", "MERGEABLE", "OPEN");
+        now.reviews = 1;
+        on_pr(&engine, &before, &mut now);
+        let builder = engine.store.queued("wif-api").unwrap();
+        assert_eq!(builder.len(), 1, "one prompt for both triggers");
+        assert!(builder[0].body.contains("CI passed"));
+        assert!(builder[0].body.contains("new review"));
+        let lead = engine.store.queued("wif-lead").unwrap();
+        assert_eq!(lead.len(), 1, "one copy for the poll");
+        for want in [
+            "PR #7",
+            "wif-api",
+            "ci_passed",
+            "new_review",
+            "head a1",
+            "MERGEABLE",
+        ] {
+            assert!(lead[0].body.contains(want), "{want}: {}", lead[0].body);
+        }
+        assert!(
+            !lead[0].body.contains("Address what the review asks"),
+            "a copy has no fix instructions"
+        );
+
+        // A failure is the builder's alone.
+        let mut failed = now.clone();
+        failed.head = "b2".into();
+        failed.ci = "failure".into();
+        on_pr(&engine, &now, &mut failed);
+        assert_eq!(engine.store.queued("wif-lead").unwrap().len(), 1);
+        assert_eq!(engine.store.queued("wif-api").unwrap().len(), 2);
+
+        // A stopped lead gets nothing.
+        engine
+            .store
+            .set_agent("wif-lead", "run_state", "stopped")
+            .unwrap();
+        let mut conflict = failed.clone();
+        conflict.mergeable = "CONFLICTING".into();
+        on_pr(&engine, &failed, &mut conflict);
+        assert_eq!(engine.store.queued("wif-lead").unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_copy_when_the_lead_owns_the_pr() {
+        let (dir, engine) = setup("route-lead-owns");
+        add_in_wif(&engine, "wif-lead", "orchestrator", "", "/tmp");
+        let before = pr("pending", "REVIEW_REQUIRED", "MERGEABLE", "OPEN");
+        let mut now = pr("success", "REVIEW_REQUIRED", "MERGEABLE", "OPEN");
+        on_pr(&engine, &before, &mut now);
+        let lead = engine.store.queued("wif-lead").unwrap();
+        assert_eq!(lead.len(), 1);
+        assert!(lead[0].body.contains("Its checks all passed"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
