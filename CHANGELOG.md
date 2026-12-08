@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.21.1](https://github.com/izz-linux/drovr/compare/v0.21.0...v0.21.1) (2026-12-08)
+
+
+### Bug Fixes
+
+* **deps:** update dompurify to 3.5.1 and cookie to 0.18.3 ([#133](https://github.com/izz-linux/drovr/issues/133)) ([a176e53](https://github.com/izz-linux/drovr/commit/a176e533c4f7937a212643387ae6c5e6d538052b))
+* unblock self-improvement builds and route PR watcher events ([#131](https://github.com/izz-linux/drovr/issues/131)) ([abee56f](https://github.com/izz-linux/drovr/commit/abee56fce6be8e71c67f0d33d0ed7134d1dc3af6))
+
 ## [0.21.0](https://github.com/izz-linux/drovr/compare/v0.20.0...v0.21.0) (2026-12-02)
 
 
