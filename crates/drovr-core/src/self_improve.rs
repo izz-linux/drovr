@@ -255,8 +255,7 @@ pub fn suffixed(branch: &str, now: f64) -> String {
     format!("{branch}-{}", now as u64)
 }
 
-/// The drovr MCP tools a builder has. `approve` is its permission prompt,
-/// so it isn't listed to the agent.
+/// The drovr MCP tools a builder has. `approve` is its permission prompt.
 pub const BUILDER_TOOLS: &[&str] = &[
     "ask_human",
     "set_status",
