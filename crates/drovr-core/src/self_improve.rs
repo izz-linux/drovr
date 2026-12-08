@@ -207,10 +207,31 @@ pub fn setup(cfg: &Config, kc: &dyn Keychain) -> Setup {
     if !matches!(si.signing_format.as_str(), "ssh" | "openpgp") {
         missing.push("signing_format must be ssh or openpgp".to_string());
     }
+    if let Some(m) = key_format_mismatch(si.signing_key.trim(), &si.signing_format) {
+        missing.push(m);
+    }
     Setup {
         ok: missing.is_empty(),
         has_key,
         missing,
+    }
+}
+
+/// git reads an `ssh` signing key as a file path or a `key::` literal, and
+/// an `openpgp` one as a GPG key id: say so when `signing_key` is the other.
+fn key_format_mismatch(key: &str, format: &str) -> Option<String> {
+    if key.is_empty() {
+        return None;
+    }
+    let ssh_like = key.starts_with("key::") || key.starts_with('~') || key.contains('/');
+    match format {
+        "ssh" if !ssh_like => Some(format!(
+            "signing_key {key} isn't an SSH key path: for a GPG key id, set signing_format = \"openpgp\""
+        )),
+        "openpgp" if ssh_like => Some(format!(
+            "signing_key {key} looks like an SSH key: set signing_format = \"ssh\""
+        )),
+        _ => None,
     }
 }
 
@@ -255,8 +276,7 @@ pub fn suffixed(branch: &str, now: f64) -> String {
     format!("{branch}-{}", now as u64)
 }
 
-/// The drovr MCP tools a builder has. `approve` is its permission prompt,
-/// so it isn't listed to the agent.
+/// The drovr MCP tools a builder has. `approve` is its permission prompt.
 pub const BUILDER_TOOLS: &[&str] = &[
     "ask_human",
     "set_status",
@@ -2190,6 +2210,12 @@ mod tests {
         no_signing_key.self_improve.signing_key.clear();
         let mut bad_format = configured(&good);
         bad_format.self_improve.signing_format = "x".into();
+        let with_key = |format: &str, k: &str| {
+            let mut c = configured(&good);
+            c.self_improve.signing_format = format.into();
+            c.self_improve.signing_key = k.into();
+            c
+        };
         let key = || FakeKeychain(Some("sk-test".into()));
 
         let cases: Vec<(&str, Config, FakeKeychain, Option<&str>)> = vec![
@@ -2226,6 +2252,36 @@ mod tests {
                 Some("signing_key"),
             ),
             ("bad format", bad_format, key(), Some("signing_format")),
+            (
+                "ssh with a GPG key id",
+                with_key("ssh", "9F1CF51B33963321"),
+                key(),
+                Some("signing_format = \"openpgp\""),
+            ),
+            (
+                "ssh with a literal key",
+                with_key("ssh", "key::ssh-ed25519 AAAAC3Nz"),
+                key(),
+                None,
+            ),
+            (
+                "openpgp with a key id",
+                with_key("openpgp", "9F1CF51B33963321"),
+                key(),
+                None,
+            ),
+            (
+                "openpgp with an SSH key path",
+                with_key("openpgp", "~/.ssh/id_ed25519.pub"),
+                key(),
+                Some("signing_format = \"ssh\""),
+            ),
+            (
+                "openpgp with a literal SSH key",
+                with_key("openpgp", "key::ssh-ed25519 AAAAC3Nz"),
+                key(),
+                Some("signing_format = \"ssh\""),
+            ),
         ];
         for (name, cfg, kc, want) in cases {
             let s = setup(&cfg, &kc);

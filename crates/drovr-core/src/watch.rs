@@ -77,6 +77,9 @@ pub struct Pr {
     pub lines: u64,
     /// What `watch.rules` already acted on, as `trigger@head`.
     pub fired: Vec<String>,
+    /// The agent found with the PR's branch checked out, which keeps its
+    /// events while it isn't stopped.
+    pub owner: String,
 }
 
 /// When a source was last read, and what went wrong if it failed.
@@ -419,6 +422,7 @@ fn poll_github(engine: &Engine, state: &mut State) {
             );
             if let Some(b) = before {
                 pr.fired = b.fired.clone();
+                pr.owner = b.owner.clone();
             }
             match gh_json(&cmd) {
                 Ok(v) => apply_view(&mut pr, &v),
@@ -533,35 +537,78 @@ pub fn apply_view(pr: &mut Pr, v: &Value) {
 }
 
 /// The overall state of a PR's checks: check runs (status, conclusion) and
-/// commit statuses (state).
+/// commit statuses (state). A check run again (a rerun, or a new run that
+/// cancelled the last) is in the rollup once per run: only its latest
+/// counts, and one still going is the latest. A cancelled run that is the
+/// latest fails, as `<name> (cancelled)`.
 pub fn checks(rollup: &Value) -> (String, Vec<String>, Vec<String>) {
     let list = rollup.as_array().cloned().unwrap_or_default();
     if list.is_empty() {
         return ("none".into(), vec![], vec![]);
     }
-    let (mut failing, mut urls, mut pending) = (vec![], vec![], false);
+    struct Run<'a> {
+        name: &'a str,
+        url: &'a str,
+        outcome: &'a str,
+        at: &'a str,
+    }
+    let pending_outcome = |o: &str| {
+        matches!(
+            o,
+            "PENDING" | "EXPECTED" | "QUEUED" | "IN_PROGRESS" | "WAITING"
+        )
+    };
+    // The latest run of each check, in the order checks first appear.
+    let mut latest: Vec<((&str, &str), Run)> = vec![];
     for c in &list {
         let name = c["name"]
             .as_str()
             .or_else(|| c["context"].as_str())
-            .unwrap_or("check")
-            .to_string();
-        let url = c["detailsUrl"]
-            .as_str()
-            .or_else(|| c["targetUrl"].as_str())
-            .unwrap_or("")
-            .to_string();
-        let outcome = match c["conclusion"].as_str().filter(|s| !s.is_empty()) {
-            Some(conclusion) => conclusion,
-            None if c.get("status").is_some_and(|s| s != "COMPLETED") => "PENDING",
-            None => c["state"].as_str().unwrap_or("PENDING"),
+            .unwrap_or("check");
+        let run = Run {
+            name,
+            url: c["detailsUrl"]
+                .as_str()
+                .or_else(|| c["targetUrl"].as_str())
+                .unwrap_or(""),
+            outcome: match c["conclusion"].as_str().filter(|s| !s.is_empty()) {
+                Some(conclusion) => conclusion,
+                None if c.get("status").is_some_and(|s| s != "COMPLETED") => "PENDING",
+                None => c["state"].as_str().unwrap_or("PENDING"),
+            },
+            at: c["completedAt"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| c["startedAt"].as_str())
+                .unwrap_or(""),
         };
-        match outcome {
+        let key = (c["workflowName"].as_str().unwrap_or(""), name);
+        match latest.iter_mut().find(|(k, _)| *k == key) {
+            None => latest.push((key, run)),
+            Some((_, kept)) => {
+                let newer = match (pending_outcome(kept.outcome), pending_outcome(run.outcome)) {
+                    (true, _) => false,
+                    (false, true) => true,
+                    (false, false) => run.at > kept.at,
+                };
+                if newer {
+                    *kept = run;
+                }
+            }
+        }
+    }
+    let (mut failing, mut urls, mut pending) = (vec![], vec![], false);
+    for (_, run) in &latest {
+        match run.outcome {
             "SUCCESS" | "NEUTRAL" | "SKIPPED" => {}
-            "PENDING" | "EXPECTED" | "QUEUED" | "IN_PROGRESS" | "WAITING" => pending = true,
-            _ => {
-                failing.push(name);
-                urls.push(url);
+            o if pending_outcome(o) => pending = true,
+            o => {
+                failing.push(if o == "CANCELLED" {
+                    format!("{} (cancelled)", run.name)
+                } else {
+                    run.name.to_string()
+                });
+                urls.push(run.url.to_string());
             }
         }
     }
@@ -1190,6 +1237,127 @@ mod tests {
             checks(&json!([{ "context": "deploy", "state": "PENDING" }])).0,
             "pending"
         );
+    }
+
+    #[test]
+    fn reads_reruns_of_a_check() {
+        let run = |wf: &str, name: &str, conclusion: &str, status: &str, at: &str| {
+            json!({ "name": name, "workflowName": wf, "status": status, "conclusion": conclusion,
+                    "startedAt": at, "completedAt": if status == "COMPLETED" { at } else { "" },
+                    "detailsUrl": format!("https://x/{name}/{at}") })
+        };
+        let done = |wf: &str, name: &str, conclusion: &str, at: &str| {
+            run(wf, name, conclusion, "COMPLETED", at)
+        };
+        let t = |s: &str| format!("2026-12-01T15:{s}Z");
+        // (case, rollup, ci, (failing, their urls))
+        type Case = (
+            &'static str,
+            Value,
+            &'static str,
+            (Vec<String>, Vec<String>),
+        );
+        let cases: Vec<Case> = vec![
+            (
+                "cancelled, then a passing rerun",
+                json!([
+                    done("PR", "Check Title", "CANCELLED", &t("31:52")),
+                    done("PR", "Check Title", "SUCCESS", &t("32:03"))
+                ]),
+                "success",
+                (vec![], vec![]),
+            ),
+            (
+                "the rerun listed first",
+                json!([
+                    done("PR", "Check Title", "SUCCESS", &t("32:03")),
+                    done("PR", "Check Title", "CANCELLED", &t("31:52"))
+                ]),
+                "success",
+                (vec![], vec![]),
+            ),
+            (
+                "cancelled, the rerun still queued",
+                json!([
+                    done("PR", "Check Title", "CANCELLED", &t("31:52")),
+                    run("PR", "Check Title", "", "QUEUED", "0001-01-01T00:00:00Z")
+                ]),
+                "pending",
+                (vec![], vec![]),
+            ),
+            (
+                "cancelled with no rerun",
+                json!([
+                    done("PR", "Check Title", "CANCELLED", &t("31:52")),
+                    done("PR", "build", "SUCCESS", &t("32:00"))
+                ]),
+                "failure",
+                (
+                    vec!["Check Title (cancelled)".into()],
+                    vec![format!("https://x/Check Title/{}", t("31:52"))],
+                ),
+            ),
+            (
+                "a real failure next to a cancelled duplicate",
+                json!([
+                    done("PR", "Check Title", "CANCELLED", &t("31:52")),
+                    done("PR", "Check Title", "SUCCESS", &t("32:03")),
+                    done("ci", "test", "FAILURE", &t("33:00"))
+                ]),
+                "failure",
+                (
+                    vec!["test".into()],
+                    vec![format!("https://x/test/{}", t("33:00"))],
+                ),
+            ),
+            (
+                "a failure, then a passing rerun",
+                json!([
+                    done("ci", "test", "FAILURE", &t("33:00")),
+                    done("ci", "test", "SUCCESS", &t("40:00"))
+                ]),
+                "success",
+                (vec![], vec![]),
+            ),
+            (
+                "same name in two workflows",
+                json!([
+                    done("a", "changes", "SUCCESS", &t("40:00")),
+                    done("b", "changes", "FAILURE", &t("33:00"))
+                ]),
+                "failure",
+                (
+                    vec!["changes".into()],
+                    vec![format!("https://x/changes/{}", t("33:00"))],
+                ),
+            ),
+        ];
+        for (case, rollup, ci, (failing, urls)) in cases {
+            let got = checks(&rollup);
+            assert_eq!(got.0, ci, "{case}");
+            assert_eq!(got.1, failing, "{case}");
+            if !urls.is_empty() {
+                assert_eq!(got.2, urls, "{case}");
+            }
+        }
+
+        // sre-apps #155: a cancelled Check Title, its passing rerun, and a
+        // job whose status lags its conclusion.
+        let pr155 = json!([
+            done("PR", "Check Title", "CANCELLED", &t("31:52")),
+            done("PR", "Check Title", "SUCCESS", &t("32:03")),
+            run(
+                "workspace ci",
+                "changes",
+                "SUCCESS",
+                "IN_PROGRESS",
+                &t("31:49")
+            ),
+            done("infra-api-ci", "changes", "SUCCESS", &t("31:58")),
+            done("infra-api-ci", "Test", "SKIPPED", &t("31:58")),
+            done("", "CodeRabbit", "SUCCESS", &t("36:28"))
+        ]);
+        assert_eq!(checks(&pr155).0, "success");
     }
 
     #[test]

@@ -1767,9 +1767,13 @@ impl Engine {
         let mut builder_end = end.clone();
         builder_end["is_error"] = json!(failed);
         if failed && end["error"].as_str().unwrap_or("").is_empty() {
-            builder_end["error"] = json!(match exit {
-                Some(code) => format!("the run exited with {code}"),
-                None => "the run was interrupted".into(),
+            let stderr = std::fs::read_to_string(dir.join(format!("{}.err", agent.runs)))
+                .unwrap_or_default();
+            let last = stderr.lines().map(str::trim).rfind(|l| !l.is_empty());
+            builder_end["error"] = json!(match (exit, last) {
+                (Some(code), Some(line)) => format!("the run exited with {code}: {line}"),
+                (Some(code), None) => format!("the run exited with {code}"),
+                (None, _) => "the run was interrupted".into(),
             });
         }
         crate::self_improve::on_run_end(self, &agent, &builder_end);
@@ -3844,13 +3848,14 @@ mod tests {
         b.engine.stop_by_you(&b.agent.name).unwrap();
         assert_eq!(b.last(), ("failed".into(), "stopped".into()));
 
-        // (case, log, exit, run_state before, state, result)
+        // (case, log, stderr, exit, run_state before, state, result)
         let budget = r#"{"type":"result","subtype":"error_max_budget_usd","is_error":true}"#;
         let fine = r#"{"type":"result","subtype":"success","is_error":false,"result":"asked"}"#;
         let cases = [
             (
                 "eng-budget",
                 budget,
+                "",
                 Some("1"),
                 "working",
                 "failed",
@@ -3859,16 +3864,26 @@ mod tests {
             (
                 "eng-crash",
                 "",
+                "",
                 Some("2"),
                 "working",
                 "failed",
                 "the run exited with 2",
             ),
-            ("eng-fine", fine, Some("0"), "working", "building", ""),
+            (
+                "eng-stderr",
+                "",
+                "warning: ignored\nError: MCP tool mcp__drovr__approve not found\n\n",
+                Some("1"),
+                "working",
+                "failed",
+                "the run exited with 1: Error: MCP tool mcp__drovr__approve not found",
+            ),
+            ("eng-fine", fine, "", Some("0"), "working", "building", ""),
             // `send_now` stops a run to start the next one.
-            ("eng-killed", "", None, "stopped", "building", ""),
+            ("eng-killed", "", "", None, "stopped", "building", ""),
         ];
-        for (case, log, exit, run_state, state, result) in cases {
+        for (case, log, err, exit, run_state, state, result) in cases {
             let b = Build::new(case);
             let name = &b.agent.name;
             b.engine
@@ -3877,6 +3892,7 @@ mod tests {
                 .unwrap();
             let runs = b.engine.agent_dir(name).join("runs");
             std::fs::write(runs.join("0.jsonl"), format!("{log}\n")).unwrap();
+            std::fs::write(runs.join("0.err"), err).unwrap();
             let _ = std::fs::remove_file(runs.join("0.exit"));
             if let Some(code) = exit {
                 std::fs::write(runs.join("0.exit"), code).unwrap();
