@@ -1,4 +1,4 @@
-//! OpenAI's Codex CLI (`codex exec`, experimental). It runs in Codex's own
+//! OpenAI's Codex CLI (`codex exec`). It runs in Codex's own
 //! sandbox with no approval prompts, so anything outside it goes through
 //! `propose_command`. Headless only.
 
@@ -106,6 +106,9 @@ fn codex_common(run: &Run) -> Result<Vec<String>> {
         ),
         ("mcp_servers.drovr.args", args_toml),
         ("mcp_servers.drovr.env", env_toml),
+        // Without drovr's tools the agent can't report or ask you anything,
+        // so Codex fails at startup rather than carry on without them.
+        ("mcp_servers.drovr.required", "true".into()),
         ("mcp_servers.drovr.tool_timeout_sec", "3600".into()),
         (
             "mcp_servers.drovr.default_tools_approval_mode",
@@ -263,6 +266,29 @@ mod tests {
         assert_eq!(got[i - 1], "-c");
     }
 
+    /// `turn.completed` adds up every request in the thread (5M input tokens
+    /// on a 258k window in a real log), so it says nothing about the context.
+    #[test]
+    fn codex_reports_no_context() {
+        let log = [
+            r#"{"type":"thread.started","thread_id":"t-1"}"#,
+            r#"{"type":"turn.started"}"#,
+            r#"{"type":"turn.completed","usage":{"input_tokens":5048530,"cached_input_tokens":4959104,"cache_write_input_tokens":0,"output_tokens":19557,"reasoning_output_tokens":4405}}"#,
+        ]
+        .join("\n");
+        assert_eq!(Codex.context_tokens(&log), None);
+        let end = log
+            .lines()
+            .find_map(
+                |l| match Codex.parse(&serde_json::from_str(l).unwrap(), &mut Value::Null) {
+                    Event::End(e) => Some(e),
+                    _ => None,
+                },
+            )
+            .unwrap();
+        assert!(end["context_tokens"].is_null(), "{end}");
+    }
+
     #[test]
     fn codex_args() {
         let a = agent("");
@@ -281,9 +307,18 @@ mod tests {
         ] {
             assert!(joined.contains(part), "{part} in {joined}");
         }
+        // Only drovr's server is required: a run without it fails at startup.
+        let required = |args: &[String]| -> Vec<String> {
+            args.iter()
+                .filter(|a| a.contains(".required="))
+                .cloned()
+                .collect()
+        };
+        assert_eq!(required(&new), ["mcp_servers.drovr.required=true"]);
         let a = agent("t-1");
         let resumed = with(&a, Session::Resume, |r| Codex.headless_args(r).unwrap());
         assert_eq!(resumed[resumed.len() - 3..], ["resume", "t-1", "-"]);
+        assert_eq!(required(&resumed), ["mcp_servers.drovr.required=true"]);
         assert!(with(&a, Session::Fork, |r| Codex.headless_args(r)).is_err());
         assert!(with(&agent(""), Session::Resume, |r| { Codex.attach_command(r) }).is_err());
     }

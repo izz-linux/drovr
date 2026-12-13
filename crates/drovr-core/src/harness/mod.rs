@@ -24,7 +24,7 @@ use std::path::PathBuf;
 
 /// Claude Code, the default.
 pub static CLAUDE: Claude = Claude;
-/// OpenAI's Codex CLI (experimental).
+/// OpenAI's Codex CLI.
 pub static CODEX: Codex = Codex;
 /// OpenCode.
 pub static OPENCODE: OpenCode = OpenCode;

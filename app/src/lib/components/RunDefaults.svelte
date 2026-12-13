@@ -35,7 +35,7 @@
         OpenCode{defaults?.harness === "opencode" ? " · default" : ""}{app.snap.opencode ? "" : " (opencode not found)"}
       </option>
       <option value="codex" disabled={!app.snap.codex || adopting}>
-        Codex (experimental){defaults?.harness === "codex" ? " · default" : ""}{adopting ? " (can't pick up a session)" : app.snap.codex ? "" : " (codex not found)"}
+        Codex{defaults?.harness === "codex" ? " · default" : ""}{adopting ? " (can't pick up a session)" : app.snap.codex ? "" : " (codex not found)"}
       </option>
     </select>
   </div>

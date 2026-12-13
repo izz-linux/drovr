@@ -3,7 +3,7 @@
 
 [defaults]
 backend = "headless"          # "headless" (drovr runs `claude -p`) or "herdr" (interactive panes)
-harness = "claude"            # the CLI agents run with: "claude", "opencode", or "codex" (experimental, headless only)
+harness = "claude"            # the CLI agents run with: "claude", "opencode", or "codex" (headless only)
 cwd = "~/code"                # where new agents start when you don't give a directory
 model = ""                    # e.g. "claude-sonnet-5-5"; empty = your Claude Code default
 effort = ""                   # Claude Code's --effort (low, medium, high, xhigh, max); empty = its default
@@ -29,7 +29,7 @@ effort = ""                   # the model's variant (-m model#variant), e.g. "hi
 agent = ""                    # the OpenCode agent to run as; empty = its default agent
 extra_args = []               # added to headless runs only
 
-[codex]                       # agents with harness = "codex" (experimental)
+[codex]                       # agents with harness = "codex"
 command = "codex"
 model = ""                    # empty = Codex's default
 effort = ""                   # model_reasoning_effort; empty = Codex's default
