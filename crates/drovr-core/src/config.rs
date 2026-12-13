@@ -537,7 +537,7 @@ pub struct Defaults {
     /// interactive Claude Code or OpenCode sessions in herdr panes.
     pub backend: String,
     /// The CLI new agents run with: "claude" (Claude Code), "opencode"
-    /// (OpenCode) or "codex" (experimental, headless only).
+    /// (OpenCode) or "codex" (headless only).
     pub harness: String,
     /// Directory new agents and groups start in when none is given.
     pub cwd: String,
@@ -578,8 +578,8 @@ pub struct Claude {
     pub extra_args: Vec<String>,
 }
 
-/// OpenAI's Codex CLI, for agents started with harness "codex"
-/// (experimental). Codex has no permission prompt drovr can answer, so its
+/// OpenAI's Codex CLI, for agents started with harness "codex".
+/// Codex has no permission prompt drovr can answer, so its
 /// agents run in Codex's sandbox and bring anything outside it to the Inbox
 /// with `propose_command`.
 #[derive(Debug, Clone, Serialize, Deserialize)]

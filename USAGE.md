@@ -302,6 +302,8 @@ Set `defaults.harness = "opencode"` to make OpenCode the preselected choice. **R
 
 drovr starts every OpenCode run and TUI with `--standalone`: a server of its own rather than OpenCode's background service, which wouldn't read the config drovr writes for the agent.
 
+If you stop the first OpenCode run or choose **Send now**, your next prompt continues the same session if OpenCode already announced its ID. Otherwise it starts a new session.
+
 #### OpenCode through a gateway or custom provider
 
 drovr leaves OpenCode's providers to your own config. The config drovr writes for an agent adds only its MCP server, system prompt and permission plugin (and, for the TUI, `opencode.model` and `opencode.agent`), and OpenCode reads it on top of `~/.config/opencode/opencode.json`. Your providers, `enabled_providers`, MCP servers and the plugins in `~/.config/opencode/plugins/` (a token refresher, say) still apply to drovr's agents. Once `opencode run` works in a terminal:
@@ -333,7 +335,7 @@ An app opened from the Dock starts with macOS's bare PATH (`/usr/bin:/bin:/usr/s
 
 Costs come from what OpenCode reports for each step. If your OpenCode setup has no prices for a gateway's models, its runs show $0 and `defaults.cost_warning_usd` never flags them.
 
-### Run an agent with Codex (experimental)
+### Run an agent with Codex
 
 1. Install the Codex CLI and log in (`codex login`).
 2. In **New agent**, **New group** (with an orchestrator) or **Hand off**, set **Run with** to **Codex**. It's greyed out until drovr finds `codex` (`codex.command`).
@@ -345,6 +347,10 @@ drovr group --harness codex checkout-v2 ~/code/web "Move checkout to the new pay
 ```
 
 Set `defaults.harness = "codex"` to make Codex the preselected choice. Codex agents run headless only, and can't pick up existing Claude Code sessions.
+
+If you stop the first Codex run or choose **Send now**, your next prompt continues the same thread if Codex already announced its ID. Otherwise it starts a new thread.
+
+If drovr's MCP server can't start, a Codex run fails straight away and shows why (`required MCP servers failed to initialize: drovr: …`), instead of running without `ask_human`, `report_done` and drovr's other tools.
 
 ### Turn the ticket workflow on or off
 

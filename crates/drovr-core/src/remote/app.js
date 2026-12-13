@@ -689,7 +689,7 @@ function openDispatch(t) {
         field("Run with", h("select", { onchange: (e) => { f.harness = e.target.value; draw(); } },
           h("option", { value: "claude", selected: !headlessOnly }, "Claude Code"),
           h("option", { value: "opencode", selected: opencode, disabled: !pipe?.opencode }, `OpenCode${pipe?.opencode ? "" : " · not found"}`),
-          h("option", { value: "codex", selected: codex, disabled: !pipe?.codex }, `Codex (experimental)${pipe?.codex ? "" : " · not found"}`))),
+          h("option", { value: "codex", selected: codex, disabled: !pipe?.codex }, `Codex${pipe?.codex ? "" : " · not found"}`))),
         field("Run in", h("select", { onchange: (e) => { f.backend = e.target.value; draw(); } },
           h("option", { value: "headless", selected: f.backend === "headless" }, "Headless (managed by drovr)"),
           h("option", { value: "herdr", selected: f.backend === "herdr", disabled: headlessOnly || !state.snap.herdr }, `herdr pane${headlessOnly ? " · not for Codex" : state.snap.herdr ? "" : " · herdr not found"}`))),
