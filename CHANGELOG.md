@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.21.2](https://github.com/izz-linux/drovr/compare/v0.21.1...v0.21.2) (2026-12-13)
+
+
+### Bug Fixes
+
+* recover interrupted and failed runs and take Codex out of experimental ([#136](https://github.com/izz-linux/drovr/issues/136)) ([2db8207](https://github.com/izz-linux/drovr/commit/2db8207348d7bbd58d029b30cb72829f79b8ceb2))
+
 ## [0.21.1](https://github.com/izz-linux/drovr/compare/v0.21.0...v0.21.1) (2026-12-08)
 
 
