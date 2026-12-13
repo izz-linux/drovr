@@ -384,6 +384,18 @@ fn wait_for_group(pid: i64) {
     unsafe { libc::killpg(pid as i32, libc::SIGKILL) };
 }
 
+/// The first session a run's log announces, even if its last line was cut off.
+fn announced_session(harness: &dyn harness::Harness, log: &Path) -> Option<String> {
+    let log = std::fs::read_to_string(log).ok()?;
+    let mut state = Value::Null;
+    log.lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find_map(|v| match harness.parse(&v, &mut state) {
+            Event::Session(id) if !id.is_empty() => Some(id),
+            _ => None,
+        })
+}
+
 const RESUME_TEXT: &str = "[drovr] Your previous run was interrupted (drovr or the machine restarted). Pick up where you left off.";
 
 /// Search a JSON value for the first string under any of `keys`.
@@ -1405,7 +1417,10 @@ impl Engine {
         }
         match self.store.claim_run(name)? {
             Some(run) => {
-                self.spawn_headless(&self.agent(name)?, run, text)?;
+                if let Err(e) = self.spawn_headless(&self.agent(name)?, run, text) {
+                    self.spawn_failed(name, run, &e);
+                    return Err(e);
+                }
                 Ok("started".into())
             }
             None => {
@@ -1463,6 +1478,26 @@ impl Engine {
         })
     }
 
+    /// A claimed run that never started: nothing will call the finish hook,
+    /// so end it here, where the Agents view and the record show why, and
+    /// free the agent for the next prompt.
+    fn spawn_failed(&self, name: &str, run: i64, e: &anyhow::Error) {
+        let why = format!("{e:#}");
+        let runs = self.agent_dir(name).join("runs");
+        let _ = std::fs::create_dir_all(&runs);
+        let _ = std::fs::write(
+            runs.join(format!("{run}.err")),
+            format!("drovr couldn't start the run: {why}\n"),
+        );
+        let _ = self.store.set_pid(name, 0);
+        let _ = self.store.set_agent(name, "run_state", "error");
+        self.record(
+            name,
+            "run_end",
+            json!({ "run": run, "state": "error", "error": why }),
+        );
+    }
+
     fn spawn_headless(&self, agent: &Agent, run: i64, text: &str) -> Result<()> {
         use std::os::unix::process::CommandExt;
         let dir = self.agent_dir(&agent.name).join("runs");
@@ -1495,6 +1530,10 @@ impl Engine {
             }),
         );
 
+        // Otherwise the OS error blames the command, not the folder.
+        if !Path::new(&agent.cwd).is_dir() {
+            bail!("working directory {} does not exist", agent.cwd);
+        }
         let script = self.run_script(agent, &dir, run);
         let mut cmd = Command::new("sh");
         if clear_env {
@@ -1868,9 +1907,28 @@ impl Engine {
                 let _ = self.herdr_end_run(&agent, "stopped");
             }
             self.herdr_close_pane(&agent);
-        } else if run_alive(agent.pid, &agent.name) {
-            // After a reboot the pid may belong to an unrelated process group.
-            unsafe { libc::killpg(agent.pid as i32, libc::SIGTERM) };
+        } else {
+            // Codex and OpenCode name their session when the first run starts,
+            // and only the finish hook saves it.
+            let harness = harness::of(&agent);
+            let recover = !harness.picks_session_id() && agent.session_id.is_empty();
+            if run_alive(agent.pid, name) {
+                // After a reboot the pid may belong to an unrelated process group.
+                unsafe { libc::killpg(agent.pid as i32, libc::SIGTERM) };
+                if recover {
+                    wait_for_group(agent.pid);
+                }
+            }
+            // The finish hook was in the terminated group. Recover the ID from
+            // this run before making the agent available for the next prompt.
+            if recover {
+                let log = self
+                    .agent_dir(name)
+                    .join(format!("runs/{}.jsonl", agent.runs));
+                if let Some(id) = announced_session(harness, &log) {
+                    self.store.set_agent(name, "session_id", &id)?;
+                }
+            }
         }
         self.store.set_agent(name, "run_state", "stopped")?;
         self.store.set_pid(name, 0)?;
@@ -3647,6 +3705,115 @@ mod tests {
     impl Drop for TempDir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A first headless run that announces its session (or not), then is
+    /// interrupted by Stop or Send now before the finish hook can save it.
+    fn interrupted_run(harness: &str, send_now: bool, started: bool) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let name = format!("{harness}-interrupt-{send_now}-{started}");
+        let dir = TempDir(home().join("agents").join(&name));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let fake = dir.0.join(harness);
+        let session = uuid::Uuid::new_v4().to_string();
+        let announce = match harness {
+            "codex" => json!({ "type": "thread.started", "thread_id": session }),
+            _ => json!({ "type": "step_start", "timestamp": 1, "sessionID": session,
+                         "part": { "type": "step-start" } }),
+        };
+        std::fs::write(
+            &fake,
+            format!(
+                r#"#!/bin/sh
+if [ -f ready ]; then
+    printf '%s\0' "$@" > next-args
+    exit 0
+fi
+if [ "$(cat)" = started ]; then
+    echo '{announce}'
+fi
+printf '{{"type":"'
+touch ready
+exec sleep 30
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut cfg = Config::default();
+        let command = fake.display().to_string();
+        match harness {
+            "codex" => cfg.codex.command = command,
+            _ => cfg.opencode.command = command,
+        }
+        let engine = Engine::with(
+            Store::open(&dir.0.join("test.db")).unwrap(),
+            cfg,
+            "/usr/bin/true".into(),
+        );
+        let agent = engine
+            .start_agent(NewAgent {
+                name: name.clone(),
+                harness: harness.into(),
+                cwd: dir.0.display().to_string(),
+                task: if started { "started" } else { "starting" }.into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let wait_for = |file: &str| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !dir.0.join(file).exists() {
+                assert!(std::time::Instant::now() < deadline, "waiting for {file}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        wait_for("ready");
+        if send_now {
+            let id = engine.store.send("human", &name, "next", "").unwrap();
+            assert_eq!(engine.send_now(&name, id).unwrap(), "started");
+        } else {
+            engine.stop_by_you(&name).unwrap();
+            assert_eq!(engine.prompt_from_you(&name, "next").unwrap(), "started");
+        }
+        wait_for("runs/2.exit");
+        assert!(!dir.0.join("runs/1.exit").exists());
+        assert!(!run_alive(agent.pid, &name));
+        let argv = std::fs::read_to_string(dir.0.join("next-args")).unwrap();
+        let args: Vec<_> = argv.split_terminator('\0').collect();
+        let resume = match harness {
+            "codex" => "resume",
+            _ => "--session",
+        };
+        if started {
+            assert!(
+                args.windows(2).any(|w| w == [resume, session.as_str()]),
+                "{harness}: missing {resume} {session} in {args:?}"
+            );
+            assert_eq!(engine.agent(&name).unwrap().session_id, session);
+        } else {
+            assert!(!args.contains(&resume), "{harness}: {args:?}");
+            assert!(engine.agent(&name).unwrap().session_id.is_empty());
+        }
+    }
+
+    #[test]
+    fn stop_recovers_only_an_announced_session() {
+        for harness in ["codex", "opencode"] {
+            for started in [false, true] {
+                interrupted_run(harness, false, started);
+            }
+        }
+    }
+
+    #[test]
+    fn send_now_recovers_only_an_announced_session() {
+        for harness in ["codex", "opencode"] {
+            for started in [false, true] {
+                interrupted_run(harness, true, started);
+            }
         }
     }
 
@@ -5530,6 +5697,117 @@ esac
         engine.finished(&name).unwrap();
         let killed = engine.store.spend_since(0.0).unwrap().pop().unwrap();
         assert_eq!((killed.run, killed.cost_usd), (3, None));
+        let _ = std::fs::remove_dir_all(engine.agent_dir(&name));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_codex_run_without_drovrs_mcp_server_fails_with_codexs_reason() {
+        let (engine, name, dir) = context_engine("codex-mcp", "");
+        engine.store.set_agent(&name, "harness", "codex").unwrap();
+        let runs = engine.agent_dir(&name).join("runs");
+        std::fs::create_dir_all(&runs).unwrap();
+        // What codex 0.177.3 prints when a required server fails its handshake.
+        let reason = "Error: thread/start: thread/start failed: error creating thread: Fatal error: \
+             Failed to initialize session: required MCP servers failed to initialize: drovr: \
+             handshaking with MCP server failed: connection closed: initialize response (code -32603)";
+        std::fs::write(runs.join("1.jsonl"), "").unwrap();
+        std::fs::write(runs.join("1.err"), format!("{reason}\n")).unwrap();
+        std::fs::write(runs.join("1.exit"), "1").unwrap();
+        assert_eq!(engine.store.claim_run(&name).unwrap(), Some(1));
+        engine.finished(&name).unwrap();
+
+        let a = engine.agent(&name).unwrap();
+        assert_eq!(a.run_state, "error");
+        assert!(a.session_id.is_empty());
+        let shown = engine.output(&name, 100).unwrap();
+        assert!(
+            shown.iter().any(|l| l.text.contains(
+                "required MCP servers failed to initialize: drovr: handshaking with MCP server failed"
+            )),
+            "{:?}",
+            shown.iter().map(|l| (&l.kind, &l.text)).collect::<Vec<_>>()
+        );
+        let _ = std::fs::remove_dir_all(engine.agent_dir(&name));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Codex's cumulative token counts are never taken for its context, so
+    /// a long thread isn't asked to checkpoint after every run.
+    #[test]
+    fn a_codex_runs_cumulative_tokens_are_not_its_context() {
+        let (mut engine, name, dir) = context_engine("codex-ctx", "");
+        engine.cfg.codex.command = "/usr/bin/true".into();
+        engine.store.set_agent(&name, "harness", "codex").unwrap();
+        let cwd = dir.display().to_string();
+        engine.store.set_agent(&name, "cwd", &cwd).unwrap();
+        assert!(engine.budget_of(&engine.agent(&name).unwrap()).is_some());
+        let runs = engine.agent_dir(&name).join("runs");
+        std::fs::create_dir_all(&runs).unwrap();
+        let log = [
+            r#"{"type":"thread.started","thread_id":"t-1"}"#,
+            r#"{"type":"turn.completed","usage":{"input_tokens":5048530,"cached_input_tokens":4959104,"output_tokens":19557}}"#,
+        ]
+        .join("\n");
+        std::fs::write(runs.join("1.jsonl"), log).unwrap();
+        std::fs::write(runs.join("1.exit"), "0").unwrap();
+        assert_eq!(engine.store.claim_run(&name).unwrap(), Some(1));
+        engine.finished(&name).unwrap();
+
+        let a = engine.agent(&name).unwrap();
+        assert_eq!(a.context_tokens, 0);
+        // Asked for a checkpoint, it would be working again.
+        assert_eq!(a.run_state, "idle");
+        assert_eq!(a.runs, 1);
+        let _ = std::fs::remove_dir_all(engine.agent_dir(&name));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A run that can't start once it's claimed (its folder is gone) fails
+    /// where you can see it, and the next prompt starts a run again.
+    #[test]
+    fn a_run_that_cannot_start_is_recorded_and_can_be_retried() {
+        let (mut engine, name, dir) = context_engine("spawn-fail", "");
+        engine.cfg.codex.command = "/usr/bin/true".into();
+        engine.store.set_agent(&name, "harness", "codex").unwrap();
+        let cwd = dir.join("gone");
+        engine
+            .store
+            .set_agent(&name, "cwd", &cwd.display().to_string())
+            .unwrap();
+        let runs = engine.agent_dir(&name).join("runs");
+        std::fs::create_dir_all(&runs).unwrap();
+
+        let err = engine.prompt(&name, "first").unwrap_err();
+        let a = engine.agent(&name).unwrap();
+        assert_eq!(a.run_state, "error");
+        assert_eq!(a.pid, 0);
+        assert_eq!(a.runs, 1);
+        let shown = std::fs::read_to_string(runs.join("1.err")).unwrap();
+        assert!(shown.contains(&format!("{err:#}")), "{shown}");
+        let output = engine.output(&name, 100).unwrap();
+        assert!(
+            output
+                .iter()
+                .any(|l| l.text.contains("drovr couldn't start the run")),
+            "{output:?}"
+        );
+        let ended = events(&engine, "run_end");
+        assert_eq!(ended.len(), 1, "{ended:?}");
+        assert_eq!(ended[0]["run"], 1);
+        assert_eq!(ended[0]["state"], "error");
+        assert_eq!(
+            ended[0]["error"],
+            format!("working directory {} does not exist", cwd.display())
+        );
+        // A prompt isn't queued behind a run that never started.
+        assert!(engine.store.unread(&name, "").unwrap().is_empty());
+
+        std::fs::create_dir_all(&cwd).unwrap();
+        assert_eq!(engine.prompt(&name, "again").unwrap(), "started");
+        let a = engine.agent(&name).unwrap();
+        assert_eq!((a.run_state.as_str(), a.runs), ("working", 2));
+        assert!(a.pid > 0);
         let _ = std::fs::remove_dir_all(engine.agent_dir(&name));
         let _ = std::fs::remove_dir_all(&dir);
     }
