@@ -68,6 +68,18 @@ pub struct Sources<'a> {
 /// Process groups of lookups in flight, so they can be cancelled.
 static RUNNING: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
 
+/// Signal a process group until it's gone, for up to a fifth of a second: a
+/// process being started as the first signal arrives can miss it, and would
+/// run on, holding the lookup's output open.
+fn stop_group(pid: i32, signal: i32) {
+    for _ in 0..10 {
+        if unsafe { libc::killpg(pid, signal) } != 0 {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Stop the lookup whose process group is `pid`. False when it isn't running.
 fn cancel(pid: i32) -> bool {
     let running = RUNNING.lock().is_ok_and(|mut r| {
@@ -76,7 +88,7 @@ fn cancel(pid: i32) -> bool {
         r.len() < before
     });
     if running {
-        unsafe { libc::killpg(pid, libc::SIGTERM) };
+        stop_group(pid, libc::SIGTERM);
     }
     running
 }
@@ -487,7 +499,7 @@ impl<'a> Sources<'a> {
             std::thread::spawn(move || {
                 if done_rx.recv_timeout(Duration::from_secs(secs)).is_err() {
                     timed_out.store(true, std::sync::atomic::Ordering::SeqCst);
-                    unsafe { libc::killpg(pid, libc::SIGKILL) };
+                    stop_group(pid, libc::SIGKILL);
                 }
             });
         }
@@ -506,7 +518,7 @@ impl<'a> Sources<'a> {
             let event = h.lookup_event(&v, &mut state);
             let unchecked = start.check.as_ref().is_some_and(|c| !c.exists());
             if unchecked && !matches!(event, LookupEvent::Skip | LookupEvent::Failed(_)) {
-                unsafe { libc::killpg(pid, libc::SIGKILL) };
+                stop_group(pid, libc::SIGKILL);
                 result = Some(Err(format!(
                     "drovr's permission check didn't load, so the lookup was stopped. What it did is in {}",
                     log_path.display()
@@ -1006,7 +1018,7 @@ echo '{"type":"step_finish","part":{"reason":"stop"}}'"##,
         let s = Standin::new(
             r#"rm "$ready"
 echo '{"type":"step_start"}'
-sleep 3
+sleep 20
 touch "$(dirname "$0")/ran"
 echo '{"type":"text","part":{"text":"[]"}}'
 echo '{"type":"step_finish","part":{"reason":"stop"}}'"#,
@@ -1015,7 +1027,7 @@ echo '{"type":"step_finish","part":{"reason":"stop"}}'"#,
         let e = s.error();
         assert!(e.contains("permission check didn't load"), "{e}");
         assert!(
-            started.elapsed() < Duration::from_secs(3),
+            started.elapsed() < Duration::from_secs(10),
             "stopped at once"
         );
         assert!(!s.dir.join("ran").exists());

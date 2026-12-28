@@ -665,9 +665,12 @@ mod tests {
         };
         assert_eq!(
             opencode(&reviewer)["permissions"],
-            serde_json::json!([{ "action": "edit", "resource": "*", "effect": "deny" }])
+            serde_json::json!([{ "action": "*", "resource": "**", "effect": "ask" }, { "action": "edit", "resource": "*", "effect": "deny" }])
         );
-        assert!(opencode(&builder).get("permissions").is_none());
+        assert_eq!(
+            opencode(&builder)["permissions"],
+            serde_json::json!([{ "action": "*", "resource": "**", "effect": "ask" }])
+        );
     }
 
     #[test]
@@ -735,9 +738,12 @@ mod tests {
         };
         assert_eq!(
             opencode(&retro)["permissions"],
-            serde_json::json!([{ "action": "edit", "resource": "/src/drovr/**", "effect": "deny" }])
+            serde_json::json!([{ "action": "*", "resource": "**", "effect": "ask" }, { "action": "edit", "resource": "/src/drovr/**", "effect": "deny" }])
         );
-        assert!(opencode(&other).get("permissions").is_none());
+        assert_eq!(
+            opencode(&other)["permissions"],
+            serde_json::json!([{ "action": "*", "resource": "**", "effect": "ask" }])
+        );
     }
 
     #[test]
