@@ -66,10 +66,9 @@ impl Harness for OpenCode {
     }
 
     fn headless_args(&self, run: &Run) -> Result<Vec<String>> {
-        // The prompt comes from stdin. OpenCode's own prompts are answered
-        // by drovr's plugin before a tool runs, so `--auto` only lets
-        // through what drovr allowed; your config's `deny` rules still hold.
-        let mut args: Vec<String> = ["run", "--standalone", "--format", "json", "--auto"]
+        // The prompt comes from stdin. Without `--auto`, OpenCode refuses what
+        // it would ask about; drovr's plugin answers instead (`checked_env`).
+        let mut args: Vec<String> = ["run", "--standalone", "--format", "json"]
             .map(String::from)
             .to_vec();
         let id = &run.agent.session_id;
@@ -94,7 +93,7 @@ impl Harness for OpenCode {
     }
 
     fn lookup_start(&self, l: &Lookup) -> Result<LookupStart> {
-        let mut args: Vec<String> = ["run", "--standalone", "--format", "json", "--auto"]
+        let mut args: Vec<String> = ["run", "--standalone", "--format", "json"]
             .map(String::from)
             .to_vec();
         let model = with_variant(&l.model, &l.effort);
@@ -355,8 +354,17 @@ fn with_variant(model: &str, effort: &str) -> String {
     }
 }
 
+/// The rule that refuses every tool until drovr's plugin is there to answer:
+/// a headless run can't ask you, so OpenCode turns `ask` into a refusal. `**`
+/// matches what `*` does, and tells it apart from a rule of yours.
+fn refuse_by_default() -> Value {
+    json!({ "action": "*", "resource": "**", "effect": "ask" })
+}
+
 /// Writes `cfg` with drovr's permission plugin to `dir`, and gives the
-/// environment that makes OpenCode, working in `cwd`, use them.
+/// environment that makes OpenCode, working in `cwd`, use them. The run
+/// starts out refused everything (`refuse_by_default`), before `cfg`'s own
+/// rules; the plugin lifts that when it checks the first call.
 fn checked_env(
     dir: &Path,
     mut cfg: Value,
@@ -372,6 +380,9 @@ fn checked_env(
         r#"{ "name": "drovr-permissions", "private": true, "type": "module" }"#,
     )?;
     std::fs::write(plugin.join("server.js"), source)?;
+    let mut rules = vec![refuse_by_default()];
+    rules.extend(cfg["permissions"].as_array().into_iter().flatten().cloned());
+    cfg["permissions"] = json!(rules);
     cfg["plugins"] = json!([plugin.display().to_string()]);
     let path = dir.join(RUN_CONFIG);
     std::fs::write(&path, serde_json::to_string_pretty(&cfg)?)?;
@@ -463,6 +474,7 @@ const CLI = {cli};
 const AGENT = {agent};
 const HOME = {home};
 const READY = {ready};
+const RULE = {rule};
 
 // MCP tools are `<server>_<tool>`, and a server's name can have `_` in it:
 // drovr is told the servers' names to split them at the right place.
@@ -495,7 +507,30 @@ function ask(req) {{
 export default {{
   id: "drovr-permissions",
   setup: async (ctx) => {{
+    // drovr's config refuses everything, so nothing runs if this plugin
+    // doesn't load. Taking that rule out leaves the user's own rules, whose
+    // denials hold. Config rules are applied after setup, so it's done at
+    // the first call.
+    const lifted = new Set();
+    let lifting;
+    const lift = () =>
+      (lifting ??= ctx.agent.transform((agents) => {{
+        for (const agent of agents.list()) {{
+          const i = agent.permissions.findLastIndex(
+            (r) => r.action === RULE.action && r.resource === RULE.resource && r.effect === RULE.effect,
+          );
+          if (i < 0) continue;
+          agent.permissions.splice(i, 1);
+          lifted.add(agent.id);
+        }}
+      }}));
+    // By now drovr has allowed the call, below: what's left to ask about is
+    // drovr's to answer too.
+    await ctx.permission.hook("evaluate", (event) => {{
+      if (event.effect === "ask" && lifted.has(event.agent)) event.effect = "allow";
+    }});
     await ctx.tool.hook("execute.before", async (event) => {{
+      await lift();
       const req = {{ tool: event.tool, args: event.input ?? {{}}, servers: await mcpServers(ctx) }};
       const {{ out, err }} = await ask(req);
       let answer;
@@ -521,6 +556,7 @@ export default {{
         cli = js(&cli.display().to_string()),
         agent = js(agent),
         home = js(&home.display().to_string()),
+        rule = refuse_by_default(),
         ready = js(&ready.map(|p| p.display().to_string()).unwrap_or_default()),
     )
 }
@@ -1212,12 +1248,12 @@ mod tests {
         let a = agent("");
         let new = with(&a, Session::New, |r| OpenCode.headless_args(r).unwrap());
         // Its own server, which reads the agent's config.
-        assert_eq!(new, ["run", "--standalone", "--format", "json", "--auto"]);
+        assert_eq!(new, ["run", "--standalone", "--format", "json"]);
         let a = agent("ses_1");
         let resumed = with(&a, Session::Resume, |r| OpenCode.headless_args(r).unwrap());
-        assert_eq!(resumed[5..], ["--session", "ses_1"]);
+        assert_eq!(resumed[4..], ["--session", "ses_1"]);
         let forked = with(&a, Session::Fork, |r| OpenCode.headless_args(r).unwrap());
-        assert_eq!(forked[5..], ["--session", "ses_1", "--fork"]);
+        assert_eq!(forked[4..], ["--session", "ses_1", "--fork"]);
         let mut cfg = Config::default();
         cfg.opencode.model = "anthropic/claude-sonnet-5-5".into();
         cfg.opencode.agent = "build".into();
@@ -1225,7 +1261,7 @@ mod tests {
             OpenCode.headless_args(r).unwrap()
         });
         assert_eq!(
-            args[7..],
+            args[6..],
             ["-m", "anthropic/claude-sonnet-5-5", "--agent", "build"]
         );
         assert!(with(&agent(""), Session::Resume, |r| OpenCode.attach_command(r)).is_err());
@@ -1426,7 +1462,7 @@ mod tests {
             let (start, _) = lookup(&OpenCode, &cfg, None, model, effort);
             start.unwrap().args
         };
-        let base = ["run", "--standalone", "--format", "json", "--auto"];
+        let base = ["run", "--standalone", "--format", "json"];
         assert_eq!(
             args("g/gpt-6-luna", "medium"),
             [&base[..], &["-m", "g/gpt-6-luna#medium"]].concat()
@@ -1459,7 +1495,10 @@ mod tests {
             assert!(written["mcp"].is_null() && written["instructions"].is_null());
             assert_eq!(
                 written["permissions"],
-                json!([{ "action": "edit", "resource": "*", "effect": "deny" }])
+                json!([
+                    { "action": "*", "resource": "**", "effect": "ask" },
+                    { "action": "edit", "resource": "*", "effect": "deny" }
+                ])
             );
             let plugin = PathBuf::from(written["plugins"][0].as_str().unwrap());
             assert!(plugin.starts_with(&dir) && plugin.join("package.json").exists());
@@ -1557,6 +1596,14 @@ mod tests {
         assert!(source.contains("export default {"));
         assert!(source.contains(r#"ctx.tool.hook("execute.before""#));
         assert!(!source.contains("Bun."), "runs under Node too");
+        // Refused by default: nobody answers a headless run's prompts, so
+        // nothing runs until the plugin takes this rule out of the way.
+        assert_eq!(
+            cfg["permissions"],
+            json!([{ "action": "*", "resource": "**", "effect": "ask" }])
+        );
+        assert!(source.contains(r#"const RULE = {"action":"*","effect":"ask","resource":"**"};"#));
+        assert!(source.contains(r#"ctx.permission.hook("evaluate""#));
         // What drovr rewrote is what runs.
         assert!(source.contains("event.input = { ...event.input, command }"));
         // An interactive session answers its own prompts: no plugin.
@@ -1570,6 +1617,7 @@ mod tests {
         );
         let cfg: Value = serde_json::from_str(&std::fs::read_to_string(attach).unwrap()).unwrap();
         assert!(cfg["plugins"].is_null());
+        assert!(cfg["permissions"].is_null(), "your own rules");
         assert!(cfg["mcp"]["drovr"].is_object());
         assert!(cfg["model"].is_null(), "OpenCode's default");
     }
