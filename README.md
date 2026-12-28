@@ -135,7 +135,7 @@ Each agent has a state:
 | stopped | You stopped it. |
 | interrupted | Its run was killed before finishing (a reboot or crash). **Resume** or **Resume all** continues the same conversation. |
 
-In the agent list, click a group's name to collapse or expand it; a collapsed group still shows how many of its agents are working or blocked. ⊟ collapses every group at once. Your choices are remembered, and filtering shows matching agents even inside collapsed groups.
+In the agent list, click a group's name to collapse or expand it; a collapsed group still shows how many of its agents are working or blocked. ⊟ collapses every group at once. Your choices are remembered, and filtering shows matching agents even inside collapsed groups. Each agent shows its name and state on the first line, with its stage, context and cost warnings on the line below. Drag the list's right edge to make it wider, or double-click the edge to reset it; the width is remembered.
 
 The Agents view shows each agent's output as it runs: text, tool calls with their results, and the cost of each run. Costs are Claude Code's estimate at API list prices (`total_cost_usd`): what your plan actually charges may differ. Claude Code reports a running total for the whole conversation, so drovr counts only what each run added. OpenCode reports what each step cost, and drovr adds up each run's. The total next to an agent covers its headless runs and its herdr runs; Codex reports tokens rather than a cost. An agent that has cost more than `defaults.cost_warning_usd` ($10 by default) is flagged in yellow in the list and its header.
 

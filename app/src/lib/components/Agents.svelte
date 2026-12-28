@@ -62,6 +62,40 @@
     } catch {}
   }
 
+  // The list's width, dragged wider from its right edge and remembered.
+  const LIST_KEY = "drovr.agentListWidth";
+  const LIST_MIN = 300;
+  const DETAIL_MIN = 400;
+  let listEl: HTMLElement | undefined = $state();
+  let listWidth = $state(loadListWidth());
+
+  function loadListWidth(): number {
+    try { return Math.max(LIST_MIN, Number(localStorage.getItem(LIST_KEY)) || LIST_MIN); } catch { return LIST_MIN; }
+  }
+
+  function setListWidth(px: number) {
+    listWidth = Math.round(px);
+    try { localStorage.setItem(LIST_KEY, String(listWidth)); } catch {}
+  }
+
+  function dragList(e: PointerEvent) {
+    if (e.button !== 0 || !listEl?.parentElement) return;
+    e.preventDefault();
+    const startX = e.clientX;
+    // The width on screen, which a narrow window can hold below the saved one.
+    const startW = listEl.offsetWidth;
+    const max = Math.max(LIST_MIN, listEl.parentElement.clientWidth - DETAIL_MIN);
+    const move = (m: PointerEvent) => setListWidth(Math.min(max, Math.max(LIST_MIN, startW + m.clientX - startX)));
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", up);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", up);
+  }
+
   const toggle = (group: string) => setCollapsed({ ...collapsed, [group]: !collapsed[group] });
   // While filtering, show every match even in collapsed groups.
   const isCollapsed = (group: string) => !filter && !!collapsed[group];
@@ -238,8 +272,9 @@
   {/if}
 {/snippet}
 
-<div class="wrap">
-  <section class="list">
+<div class="wrap" style="grid-template-columns: clamp({LIST_MIN}px, {listWidth}px, 100% - {DETAIL_MIN}px) 1fr">
+  <section class="list" bind:this={listEl}>
+    <div class="grip" role="separator" aria-orientation="vertical" onpointerdown={dragList} ondblclick={() => setListWidth(LIST_MIN)} title="Drag to resize, double-click to reset"></div>
     <div class="head">
       <input placeholder="Filter agents" bind:value={filter} />
       <button class="ghost" title={allCollapsed ? "Expand all groups" : "Collapse all groups"}
@@ -293,13 +328,17 @@
           <button class="agent" class:sel={a.name === app.selected} class:lead={a.role === "orchestrator"} onclick={() => (app.selected = a.name)}>
             <div class="row">
               <span class="name grow" class:lettered={a.role === "orchestrator"}>{a.role === "orchestrator" ? "★ " : ""}{a.name}</span>
+              <span class="pill s-{a.state}">{a.state}</span>
+            </div>
+            {#if a.stage || a.context_tokens > 0 || a.context_started_high || a.restart_pending || overBudget(a)}
+            <div class="pills">
               {#if a.stage}<span class="pill stage" title="Its stage in the ticket workflow">{a.stage}</span>{/if}
               {#if a.context_tokens > 0}<span class="pill ctx-{contextLevel(a)}" title={contextTitle(a)}>{fmtTokens(a.context_tokens)}{a.context_window > 0 ? ` · ${Math.floor((a.context_tokens * 100) / a.context_window)}%` : ""}</span>{/if}
               {#if a.context_started_high}<span class="pill ctx-warn" title="This session started over the warning line, so it's asked again only once it grows another quarter of its limit">started high</span>{/if}
               {#if a.restart_pending}<span class="pill ctx-warn" title="It wrote a checkpoint and waits for you to restart it">restart?</span>{/if}
               {#if overBudget(a)}<span class="pill cost" title={`Over your cost warning of $${costCap} (defaults.cost_warning_usd)`}>${a.cost_usd.toFixed(2)}</span>{/if}
-              <span class="pill s-{a.state}">{a.state}</span>
             </div>
+            {/if}
             <div class="muted status">{a.status || a.task.split("\n")[0]}</div>
             {#each a.waits ?? [] as w (w.repo)}
               <div class="muted status" title={`Woken when ${w.repo} ${w.version} is published. Correct it with: drovr wait ${a.name} ${w.repo} <tag>`}>⏳ waits for {w.repo} {w.version}</div>
@@ -410,8 +449,10 @@
 </div>
 
 <style>
-  .wrap { display: grid; grid-template-columns: 300px 1fr; height: 100%; min-height: 0; }
-  .list { border-right: 1px solid var(--border); display: flex; flex-direction: column; min-height: 0; }
+  .wrap { display: grid; height: 100%; min-height: 0; }
+  .list { border-right: 1px solid var(--border); display: flex; flex-direction: column; min-height: 0; min-width: 0; position: relative; }
+  .grip { position: absolute; top: 0; bottom: 0; right: -4px; width: 7px; cursor: col-resize; z-index: 2; }
+  .grip:hover, .grip:active { background: color-mix(in srgb, var(--accent) 40%, transparent); }
   .head { display: flex; gap: 6px; padding: 10px; border-bottom: 1px solid var(--border); }
   .group { padding: 10px 12px 4px; color: var(--muted); font-size: 12px; }
   .group strong { color: var(--text); }
@@ -433,7 +474,8 @@
   .agent { display: block; width: 100%; text-align: left; background: transparent; border: none; border-left: 2px solid transparent; border-radius: 0; padding: 7px 12px; }
   .agent.sel { background: var(--panel-2); border-left-color: var(--accent); }
   .agent.lead .name { color: var(--purple); }
-  .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
+  .name { font-weight: 600; overflow-wrap: anywhere; }
+  .pills { display: flex; flex-wrap: wrap; gap: 4px; margin: 3px 0; }
   .status { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .detail { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
   header { padding: 10px 16px; border-bottom: 1px solid var(--border); }
