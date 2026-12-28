@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.21.5](https://github.com/izz-linux/drovr/compare/v0.21.4...v0.21.5) (2026-12-28)
+
+
+### Bug Fixes
+
+* keep agent names readable and make the agent list resizable ([#145](https://github.com/izz-linux/drovr/issues/145)) ([bec6485](https://github.com/izz-linux/drovr/commit/bec64853b510ea40af2700f5c6d998b2a2e746eb))
+
 ## [0.21.4](https://github.com/izz-linux/drovr/compare/v0.21.3...v0.21.4) (2026-12-28)
 
 
