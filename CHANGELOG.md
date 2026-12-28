@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.21.3](https://github.com/izz-linux/drovr/compare/v0.21.2...v0.21.3) (2026-12-28)
+
+
+### Bug Fixes
+
+* run lookups on the configured harness ([#140](https://github.com/izz-linux/drovr/issues/140)) ([489939e](https://github.com/izz-linux/drovr/commit/489939e4bd4ca847d1f747dbe7ea5f3b4afddec6))
+
 ## [0.21.2](https://github.com/izz-linux/drovr/compare/v0.21.1...v0.21.2) (2026-12-13)
 
 
