@@ -655,7 +655,7 @@ drovr can watch Slack channels for GitHub PR links and your GitHub teams for rev
 - **Removing it** deletes its worktree and its branch, even with uncommitted files. With `review.remove_when_closed`, a reviewer that isn't working is removed once its PR merges or closes, including ones you started with `drovr review <url>`, as long as `review.poll_secs` isn't 0.
 - **What's skipped:** closed PRs and your own. While drovr can't tell your GitHub login it offers nothing, and tries again on the next poll. Your own PRs already under **New** are removed when they're refreshed. A draft requested from your team is offered once it's ready; one linked in Slack is skipped. Each PR is offered once. A PR you dismissed comes back if someone posts it in a watched channel after you dismissed it. The first poll looks back one day, and never more than 7.
 - **GitHub's quota:** polls, including the Slack read, slow down and pause as your GitHub API quota runs low, as in [Pipeline](#pipeline-the-watcher). **Refresh** and `drovr review poll` still run unless a quota is empty.
-- **Slack** is read through the configured [Slack provider](#jira-confluence-and-slack-lookups). With `provider = "agent"`, each poll is a short `claude -p` run, so it costs a little each time. It asks only for each message's PR links, not the whole message, and runs at `agent_queries.effort`.
+- **Slack** is read through the configured [Slack provider](#jira-confluence-and-slack-lookups). With `provider = "agent"`, each poll is a short run of your lookup CLI (`agent_queries.harness`, else `defaults.harness`), so it costs a little each time. It asks only for each message's PR links, not the whole message, and runs at `agent_queries.effort`.
 - **When a poll goes wrong:** the PRs header shows when polling last checked, and a line under it says what went wrong in the last poll (a Slack read, a `gh` lookup, your GitHub login) and when the last clean one ran. It clears after the next clean poll. The same problems go to the app's stderr as `drovr: …` lines.
 
 ### Phone access
@@ -764,7 +764,7 @@ The CLI that runs an agent is its harness. Everything that depends on one CLI is
   - **Costs:** Codex reports tokens, so each run's last line shows tokens in and out instead of a cost.
   - **Not yet:** herdr panes, and picking up existing sessions.
   - **Checked so far:** with Codex CLI 0.164.0, every override passes `--strict-config`, and a run through drovr starts drovr's MCP server, records the Codex session and resumes it on the next prompt. A full run with a logged-in Codex hasn't been tried yet.
-- **Lookups** (Jira, Confluence, Slack, Ask) always use Claude Code.
+- **Lookups** (Jira, Confluence, Slack, Ask) run on `agent_queries.harness`, else `defaults.harness`: Claude Code or OpenCode, not Codex yet. See [Jira, Confluence and Slack lookups](#jira-confluence-and-slack-lookups).
 
 ### Security
 
@@ -904,8 +904,10 @@ drovr reads `~/.config/drovr/config.toml`. Every key is optional, and [`config.e
 | `[herdr]` | herdr's documented CLI | The herdr command templates (see below) |
 | `jira`, `confluence`, `slack` | `provider = "agent"` | How lookups reach each service (see below) |
 | `jira.default_query` | your open tickets | The JQL the Jira view lists when its search box is empty. Jira only: Confluence and Slack don't use it |
-| `agent_queries.model`, `.timeout_seconds` | `"haiku"`, `180` | The one-shot agent that runs lookups. A retro can propose changing the model |
-| `agent_queries.effort` | `"low"` | Claude Code's `--effort` for lookups; `low` skips thinking. Empty leaves the flag off, for a Claude Code without it |
+| `agent_queries.harness` | `""` | The CLI that runs lookups: `claude` or `opencode`. Empty follows `defaults.harness`. Codex can't run them yet |
+| `agent_queries.model` | not set | The model lookups run on, as that CLI writes it. Not set: `haiku` on Claude Code, `opencode.model` on OpenCode. Empty: the CLI's own default. A retro can propose changing it |
+| `agent_queries.effort` | not set | How hard lookups think. Not set: `low` on Claude Code, which skips thinking, and none on OpenCode, which takes it as the model's variant (`model#low`). Empty: none |
+| `agent_queries.timeout_seconds` | `180` | How long a lookup may take |
 | `terminal.shell` | `""` | The terminal's shell; empty means `$SHELL`, else `/bin/zsh`. It always runs as a login shell. |
 | `terminal.font_family`, `.font_size` | `""`, `13` | The terminal's font; empty means the app's monospace font. Set a Nerd Font such as `"MesloLGS NF"` if your prompt (powerlevel10k, starship) uses its symbols. |
 | `terminal.option_as_meta` | `false` | Option sends Esc+, like iTerm2's "Esc+" setting, for Option-arrow word jumps in zsh |
@@ -915,9 +917,12 @@ drovr reads `~/.config/drovr/config.toml`. Every key is optional, and [`config.e
 
 ### Jira, Confluence and Slack lookups
 
-By default, lookups go through the MCP servers your Claude Code already has: drovr runs a one-shot `claude -p` that uses them and answers in JSON. There's nothing to configure.
+By default, lookups go through the MCP servers your agent CLI already has: drovr starts a one-shot run that uses them and answers in JSON.
 
-- **Model:** lookups use Haiku (`agent_queries.model = "haiku"`) whatever model your agents use, because fetching and formatting tickets doesn't need a large model, and a large one is many times slower at it. Agents use `defaults.model`.
+- **CLI:** lookups run on `defaults.harness`, or on `agent_queries.harness` when it's set. That CLI needs its own Slack, Jira or Confluence MCP servers: one connected in Claude Code isn't available in OpenCode (`opencode mcp list` shows what is). `opencode.agent` and `opencode.extra_args` don't apply to lookups.
+- **Codex can't run lookups yet:** drovr has no way to check each of its tool calls. With `defaults.harness = "codex"`, set `agent_queries.harness` to `"claude"` or `"opencode"`. Before `agent_queries.harness` existed, lookups always ran on Claude Code.
+
+- **Model:** on Claude Code, lookups use Haiku whatever model your agents use, because fetching and formatting tickets doesn't need a large model, and a large one is many times slower at it. On OpenCode they use `opencode.model`. Set `agent_queries.model` to pick another, written as that CLI takes it: Claude Code doesn't know OpenCode's `provider/model` ids, nor OpenCode `haiku`.
 - **Progress:** while a lookup runs, drovr shows what it's doing ("Calling searchJiraIssuesUsingJql") and how long it's taken, with a **Cancel** button.
 - **Timeout:** a lookup gives up after `agent_queries.timeout_seconds`.
 - **Log:** the last lookup's full output is saved to `~/.local/share/drovr/last-lookup.jsonl`.
@@ -928,6 +933,8 @@ Lookups run with no one to answer permission prompts, so drovr answers them itse
 - **Denied:** anything that writes, such as `createJiraIssue` or `slack_send_message`. A lookup can never change a ticket or post a message. Also denied: tools that can reach any web address (fetchers, browsers, scrapers, such as `mcp__fetch__fetch`), because a lookup reads text anyone can write and could be talked into sending what it read to an address in it.
 - **Only some servers:** set `agent_queries.servers`, e.g. `["atlassian", "slack"]`, and lookups use only those servers' read-only tools.
 - **Your additions:** if a read-only tool you rely on is denied because of its name, add it to `agent_queries.auto_allow`.
+- **Don't add `Bash`:** a lookup reads text anyone can write in Slack or Jira, and with `auto_allow = ["Bash"]` that text could talk it into running any shell command, unattended.
+- **On OpenCode:** a small plugin drovr writes for each lookup asks `drovr hook lookup-permission` before every tool call, and refuses the call when drovr can't answer. If the plugin doesn't load, drovr stops the lookup before it calls a tool. OpenCode's edit tools are always refused, and lookups can't read your files.
 
 If you later get API access, each source can switch `provider`:
 
@@ -1088,7 +1095,8 @@ Repo rules, also in [CLAUDE.md](CLAUDE.md):
 - **An agent sits in `blocked`:** something of its is waiting in the Inbox. Permission requests are denied automatically after `permissions.wait_seconds`.
 - **An agent's status says "auto-wake paused":** the cost guard tripped. Prompt the agent to continue.
 - **Jira, Confluence or Slack lookups fail:** try `drovr ask "list my open Jira tickets"`.
-  - **If that fails too:** the MCP server isn't available to `claude -p` from your home folder.
+  - **If that fails too:** the MCP server isn't available to the lookup CLI (`claude -p` or `opencode run`) from your home folder.
+  - **If it names a model or says one doesn't exist:** `agent_queries.model` isn't one the lookup CLI knows. The error says which CLI and model it used; set `agent_queries.harness` and `agent_queries.model` to match.
   - **If it says a tool isn't allowed:** drovr didn't recognize the tool as read-only. Add its full name, e.g. `mcp__atlassian__getJiraIssue`, to `agent_queries.auto_allow`.
 - **An agent can't publish a claude.ai artifact:** it's running headless, and `claude -p` doesn't have the artifact tools. See [Sharing a report as a claude.ai artifact](#sharing-a-report-as-a-claudeai-artifact).
 - **herdr panes don't start:** check that herdr is running. A new pane's shell gets 15 seconds to reach its prompt, so if drovr says the pane wasn't ready, look for a slow shell startup. If they still fail, run the `start` template from `config.example.toml` by hand in a herdr pane, with an agent name and pane ID, and adjust the template to match what your herdr version accepts.

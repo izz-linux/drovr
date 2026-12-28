@@ -1,13 +1,15 @@
 //! Jira, Confluence and Slack lookups.
 //!
 //! Each source has a provider:
-//! - `agent`: a one-shot `claude -p` that uses the Jira/Confluence/Slack MCP
-//!   servers your Claude Code already has, and answers in JSON.
+//! - `agent`: a one-shot run of your harness (`agent_queries.harness`, else
+//!   `defaults.harness`) that uses the Jira/Confluence/Slack MCP servers it
+//!   already has, and answers in JSON.
 //! - `rest`: the Atlassian Cloud / Slack Web API with a token from the env.
 //! - `command`: any CLI (twg, jira-cli, a script) that prints JSON.
 
 use crate::config::{Config, Source};
 use crate::engine::find_key;
+use crate::harness::{self, Lookup, LookupEvent};
 use crate::shell::{self, extract_json};
 use anyhow::{anyhow, bail, Result};
 use base64::Engine as _;
@@ -66,35 +68,43 @@ pub struct Sources<'a> {
 /// Process groups of lookups in flight, so they can be cancelled.
 static RUNNING: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
 
-/// Stop every lookup in flight. Returns how many were running.
-pub fn cancel_lookups() -> usize {
-    let pids = RUNNING
-        .lock()
-        .map(|mut r| std::mem::take(&mut *r))
-        .unwrap_or_default();
-    for pid in &pids {
-        unsafe { libc::killpg(*pid, libc::SIGTERM) };
+/// Stop the lookup whose process group is `pid`. False when it isn't running.
+fn cancel(pid: i32) -> bool {
+    let running = RUNNING.lock().is_ok_and(|mut r| {
+        let before = r.len();
+        r.retain(|p| *p != pid);
+        r.len() < before
+    });
+    if running {
+        unsafe { libc::killpg(pid, libc::SIGTERM) };
     }
-    pids.len()
+    running
 }
 
-/// A short, readable description of one stream-json event, if it's worth showing.
-fn describe(v: &Value) -> Option<String> {
-    match v["type"].as_str()? {
-        "system" if v["subtype"] == "init" => Some("Connecting to your MCP servers…".into()),
-        "assistant" => v["message"]["content"].as_array()?.iter().find_map(|b| {
-            if b["type"] != "tool_use" {
-                return None;
-            }
-            let name = b["name"].as_str()?;
-            let short = name.rsplit("__").next().unwrap_or(name);
-            Some(match short {
-                "ToolSearch" => "Loading tools…".to_string(),
-                _ => format!("Calling {short}"),
-            })
-        }),
-        "user" => Some("Reading results…".into()),
-        _ => None,
+/// Stop every lookup in flight. Returns how many were running.
+pub fn cancel_lookups() -> usize {
+    let pids = RUNNING.lock().map(|r| r.clone()).unwrap_or_default();
+    pids.into_iter().filter(|pid| cancel(*pid)).count()
+}
+
+/// A lookup's own folder, removed when it ends however it ends.
+struct Scratch(std::path::PathBuf);
+
+impl Scratch {
+    fn new() -> Result<Scratch> {
+        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = crate::config::home()
+            .join("lookups")
+            .join(format!("{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        Ok(Scratch(dir))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -410,29 +420,48 @@ impl<'a> Sources<'a> {
         use std::io::{BufRead, Write};
         use std::os::unix::process::CommandExt;
         let q = &self.cfg.agent_queries;
-        // Claude Code has no wildcard for "every MCP server's tools", so tool
-        // permissions go to drovr's lookup policy: read-only tools are
-        // approved and anything that writes is denied, whatever the servers
-        // are called.
-        let args = lookup_args(q, &lookup_mcp_config()?);
+        let h = harness::lookup_harness(self.cfg)?;
+        let model = harness::lookup_model(h, self.cfg);
+        let who = if model.is_empty() {
+            h.label().to_string()
+        } else {
+            format!("{} ({model})", h.label())
+        };
         let dir = cwd
             .map(std::path::PathBuf::from)
             .unwrap_or_else(crate::config::user_home);
+        let scratch = Scratch::new()?;
+        let start = h.lookup_start(&Lookup {
+            cfg: self.cfg,
+            cli: crate::engine::locate_cli(),
+            home: crate::config::home(),
+            dir: scratch.0.clone(),
+            cwd: dir.clone(),
+            folder: cwd.map(std::path::PathBuf::from),
+            model: model.clone(),
+            effort: harness::lookup_effort(h, self.cfg),
+        })?;
         let log_path = crate::config::home().join("last-lookup.jsonl");
         let mut log = std::fs::File::create(&log_path)?;
-        writeln!(log, "{}", json!({ "prompt": prompt, "model": q.model }))?;
+        writeln!(
+            log,
+            "{}",
+            json!({ "prompt": prompt, "harness": h.name(), "model": model })
+        )?;
 
         self.say("Starting a lookup agent…");
-        let mut child = std::process::Command::new(&self.cfg.claude.command)
-            .args(&args)
+        let command = h.command(self.cfg);
+        let mut child = std::process::Command::new(command)
+            .args(&start.args)
             .current_dir(&dir)
             .envs(crate::datadog::env(self.cfg))
+            .envs(start.env)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .process_group(0)
             .spawn()
-            .map_err(|e| anyhow!("couldn't start {}: {e}", self.cfg.claude.command))?;
+            .map_err(|e| anyhow!("couldn't start {command} ({}.command): {e}", h.name()))?;
         let pid = child.id() as i32;
         RUNNING.lock().map(|mut r| r.push(pid)).ok();
         if let Some(mut stdin) = child.stdin.take() {
@@ -463,7 +492,9 @@ impl<'a> Sources<'a> {
             });
         }
 
-        let mut result: Option<Value> = None;
+        let started = std::time::Instant::now();
+        let mut state = Value::Null;
+        let mut result: Option<std::result::Result<String, String>> = None;
         for line in std::io::BufReader::new(child.stdout.take().unwrap())
             .lines()
             .map_while(Result::ok)
@@ -472,10 +503,21 @@ impl<'a> Sources<'a> {
             let Ok(v) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
-            if v["type"] == "result" {
-                result = Some(v);
-            } else if let Some(text) = describe(&v) {
-                self.say(&text);
+            let event = h.lookup_event(&v, &mut state);
+            let unchecked = start.check.as_ref().is_some_and(|c| !c.exists());
+            if unchecked && !matches!(event, LookupEvent::Skip | LookupEvent::Failed(_)) {
+                unsafe { libc::killpg(pid, libc::SIGKILL) };
+                result = Some(Err(format!(
+                    "drovr's permission check didn't load, so the lookup was stopped. What it did is in {}",
+                    log_path.display()
+                )));
+                break;
+            }
+            match event {
+                LookupEvent::Progress(text) => self.say(&text),
+                LookupEvent::Answer(text) => result = Some(Ok(text)),
+                LookupEvent::Failed(why) => result = Some(Err(why)),
+                LookupEvent::Answering | LookupEvent::Skip => {}
             }
         }
         let status = child.wait()?;
@@ -502,18 +544,18 @@ impl<'a> Sources<'a> {
                 log_path.display()
             );
         }
-        let Some(v) = result else {
-            bail!(
-                "claude exited without an answer: {}",
+        let settings = "Lookups use agent_queries.harness and agent_queries.model.";
+        match result {
+            Some(Ok(answer)) => {
+                self.say(&format!("Done in {:.0}s", started.elapsed().as_secs_f64()));
+                Ok(answer)
+            }
+            Some(Err(why)) => bail!("{who}: {}. {settings}", why.trim().trim_end_matches('.')),
+            None => bail!(
+                "{who} exited without an answer: {}\n{settings}",
                 stderr.trim().chars().take(1000).collect::<String>()
-            );
-        };
-        if v["is_error"] == true {
-            bail!("claude: {}", v["result"].as_str().unwrap_or("query failed"));
+            ),
         }
-        let secs = v["duration_ms"].as_f64().unwrap_or(0.0) / 1000.0;
-        self.say(&format!("Done in {secs:.0}s"));
-        Ok(v["result"].as_str().unwrap_or("").to_string())
     }
 
     fn ask_agent(&self, prompt: &str) -> Result<Value> {
@@ -541,30 +583,6 @@ fn slack_pr_prompt(day: &str, channels: &[String]) -> String {
     )
 }
 
-fn lookup_args(q: &crate::config::AgentQueries, mcp: &std::path::Path) -> Vec<String> {
-    let mut args: Vec<String> = [
-        "-p",
-        "--output-format",
-        "stream-json",
-        "--verbose",
-        "--mcp-config",
-    ]
-    .map(String::from)
-    .to_vec();
-    args.push(mcp.display().to_string());
-    args.extend([
-        "--permission-prompt-tool".into(),
-        "mcp__drovr__approve".into(),
-    ]);
-    if !q.model.is_empty() {
-        args.extend(["--model".into(), q.model.clone()]);
-    }
-    if !q.effort.is_empty() {
-        args.extend(["--effort".into(), q.effort.clone()]);
-    }
-    args
-}
-
 /// Slack messages from an agent's reply: a bare array, or `{"messages": [...]}`.
 fn parse_slack_reply(v: Value) -> Result<Vec<SlackMessage>> {
     let list = match v {
@@ -579,24 +597,6 @@ fn parse_slack_reply(v: Value) -> Result<Vec<SlackMessage>> {
     };
     serde_json::from_value(list)
         .map_err(|e| anyhow!("the agent's Slack messages were malformed: {e}"))
-}
-
-/// The MCP config that gives a lookup drovr's permission prompt.
-fn lookup_mcp_config() -> Result<std::path::PathBuf> {
-    let home = crate::config::home();
-    let path = home.join("lookup-mcp.json");
-    let cfg = json!({
-        "mcpServers": {
-            "drovr": {
-                "type": "stdio",
-                "command": crate::engine::locate_cli().display().to_string(),
-                "args": ["mcp", "--lookup"],
-                "env": { "DROVR_HOME": home.display().to_string() }
-            }
-        }
-    });
-    std::fs::write(&path, serde_json::to_string_pretty(&cfg)?)?;
-    Ok(path)
 }
 
 fn base(src: &Source) -> Result<String> {
@@ -880,22 +880,176 @@ mod tests {
         assert!(!p.contains("verbatim"));
     }
 
-    #[test]
-    fn lookups_run_at_the_configured_effort() {
-        let mcp = std::path::Path::new("/tmp/lookup-mcp.json");
-        let mut q = crate::config::AgentQueries::default();
-        let args = lookup_args(&q, mcp);
-        let at = args.iter().position(|a| a == "--effort").unwrap();
-        assert_eq!(args[at + 1], "low");
-        assert!(args.windows(2).any(|w| w == ["--model", "haiku"]));
-        assert!(args
-            .windows(2)
-            .any(|w| w == ["--mcp-config", "/tmp/lookup-mcp.json"]));
+    /// Lookups against a stand-in `opencode`, one at a time: they share the
+    /// log and the folder their own folders are made in.
+    struct Standin {
+        _one: std::sync::MutexGuard<'static, ()>,
+        dir: std::path::PathBuf,
+        cfg: Config,
+    }
 
-        q.effort.clear();
-        q.model.clear();
-        let args = lookup_args(&q, mcp);
-        assert!(!args.iter().any(|a| a == "--effort" || a == "--model"));
+    impl Standin {
+        fn new(script: &str) -> Standin {
+            use std::os::unix::fs::PermissionsExt;
+            static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+            let n = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir =
+                std::env::temp_dir().join(format!("drovr-standin-{}-{n}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("opencode");
+            std::fs::write(&path, format!(
+                    "#!/bin/sh\ncat >/dev/null\nready=\"$(dirname \"$OPENCODE_CONFIG\")/ready\"\ntouch \"$ready\"\n{script}\n"
+                )).unwrap();
+            std::fs::set_permissions(&path, PermissionsExt::from_mode(0o755)).unwrap();
+            let mut cfg = Config::default();
+            cfg.defaults.harness = "opencode".into();
+            // Never the real one, whatever a lookup starts.
+            cfg.claude.command = "/usr/bin/false".into();
+            cfg.opencode.command = path.display().to_string();
+            cfg.agent_queries.model = Some("g/gpt-6-luna".into());
+            Standin { _one, dir, cfg }
+        }
+
+        fn error(&self) -> String {
+            let e = Sources::new(&self.cfg).ask("q", None).unwrap_err();
+            assert!(lookup_folders().is_empty(), "{:?}", lookup_folders());
+            e.to_string()
+        }
+    }
+
+    impl Drop for Standin {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn lookup_folders() -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(crate::config::home().join("lookups"))
+            .map(|d| d.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default()
+    }
+
+    const FAILS: &str = r#"echo '{"type":"error","error":{"message":"no such model"}}'"#;
+
+    #[test]
+    fn a_slack_poll_runs_on_opencode() {
+        let s = Standin::new(
+            r##"echo "$@" > "$(dirname "$0")/args"
+echo '{"type":"step_start"}'
+echo '{"type":"tool_use","part":{"tool":"slack_read_channel"}}'
+echo '{"type":"step_finish","part":{"reason":"tool-calls"}}'
+echo '{"type":"step_start"}'
+echo '{"type":"text","part":{"text":"[{\"channel\":\"#sre\",\"text\":\"https://github.com/a/b/pull/1\"}]"}}'
+echo '{"type":"step_finish","part":{"reason":"stop"}}'"##,
+        );
+        let told = std::sync::Mutex::new(vec![]);
+        let progress = |t: &str| told.lock().unwrap().push(t.to_string());
+        let found = Sources::with_progress(&s.cfg, &progress)
+            .slack_pr_messages(&["#sre".into()], 1_798_000_000.0)
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].text, "https://github.com/a/b/pull/1");
+        let told = told.into_inner().unwrap();
+        assert!(told.contains(&"Calling slack_read_channel".to_string()));
+        assert!(told.last().unwrap().starts_with("Done in "), "{told:?}");
+        let args = std::fs::read_to_string(s.dir.join("args")).unwrap();
+        assert!(args.contains("-m g/gpt-6-luna"), "{args}");
+        let log = std::fs::read_to_string(crate::config::home().join("last-lookup.jsonl")).unwrap();
+        let first: Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
+        assert_eq!(first["harness"], "opencode");
+        assert_eq!(first["model"], "g/gpt-6-luna");
+        assert!(lookup_folders().is_empty());
+    }
+
+    #[test]
+    fn a_failed_lookup_names_the_cli_and_settings() {
+        let mut s = Standin::new(FAILS);
+        assert_eq!(
+            s.error(),
+            "OpenCode (g/gpt-6-luna): no such model. Lookups use agent_queries.harness and agent_queries.model."
+        );
+        s.cfg.agent_queries.model = None;
+        assert_eq!(
+            s.error(),
+            "OpenCode: no such model. Lookups use agent_queries.harness and agent_queries.model."
+        );
+    }
+
+    #[test]
+    fn a_lookup_with_no_answer_shows_stderr() {
+        let e = Standin::new("echo 'bad config' >&2; exit 1").error();
+        assert!(e.contains("OpenCode") && e.contains("bad config"), "{e}");
+    }
+
+    #[test]
+    fn a_missing_cli_names_its_setting() {
+        let mut s = Standin::new("");
+        s.cfg.opencode.command = "/nope/opencode".into();
+        let e = s.error();
+        assert!(
+            e.contains("/nope/opencode") && e.contains("opencode.command"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn codex_lookups_are_refused_before_anything_starts() {
+        let mut s = Standin::new("");
+        s.cfg.defaults.harness = "codex".into();
+        assert!(s.error().starts_with("Codex can't run lookups yet"));
+    }
+
+    #[test]
+    fn a_lookup_without_its_permission_check_is_stopped() {
+        let s = Standin::new(
+            r#"rm "$ready"
+echo '{"type":"step_start"}'
+sleep 3
+touch "$(dirname "$0")/ran"
+echo '{"type":"text","part":{"text":"[]"}}'
+echo '{"type":"step_finish","part":{"reason":"stop"}}'"#,
+        );
+        let started = std::time::Instant::now();
+        let e = s.error();
+        assert!(e.contains("permission check didn't load"), "{e}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "stopped at once"
+        );
+        assert!(!s.dir.join("ran").exists());
+        drop(s);
+        // An error before the model starts is still the one shown.
+        let e = Standin::new(&format!("rm \"$ready\"; {FAILS}")).error();
+        assert!(e.contains("no such model"), "{e}");
+    }
+
+    #[test]
+    fn a_slow_lookup_is_stopped() {
+        let mut s = Standin::new("sleep 30");
+        s.cfg.agent_queries.timeout_seconds = 1;
+        let e = s.error();
+        assert!(e.contains("agent_queries.timeout_seconds"), "{e}");
+    }
+
+    #[test]
+    fn a_lookup_can_be_cancelled() {
+        let s = Standin::new(r#"echo $$ > "$(dirname "$0")/pid"; sleep 30"#);
+        let pid = s.dir.join("pid");
+        std::thread::scope(|t| {
+            let asking = t.spawn(|| s.error());
+            let pid = loop {
+                let text = std::fs::read_to_string(&pid).unwrap_or_default();
+                match text.strip_suffix('\n').and_then(|p| p.parse().ok()) {
+                    Some(pid) => break pid,
+                    None => std::thread::sleep(Duration::from_millis(10)),
+                }
+            };
+            assert!(cancel(pid));
+            assert_eq!(asking.join().unwrap(), "lookup cancelled");
+            assert!(!cancel(pid), "it's no longer running");
+        });
     }
 
     #[test]

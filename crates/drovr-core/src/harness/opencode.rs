@@ -14,7 +14,9 @@
 //! environment. Saved sessions, costs and models are read from OpenCode's
 //! database, read-only.
 
-use super::{line, Costs, Event, Harness, Live, Run, Session, Transcript};
+use super::{
+    line, Costs, Event, Harness, Live, Lookup, LookupEvent, LookupStart, Run, Session, Transcript,
+};
 use crate::config::Config;
 use crate::engine::truncate;
 use crate::sessions::SavedSession;
@@ -81,27 +83,77 @@ impl Harness for OpenCode {
     }
 
     fn headless_env(&self, run: &Run) -> Result<Vec<(String, String)>> {
-        // OpenCode 2 loads a configured plugin from a folder: `server.js`,
-        // an ES module (its package.json says so).
-        let plugin = run.dir.join(PLUGIN_DIR);
-        std::fs::create_dir_all(&plugin)?;
-        std::fs::write(
-            plugin.join("package.json"),
-            r#"{ "name": "drovr-permissions", "private": true, "type": "module" }"#,
-        )?;
-        std::fs::write(plugin.join("server.js"), plugin_source(run))?;
-        let mut cfg = config(run);
-        cfg["plugins"] = json!([plugin.display().to_string()]);
-        let path = run.dir.join(RUN_CONFIG);
-        std::fs::write(&path, serde_json::to_string_pretty(&cfg)?)?;
-        Ok(vec![
-            ("OPENCODE_CONFIG".into(), path.display().to_string()),
-            // `--pure` (or this) would skip the plugin, and with it every
-            // permission check.
-            ("OPENCODE_PURE".into(), String::new()),
-            // OpenCode takes the session's folder from $PWD.
-            ("PWD".into(), run.agent.cwd.clone()),
-        ])
+        let source = plugin_source(
+            &run.cli,
+            &run.home,
+            &run.agent.name,
+            r#"["hook", "permission", AGENT]"#,
+            None,
+        );
+        checked_env(&run.dir, config(run), &source, &run.agent.cwd)
+    }
+
+    fn lookup_start(&self, l: &Lookup) -> Result<LookupStart> {
+        let mut args: Vec<String> = ["run", "--standalone", "--format", "json", "--auto"]
+            .map(String::from)
+            .to_vec();
+        let model = with_variant(&l.model, &l.effort);
+        if !model.is_empty() {
+            args.extend(["-m".into(), model]);
+        }
+        let mut hook = r#"["hook", "lookup-permission""#.to_string();
+        if let Some(folder) = &l.folder {
+            hook += &format!(", {}", js(&folder.display().to_string()));
+        }
+        hook += "]";
+        let cfg = json!({
+            "$schema": "https://opencode.ai/config.json",
+            "permissions": [{ "action": "edit", "resource": "*", "effect": "deny" }],
+        });
+        let check = l.dir.join("ready");
+        let source = plugin_source(&l.cli, &l.home, "", &hook, Some(&check));
+        let env = checked_env(&l.dir, cfg, &source, &l.cwd.display().to_string())?;
+        Ok(LookupStart {
+            args,
+            env,
+            check: Some(check),
+        })
+    }
+
+    /// The answer is the last step's text, in as many parts as it came in:
+    /// what earlier steps said is commentary on the calls they made. `state`
+    /// is that text, or true after an error.
+    fn lookup_event(&self, v: &Value, state: &mut Value) -> LookupEvent {
+        let part = &v["part"];
+        match v["type"].as_str() {
+            Some("step_start") => {
+                *state = Value::Null;
+                return LookupEvent::Answering;
+            }
+            Some("text") => {
+                let said = state.as_str().unwrap_or("");
+                *state = json!(format!("{said}{}", part["text"].as_str().unwrap_or("")));
+            }
+            Some("tool_use") => {
+                let tool = part["tool"].as_str().unwrap_or("a tool");
+                return LookupEvent::Progress(format!("Calling {tool}"));
+            }
+            Some("error") => {
+                *state = json!(true);
+                return LookupEvent::Failed(error_text(&v["error"]));
+            }
+            Some("step_finish") => match part["reason"].as_str() {
+                Some("tool-calls") => {}
+                // Some gateways give no reason: it's an answer if it said
+                // anything, until a later step says more.
+                Some("unknown") if state.as_str().unwrap_or("").trim().is_empty() => {}
+                Some("error") if *state == true => {}
+                Some("error") => return LookupEvent::Failed("the model's answer failed".into()),
+                _ => return LookupEvent::Answer(state.as_str().unwrap_or("").trim().into()),
+            },
+            _ => {}
+        }
+        LookupEvent::Skip
     }
 
     fn parse(&self, v: &Value, run: &mut Value) -> Event {
@@ -292,11 +344,50 @@ impl Harness for OpenCode {
 fn model_arg(run: &Run) -> String {
     let model = super::model_of(&OpenCode, run.agent, run.cfg);
     let (effort, _) = super::effort_of(&OpenCode, run.agent, run.cfg);
+    with_variant(&model, &effort)
+}
+
+fn with_variant(model: &str, effort: &str) -> String {
     if model.is_empty() || effort.is_empty() || model.contains('#') {
-        model
+        model.to_string()
     } else {
         format!("{model}#{effort}")
     }
+}
+
+/// Writes `cfg` with drovr's permission plugin to `dir`, and gives the
+/// environment that makes OpenCode, working in `cwd`, use them.
+fn checked_env(
+    dir: &Path,
+    mut cfg: Value,
+    source: &str,
+    cwd: &str,
+) -> Result<Vec<(String, String)>> {
+    // OpenCode 2 loads a configured plugin from a folder: `server.js`, an ES
+    // module (its package.json says so).
+    let plugin = dir.join(PLUGIN_DIR);
+    std::fs::create_dir_all(&plugin)?;
+    std::fs::write(
+        plugin.join("package.json"),
+        r#"{ "name": "drovr-permissions", "private": true, "type": "module" }"#,
+    )?;
+    std::fs::write(plugin.join("server.js"), source)?;
+    cfg["plugins"] = json!([plugin.display().to_string()]);
+    let path = dir.join(RUN_CONFIG);
+    std::fs::write(&path, serde_json::to_string_pretty(&cfg)?)?;
+    Ok(vec![
+        ("OPENCODE_CONFIG".into(), path.display().to_string()),
+        // `--pure` (or this) would skip the plugin, and with it every
+        // permission check.
+        ("OPENCODE_PURE".into(), String::new()),
+        // OpenCode takes the session's folder from $PWD.
+        ("PWD".into(), cwd.to_string()),
+    ])
+}
+
+/// A string as JavaScript.
+fn js(s: &str) -> String {
+    Value::String(s.to_string()).to_string()
 }
 
 /// A headless run's model, OpenCode agent and your extra arguments.
@@ -358,17 +449,20 @@ fn config(run: &Run) -> Value {
 /// API (`{id, setup}`, hooks registered on `ctx.tool`). It runs under Node
 /// or Bun, so it starts drovr with `node:child_process`. A denial throws,
 /// which OpenCode hands the model as the tool's error; so does any failure
-/// to ask, so a broken check never lets a call through.
-fn plugin_source(run: &Run) -> String {
-    let js = |s: &str| Value::String(s.to_string()).to_string();
+/// to ask, so a broken check never lets a call through. `hook` is the drovr
+/// command that answers, as a JavaScript array; `agent` is empty in a lookup.
+/// `ready` is a file to create once calls are being checked.
+fn plugin_source(cli: &Path, home: &Path, agent: &str, hook: &str, ready: Option<&Path>) -> String {
     format!(
-        r#"// Written by drovr for agent {name}: asks drovr before each tool call,
+        r#"// Written by drovr for {who}: asks drovr before each tool call,
 // as Claude Code's permission prompt does. Rewritten before every run.
 import {{ spawn }} from "node:child_process";
+import {{ writeFileSync }} from "node:fs";
 
 const CLI = {cli};
 const AGENT = {agent};
 const HOME = {home};
+const READY = {ready};
 
 // MCP tools are `<server>_<tool>`, and a server's name can have `_` in it:
 // drovr is told the servers' names to split them at the right place.
@@ -384,7 +478,7 @@ async function mcpServers(ctx) {{
 
 function ask(req) {{
   return new Promise((resolve, reject) => {{
-    const proc = spawn(CLI, ["hook", "permission", AGENT], {{
+    const proc = spawn(CLI, {hook}, {{
       env: {{ ...process.env, DROVR_HOME: HOME, DROVR_AGENT: AGENT }},
       stdio: ["pipe", "pipe", "pipe"],
     }});
@@ -411,14 +505,23 @@ export default {{
         throw new Error(`drovr couldn't check this tool call: ${{(err || out).trim()}}`);
       }}
       if (answer.behavior !== "allow") throw new Error(answer.message || "Denied.");
+      // drovr may allow a command as it rewrote it (`pup --read-only …`).
+      const command = answer.updatedInput?.command;
+      if (typeof command === "string") event.input = {{ ...event.input, command }};
     }});
+    if (READY) writeFileSync(READY, "");
   }},
 }};
 "#,
-        name = run.agent.name,
-        cli = js(&run.cli.display().to_string()),
-        agent = js(&run.agent.name),
-        home = js(&run.home.display().to_string()),
+        who = if agent.is_empty() {
+            "a lookup".to_string()
+        } else {
+            format!("agent {agent}")
+        },
+        cli = js(&cli.display().to_string()),
+        agent = js(agent),
+        home = js(&home.display().to_string()),
+        ready = js(&ready.map(|p| p.display().to_string()).unwrap_or_default()),
     )
 }
 
@@ -779,15 +882,7 @@ fn opencode_event(v: &Value, run: &mut Value) -> Event {
         }
         Some("error") => {
             run["error"] = json!(true);
-            // OpenCode 2: `{type, message}`; 1: `{name, data: {message}}`.
-            let e = &v["error"];
-            let text = e["message"]
-                .as_str()
-                .or(e["data"]["message"].as_str())
-                .or(e["name"].as_str())
-                .map(String::from)
-                .unwrap_or_else(|| e.to_string());
-            Event::Lines(vec![line("error", truncate(&text, 600))])
+            Event::Lines(vec![line("error", truncate(&error_text(&v["error"]), 600))])
         }
         Some("step_finish") => {
             let t = &part["tokens"];
@@ -837,6 +932,17 @@ fn opencode_event(v: &Value, run: &mut Value) -> Event {
     }
 }
 
+/// An error's message. OpenCode 2: `{type, message}`; 1: `{name, data:
+/// {message}}`.
+fn error_text(e: &Value) -> String {
+    e["message"]
+        .as_str()
+        .or(e["data"]["message"].as_str())
+        .or(e["name"].as_str())
+        .map(String::from)
+        .unwrap_or_else(|| e.to_string())
+}
+
 // -- permissions --------------------------------------------------------------
 
 /// What drovr's plugin asks before a tool runs: `{tool, args}` with
@@ -845,17 +951,7 @@ fn opencode_event(v: &Value, run: &mut Value) -> Event {
 /// `defaults.permission_mode` and the Inbox treat it the same. Returns
 /// `{behavior: "allow"}` or `{behavior: "deny", message}`.
 pub fn permission(engine: crate::Engine, me: &str, req: &Value) -> Result<Value> {
-    let tool = req["tool"].as_str().unwrap_or("");
-    let servers: Vec<String> = req["servers"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|s| s.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
-    let name = claude_name(tool, &servers);
-    let input = claude_input(&req["args"]);
+    let (name, input) = asked(req);
     let cfg = &engine.cfg;
     let agent = engine.agent(me)?;
     if super::disallowed(cfg, &agent).contains(&name) {
@@ -871,6 +967,67 @@ pub fn permission(engine: crate::Engine, me: &str, req: &Value) -> Result<Value>
         None => crate::mcp::Server::new(engine, me.to_string())
             .call("approve", &json!({ "tool_name": name, "input": input })),
     }
+}
+
+/// The tool a plugin's request asks about and its input, as Claude Code
+/// names them.
+fn asked(req: &Value) -> (String, Value) {
+    let servers: Vec<String> = req["servers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s.as_str().map(String::from))
+        .collect();
+    let tool = req["tool"].as_str().unwrap_or("");
+    (claude_name(tool, &servers), claude_input(&req["args"]))
+}
+
+/// What drovr's plugin asks before a lookup's tool runs. The rules are every
+/// lookup's (`Server::lookup`), plus two for tools Claude Code never asks
+/// about: CodeMode, whose own calls are each asked about, and reading files,
+/// which only an Ask about a `folder` may do, inside it.
+pub fn lookup_permission(
+    engine: crate::Engine,
+    folder: Option<&Path>,
+    req: &Value,
+) -> Result<Value> {
+    let (name, input) = asked(req);
+    if name == "CodeMode" || folder.is_some_and(|f| reads_inside(f, &name, &input)) {
+        return Ok(json!({ "behavior": "allow" }));
+    }
+    // With no server names, `claude_name` guesses which part of the tool's is
+    // its server's, and the rules depend on it.
+    let named = req["servers"].as_array().is_some_and(|s| !s.is_empty());
+    if name.starts_with("mcp__") && !named {
+        return Ok(json!({
+            "behavior": "deny",
+            "message": "drovr couldn't tell which of OpenCode's MCP servers this tool is on, so it isn't allowed in a lookup. Report this error.",
+        }));
+    }
+    crate::mcp::Server::lookup(engine)
+        .call("approve", &json!({ "tool_name": name, "input": input }))
+}
+
+/// Whether a call only reads files inside `folder`, symlinks resolved.
+fn reads_inside(folder: &Path, name: &str, input: &Value) -> bool {
+    let pattern = match name {
+        // Its pattern is a path, which could lead out of the folder.
+        "Glob" => input["pattern"].as_str().unwrap_or(""),
+        "Read" | "Grep" | "LS" => "",
+        _ => return false,
+    };
+    let leaves =
+        pattern.contains("..") || pattern.split(['{', ',']).any(|p| p.starts_with(['/', '~']));
+    let path = match &input["file_path"] {
+        Value::String(p) => p.as_str(),
+        // With no path, the others search the folder they run in.
+        Value::Null if name != "Read" => "",
+        _ => return false,
+    };
+    let (Ok(root), Ok(target)) = (folder.canonicalize(), folder.join(path).canonicalize()) else {
+        return false;
+    };
+    !leaves && target.starts_with(root)
 }
 
 /// An answer that needs no one: tools Claude Code runs without asking, and
@@ -1166,6 +1323,205 @@ mod tests {
     }
 
     #[test]
+    fn lookups_only_read_through_opencode() {
+        let dir = std::env::temp_dir().join(format!("drovr-oc-lookup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let proj = dir.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("a.md"), "a").unwrap();
+        std::fs::write(dir.join("secret"), "s").unwrap();
+        std::os::unix::fs::symlink(dir.join("secret"), proj.join("link")).unwrap();
+        let engine = |cfg: &Config| {
+            crate::Engine::with(
+                crate::store::Store::open(&dir.join("t.db")).unwrap(),
+                cfg.clone(),
+                "drovr".into(),
+            )
+        };
+        let ask = |cfg: &Config, tool: &str, args: Value, folder: Option<&Path>| {
+            let req = json!({ "tool": tool, "args": args, "servers": ["slack", "fetch"] });
+            let answer = lookup_permission(engine(cfg), folder, &req).unwrap();
+            answer["behavior"].as_str().unwrap().to_string()
+        };
+        let cfg = Config::default();
+        let at = |p: &str| json!({ "path": proj.join(p).display().to_string() });
+        let inside = Some(proj.as_path());
+        for (tool, args, folder, want) in [
+            ("slack_read_channel", json!({}), None, "allow"),
+            ("slack_send_message", json!({}), None, "deny"),
+            ("fetch_fetch", json!({}), None, "deny"),
+            ("webfetch", json!({}), None, "deny"),
+            ("websearch", json!({}), None, "deny"),
+            ("shell", json!({ "command": "ls" }), None, "deny"),
+            ("edit", at("a.md"), None, "deny"),
+            ("edit", at("a.md"), inside, "deny"),
+            ("task", json!({}), None, "deny"),
+            ("execute", json!({}), None, "allow"),
+            ("read", at("a.md"), inside, "allow"),
+            ("read", json!({ "path": "a.md" }), inside, "allow"),
+            ("read", at("a.md"), None, "deny"),
+            ("read", at("../secret"), inside, "deny"),
+            ("read", at("link"), inside, "deny"),
+            ("read", at("missing"), inside, "deny"),
+            ("read", json!({}), inside, "deny"),
+            ("grep", json!({ "pattern": "x" }), inside, "allow"),
+            ("grep", json!({ "pattern": "x" }), None, "deny"),
+            ("grep", json!({ "pattern": "../x" }), inside, "allow"),
+            ("glob", json!({ "pattern": "**/*.md" }), inside, "allow"),
+            ("glob", json!({ "pattern": "../*" }), inside, "deny"),
+            ("glob", json!({ "pattern": "/etc/*" }), inside, "deny"),
+        ] {
+            assert_eq!(ask(&cfg, tool, args.clone(), folder), want, "{tool} {args}");
+        }
+
+        let mut only = Config::default();
+        only.agent_queries.servers = vec!["atlassian".into()];
+        assert_eq!(ask(&only, "slack_read_channel", json!({}), None), "deny");
+        let mut yours = Config::default();
+        yours.agent_queries.auto_allow = vec!["Bash".into()];
+        assert_eq!(ask(&yours, "shell", json!({}), None), "allow");
+        // What agents may do says nothing about lookups.
+        let mut agents = Config::default();
+        agents.permissions.auto_allow = vec!["Bash".into()];
+        agents.defaults.permission_mode = "bypassPermissions".into();
+        assert_eq!(ask(&agents, "shell", json!({}), None), "deny");
+
+        // Without the servers' names, which server a tool is on is a guess,
+        // and `my_fetch_get` would pass for a `my` server's `fetch_get`.
+        for req in [
+            json!({ "tool": "my_fetch_get", "servers": [] }),
+            json!({ "tool": "slack_read_channel", "servers": [] }),
+            json!({ "tool": "custom_read" }),
+        ] {
+            let answer = lookup_permission(engine(&cfg), None, &req).unwrap();
+            assert_eq!(answer["behavior"], "deny", "{req}");
+            assert!(answer["message"].as_str().unwrap().contains("MCP servers"));
+        }
+        let code = json!({ "tool": "execute", "servers": [] });
+        assert_eq!(
+            lookup_permission(engine(&cfg), None, &code).unwrap()["behavior"],
+            "allow"
+        );
+
+        // Datadog commands run as drovr rewrote them, `--read-only` added.
+        let mut pup = Config::default();
+        pup.datadog.pup = true;
+        let req = json!({ "tool": "shell", "args": { "command": "pup logs search x" }, "servers": ["slack"] });
+        let answer = lookup_permission(engine(&pup), None, &req).unwrap();
+        assert_eq!(answer["behavior"], "allow");
+        let run = answer["updatedInput"]["command"].as_str().unwrap();
+        assert!(run.contains("--read-only"), "{run}");
+
+        assert!(engine(&cfg).store.items(None, 10).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn starts_a_lookup() {
+        use crate::harness::testing::lookup;
+        let mut cfg = Config::default();
+        cfg.opencode.agent = "build".into();
+        cfg.opencode.extra_args = vec!["--pure".into()];
+        let args = |model: &str, effort: &str| {
+            let (start, _) = lookup(&OpenCode, &cfg, None, model, effort);
+            start.unwrap().args
+        };
+        let base = ["run", "--standalone", "--format", "json", "--auto"];
+        assert_eq!(
+            args("g/gpt-6-luna", "medium"),
+            [&base[..], &["-m", "g/gpt-6-luna#medium"]].concat()
+        );
+        assert_eq!(args("g/m", ""), [&base[..], &["-m", "g/m"]].concat());
+        assert_eq!(
+            args("g/m#low", "high"),
+            [&base[..], &["-m", "g/m#low"]].concat()
+        );
+        // Effort is part of the model: with none, there's nothing to say.
+        assert_eq!(args("", "medium"), base);
+
+        for (folder, hook) in [
+            (None, r#"["hook", "lookup-permission"]"#),
+            (
+                Some("/r/a \"b\""),
+                r#"["hook", "lookup-permission", "/r/a \"b\""]"#,
+            ),
+        ] {
+            let (start, dir) = lookup(&OpenCode, &cfg, folder, "g/m", "");
+            let start = start.unwrap();
+            let (env, start_check) = (start.env, start.check);
+            let var = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+            assert_eq!(var("OPENCODE_PURE").as_deref(), Some(""));
+            assert_eq!(var("PWD").as_deref(), Some(folder.unwrap_or("/Users/you")));
+            let path = PathBuf::from(var("OPENCODE_CONFIG").unwrap());
+            assert!(path.starts_with(&dir));
+            let written: Value =
+                serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+            assert!(written["mcp"].is_null() && written["instructions"].is_null());
+            assert_eq!(
+                written["permissions"],
+                json!([{ "action": "edit", "resource": "*", "effect": "deny" }])
+            );
+            let plugin = PathBuf::from(written["plugins"][0].as_str().unwrap());
+            assert!(plugin.starts_with(&dir) && plugin.join("package.json").exists());
+            let source = std::fs::read_to_string(plugin.join("server.js")).unwrap();
+            assert!(source.contains(&format!("spawn(CLI, {hook}")), "{source}");
+            // It says so once it checks calls, which drovr waits to see.
+            let check = start_check.unwrap();
+            assert!(check.starts_with(&dir) && !check.exists());
+            assert!(source.contains(&format!(
+                "const READY = {};",
+                js(&check.display().to_string())
+            )));
+        }
+    }
+
+    #[test]
+    fn reads_a_lookups_answer() {
+        let mut state = Value::Null;
+        let mut read = |v: Value| OpenCode.lookup_event(&v, &mut state);
+        let text = |t: &str| json!({ "type": "text", "part": { "text": t } });
+        let finish = |r: &str| json!({ "type": "step_finish", "part": { "reason": r } });
+        assert_eq!(
+            read(json!({ "type": "step_start" })),
+            LookupEvent::Answering
+        );
+        assert_eq!(read(text("Let me look [1].")), LookupEvent::Skip);
+        assert_eq!(
+            read(json!({ "type": "tool_use", "part": { "tool": "slack_read_channel" } })),
+            LookupEvent::Progress("Calling slack_read_channel".into())
+        );
+        assert_eq!(read(finish("tool-calls")), LookupEvent::Skip);
+        assert_eq!(
+            read(json!({ "type": "step_start" })),
+            LookupEvent::Answering
+        );
+        assert_eq!(read(text(r#"[{"a": "x "#)), LookupEvent::Skip);
+        assert_eq!(read(text(r#"y"}]"#)), LookupEvent::Skip);
+        assert_eq!(
+            read(finish("stop")),
+            LookupEvent::Answer(r#"[{"a": "x y"}]"#.into())
+        );
+        for e in [
+            json!({ "type": "unknown", "message": "no such model" }),
+            json!({ "name": "E", "data": { "message": "no such model" } }),
+        ] {
+            assert_eq!(
+                read(json!({ "type": "error", "error": e })),
+                LookupEvent::Failed("no such model".into())
+            );
+        }
+        // The step's end says less than the error before it.
+        assert_eq!(read(finish("error")), LookupEvent::Skip);
+        read(json!({ "type": "step_start" }));
+        assert!(matches!(read(finish("error")), LookupEvent::Failed(_)));
+        // Some gateways don't say why a step ended.
+        read(json!({ "type": "step_start" }));
+        assert_eq!(read(finish("unknown")), LookupEvent::Skip);
+        read(text("[]"));
+        assert_eq!(read(finish("unknown")), LookupEvent::Answer("[]".into()));
+    }
+
+    #[test]
     fn writes_its_config_and_plugin() {
         let a = agent("ses_1");
         let (env, cmd, dir) = with(&a, Session::Resume, |r| {
@@ -1201,6 +1557,8 @@ mod tests {
         assert!(source.contains("export default {"));
         assert!(source.contains(r#"ctx.tool.hook("execute.before""#));
         assert!(!source.contains("Bun."), "runs under Node too");
+        // What drovr rewrote is what runs.
+        assert!(source.contains("event.input = { ...event.input, command }"));
         // An interactive session answers its own prompts: no plugin.
         let attach = dir.join(ATTACH_CONFIG);
         assert_eq!(

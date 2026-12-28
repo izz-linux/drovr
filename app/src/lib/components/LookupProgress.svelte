@@ -29,7 +29,7 @@
     <button class="ghost" onclick={() => api.cancelLookups()}>Cancel</button>
   </div>
   <div class="muted step">{step || "Starting…"}</div>
-  {#if seconds > 20}<div class="muted hint">Lookups go through your MCP servers with a one-shot agent, so they take a little while. The model is <code>agent_queries.model</code> in Settings.</div>{/if}
+  {#if seconds > 20}<div class="muted hint">Lookups go through your MCP servers with a one-shot agent, so they take a little while. Choose its CLI and model with <code>agent_queries.harness</code> and <code>agent_queries.model</code> in Settings.</div>{/if}
 </div>
 
 <style>
