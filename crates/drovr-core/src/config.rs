@@ -796,12 +796,19 @@ impl Reports {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentQueries {
+    /// The CLI lookups run with; empty follows `defaults.harness`.
+    pub harness: String,
     /// Model for lookups. Fetching and formatting tickets doesn't need a big
-    /// model, and a small one answers several times faster.
-    pub model: String,
-    /// Claude Code's `--effort` for lookups. `low` skips thinking, which a
-    /// lookup doesn't need. Empty: the CLI's default.
-    pub effort: String,
+    /// model, and a small one answers several times faster. Unset: Haiku on
+    /// Claude Code, the CLI's configured model on others. Empty: the CLI's
+    /// default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Effort for lookups. Unset: `low` on Claude Code, which skips the
+    /// thinking a lookup doesn't need, and none on others. Empty: the CLI's
+    /// default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     pub timeout_seconds: u64,
     /// Extra tools lookups may use without asking, beyond the read-only MCP
     /// tools drovr recognises by name. A trailing `*` matches a prefix.
@@ -970,8 +977,9 @@ impl Default for Source {
 impl Default for AgentQueries {
     fn default() -> Self {
         AgentQueries {
-            model: "haiku".into(),
-            effort: "low".into(),
+            harness: String::new(),
+            model: None,
+            effort: None,
             timeout_seconds: 180,
             auto_allow: vec![],
             servers: vec![],
@@ -1293,10 +1301,16 @@ mod tests {
     }
 
     #[test]
-    fn lookup_effort_defaults_low_and_can_be_cleared() {
-        assert_eq!(super::parse("").unwrap().agent_queries.effort, "low");
-        let c = super::parse("[agent_queries]\neffort = \"\"\n").unwrap();
-        assert_eq!(c.agent_queries.effort, "");
+    fn lookup_settings_tell_unset_from_empty() {
+        let q = super::parse("").unwrap().agent_queries;
+        assert_eq!((q.model, q.effort), (None, None));
+        let q = super::parse("[agent_queries]\nmodel = \"\"\neffort = \"\"\n")
+            .unwrap()
+            .agent_queries;
+        assert_eq!((q.model, q.effort), (Some("".into()), Some("".into())));
+        // Settings shows the effective config as TOML, which has no null.
+        let shown = serde_json::to_value(super::Config::default()).unwrap();
+        super::to_toml(&shown).unwrap();
     }
 
     #[test]

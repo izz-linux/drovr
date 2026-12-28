@@ -126,6 +126,34 @@ pub fn effort_of(h: &dyn Harness, agent: &Agent, cfg: &Config) -> (String, &'sta
     }
 }
 
+/// The CLI lookups run with: `agent_queries.harness`, else
+/// `defaults.harness`.
+pub fn lookup_harness(cfg: &Config) -> Result<&'static dyn Harness> {
+    match cfg.agent_queries.harness.trim() {
+        "" => named(&cfg.defaults.harness),
+        name => named(name),
+    }
+}
+
+/// The model lookups run on: `agent_queries.model` as written, else the
+/// harness's own choice for lookups, else its configured model.
+pub fn lookup_model(h: &dyn Harness, cfg: &Config) -> String {
+    match (&cfg.agent_queries.model, h.lookup_defaults().0) {
+        (Some(model), _) => model.trim().to_string(),
+        (None, "") => h.model(cfg).to_string(),
+        (None, model) => model.to_string(),
+    }
+}
+
+/// The effort lookups run at: `agent_queries.effort` as written, else the
+/// harness's own choice for lookups.
+pub fn lookup_effort(h: &dyn Harness, cfg: &Config) -> String {
+    match &cfg.agent_queries.effort {
+        Some(effort) => effort.trim().to_string(),
+        None => h.lookup_defaults().1.to_string(),
+    }
+}
+
 /// An agent's harness. Agents stored before harnesses existed have none:
 /// they're Claude Code agents.
 pub fn of(agent: &Agent) -> &'static dyn Harness {
@@ -152,6 +180,12 @@ pub trait Harness: Sync {
     /// Why this agent's runs can't get its effort, when they can't.
     fn effort_skipped(&self, _agent: &Agent, _cfg: &Config) -> Option<String> {
         None
+    }
+
+    /// The model and effort lookups use when none is configured; empty for
+    /// no preference.
+    fn lookup_defaults(&self) -> (&'static str, &'static str) {
+        ("", "")
     }
 
     /// Whether drovr picks the session ID before the first run. When it
@@ -274,6 +308,26 @@ pub trait Harness: Sync {
         None
     }
 
+    // -- lookups --------------------------------------------------------------
+
+    /// Starts a one-off run that answers a lookup, reading its prompt from
+    /// stdin. No one is there to answer prompts, so a CLI that can't check
+    /// every tool call with drovr first (`Server::lookup`) must refuse.
+    fn lookup_start(&self, lookup: &Lookup) -> Result<LookupStart> {
+        let _ = lookup;
+        bail!(
+            "{} can't run lookups yet: set agent_queries.harness to claude or opencode",
+            self.label()
+        )
+    }
+
+    /// What one line of a lookup's output means. `state` is what the harness
+    /// kept from its earlier lines (null at the first).
+    fn lookup_event(&self, line: &Value, state: &mut Value) -> LookupEvent {
+        let _ = (line, state);
+        LookupEvent::Skip
+    }
+
     // -- finding sessions -----------------------------------------------------
 
     /// The CLI's own transcript of a session, which Code review and the
@@ -346,6 +400,45 @@ pub struct Run<'a> {
     pub session: Session,
 }
 
+/// What starting a lookup needs.
+pub struct Lookup<'a> {
+    pub cfg: &'a Config,
+    /// drovr's CLI, which answers the lookup's permission prompts.
+    pub cli: PathBuf,
+    /// drovr's data folder.
+    pub home: PathBuf,
+    /// The lookup's own folder, for the files its CLI reads.
+    pub dir: PathBuf,
+    pub cwd: PathBuf,
+    /// The folder an Ask is about, whose files it may read.
+    pub folder: Option<PathBuf>,
+    pub model: String,
+    pub effort: String,
+}
+
+/// How a lookup's CLI starts.
+#[derive(Debug)]
+pub struct LookupStart {
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    /// A file that exists once drovr's permission check is in place, for a
+    /// CLI that would run tools unchecked if it didn't load: a lookup that
+    /// starts answering without it is stopped.
+    pub check: Option<PathBuf>,
+}
+
+/// What one line of a lookup's output means.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LookupEvent {
+    /// The model has the prompt, and hasn't called a tool yet.
+    Answering,
+    /// What it's doing, to show while it runs.
+    Progress(String),
+    Answer(String),
+    Failed(String),
+    Skip,
+}
+
 /// What one line of a run log means.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
@@ -412,6 +505,31 @@ pub(crate) mod testing {
 
     pub fn with<T>(a: &Agent, session: Session, f: impl FnOnce(&Run) -> T) -> T {
         with_config(a, session, Config::default(), f)
+    }
+
+    /// A lookup's start, with its own folder.
+    pub fn lookup(
+        h: &dyn Harness,
+        cfg: &Config,
+        folder: Option<&str>,
+        model: &str,
+        effort: &str,
+    ) -> (Result<LookupStart>, PathBuf) {
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("drovr-lookup-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let start = h.lookup_start(&Lookup {
+            cfg,
+            cli: "/opt/drovr".into(),
+            home: "/data/drovr".into(),
+            dir: dir.clone(),
+            cwd: folder.unwrap_or("/Users/you").into(),
+            folder: folder.map(PathBuf::from),
+            model: model.into(),
+            effort: effort.into(),
+        });
+        (start, dir)
     }
 
     pub fn with_config<T>(
@@ -742,6 +860,72 @@ mod tests {
         assert!(named("gemini").is_err());
         let old = Agent::default();
         assert_eq!(of(&old).name(), "claude");
+    }
+
+    #[test]
+    fn lookups_follow_the_default_harness() {
+        for (default, queries, opencode_model, want) in [
+            ("claude", "", "", ("claude", "haiku", "low")),
+            (
+                "claude",
+                "model = \"\"\neffort = \"\"",
+                "",
+                ("claude", "", ""),
+            ),
+            ("opencode", "", "x/y", ("opencode", "x/y", "")),
+            (
+                "opencode",
+                "model = \"g/gpt-6-luna\"\neffort = \"medium\"",
+                "x/y",
+                ("opencode", "g/gpt-6-luna", "medium"),
+            ),
+            (
+                "codex",
+                "harness = \"claude\"",
+                "",
+                ("claude", "haiku", "low"),
+            ),
+            (
+                "opencode",
+                "harness = \"  \"",
+                "x/y",
+                ("opencode", "x/y", ""),
+            ),
+            (
+                "claude",
+                "harness = \" opencode \"",
+                "x/y",
+                ("opencode", "x/y", ""),
+            ),
+        ] {
+            let cfg = crate::config::parse(&format!(
+                "[defaults]\nharness = {default:?}\n[opencode]\nmodel = {opencode_model:?}\n[agent_queries]\n{queries}\n"
+            ))
+            .unwrap();
+            let h = lookup_harness(&cfg).unwrap();
+            assert_eq!(
+                (
+                    h.name(),
+                    lookup_model(h, &cfg).as_str(),
+                    lookup_effort(h, &cfg).as_str()
+                ),
+                want,
+                "{default} {queries}"
+            );
+        }
+        let mut cfg = Config::default();
+        cfg.agent_queries.harness = "nope".into();
+        let e = lookup_harness(&cfg).err().unwrap().to_string();
+        assert!(e.contains("unknown harness"), "{e}");
+    }
+
+    #[test]
+    fn codex_refuses_lookups() {
+        let (start, _) = crate::harness::testing::lookup(&CODEX, &Config::default(), None, "", "");
+        assert_eq!(
+            start.err().unwrap().to_string(),
+            "Codex can't run lookups yet: set agent_queries.harness to claude or opencode"
+        );
     }
 
     #[test]

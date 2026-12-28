@@ -1,7 +1,9 @@
 //! Claude Code (`claude`): drovr's permission prompt, cost tracking, herdr
 //! panes, forking and adopting existing sessions.
 
-use super::{line, Costs, Event, Harness, Live, Run, Session, Transcript};
+use super::{
+    line, Costs, Event, Harness, Live, Lookup, LookupEvent, LookupStart, Run, Session, Transcript,
+};
 use crate::config::Config;
 use crate::engine::truncate;
 use crate::sessions::SavedSession;
@@ -45,6 +47,10 @@ impl Harness for Claude {
 
     fn model<'a>(&self, cfg: &'a Config) -> &'a str {
         &cfg.defaults.model
+    }
+
+    fn lookup_defaults(&self) -> (&'static str, &'static str) {
+        ("haiku", "low")
     }
 
     fn picks_session_id(&self) -> bool {
@@ -185,6 +191,71 @@ impl Harness for Claude {
             }
         }
         self.parse(v, run)
+    }
+
+    /// A one-shot `claude -p` with your own MCP servers. Claude Code has no
+    /// wildcard for "every MCP server's tools", so tool permissions go to
+    /// drovr's lookup policy, whatever the servers are called.
+    fn lookup_start(&self, l: &Lookup) -> Result<LookupStart> {
+        let mcp = l.dir.join("lookup-mcp.json");
+        let servers = json!({
+            "mcpServers": {
+                "drovr": {
+                    "type": "stdio",
+                    "command": l.cli.display().to_string(),
+                    "args": ["mcp", "--lookup"],
+                    "env": { "DROVR_HOME": l.home.display().to_string() }
+                }
+            }
+        });
+        std::fs::write(&mcp, serde_json::to_string_pretty(&servers)?)?;
+        let mut args: Vec<String> = [
+            "-p",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--mcp-config",
+            &mcp.display().to_string(),
+            "--permission-prompt-tool",
+            "mcp__drovr__approve",
+        ]
+        .map(String::from)
+        .to_vec();
+        for (flag, value) in [("--model", &l.model), ("--effort", &l.effort)] {
+            if !value.is_empty() {
+                args.extend([flag.into(), value.clone()]);
+            }
+        }
+        Ok(LookupStart {
+            args,
+            env: vec![],
+            check: None,
+        })
+    }
+
+    fn lookup_event(&self, v: &Value, _state: &mut Value) -> LookupEvent {
+        let progress = |text: &str| LookupEvent::Progress(text.into());
+        match v["type"].as_str() {
+            Some("result") if v["is_error"] == true => {
+                LookupEvent::Failed(v["result"].as_str().unwrap_or("query failed").into())
+            }
+            Some("result") => LookupEvent::Answer(v["result"].as_str().unwrap_or("").into()),
+            Some("system") if v["subtype"] == "init" => progress("Connecting to your MCP servers…"),
+            Some("user") => progress("Reading results…"),
+            Some("assistant") => v["message"]["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|b| b["type"] == "tool_use")
+                .find_map(|b| b["name"].as_str())
+                .map_or(LookupEvent::Skip, |name| {
+                    match name.rsplit("__").next().unwrap_or(name) {
+                        "ToolSearch" => progress("Loading tools…"),
+                        short => progress(&format!("Calling {short}")),
+                    }
+                }),
+            _ => LookupEvent::Skip,
+        }
     }
 
     fn session_file(&self, id: &str) -> Option<PathBuf> {
@@ -766,6 +837,56 @@ mod tests {
         assert_eq!(end["models"], json!(["claude-sonnet-5-5"]));
         // The run's last line still shows the cost, not tokens.
         assert!(end["input_tokens"].is_null());
+    }
+
+    #[test]
+    fn starts_a_lookup() {
+        use crate::harness::testing::lookup;
+        let cfg = Config::default();
+        let (start, dir) = lookup(&Claude, &cfg, None, "haiku", "low");
+        let start = start.unwrap();
+        // Claude Code itself denies what it can't ask about.
+        assert_eq!(start.check, None);
+        let args = start.args;
+        let has = |a: &[&str]| args.windows(a.len()).any(|w| w == a);
+        assert!(has(&["-p", "--output-format", "stream-json", "--verbose"]));
+        assert!(has(&["--model", "haiku"]));
+        assert!(has(&["--effort", "low"]));
+        assert!(has(&["--permission-prompt-tool", "mcp__drovr__approve"]));
+        let mcp = dir.join("lookup-mcp.json");
+        assert!(has(&["--mcp-config", &mcp.display().to_string()]));
+        let mcp: Value = serde_json::from_str(&std::fs::read_to_string(mcp).unwrap()).unwrap();
+        let drovr = &mcp["mcpServers"]["drovr"];
+        assert_eq!(drovr["command"], "/opt/drovr");
+        assert_eq!(drovr["args"], json!(["mcp", "--lookup"]));
+        assert_eq!(drovr["env"]["DROVR_HOME"], "/data/drovr");
+
+        let args = lookup(&Claude, &cfg, None, "", "").0.unwrap().args;
+        assert!(!args.iter().any(|a| a == "--effort" || a == "--model"));
+    }
+
+    #[test]
+    fn reads_a_lookups_answer() {
+        let read = |v: Value| Claude.lookup_event(&v, &mut Value::Null);
+        assert_eq!(
+            read(json!({ "type": "assistant", "message": { "content": [
+                { "type": "text", "text": "Looking" },
+                { "type": "tool_use", "name": "mcp__slack__slack_read_channel" }
+            ] } })),
+            LookupEvent::Progress("Calling slack_read_channel".into())
+        );
+        assert_eq!(
+            read(json!({ "type": "result", "is_error": false, "result": "[]" })),
+            LookupEvent::Answer("[]".into())
+        );
+        assert_eq!(
+            read(json!({ "type": "result", "is_error": true, "result": "no such model" })),
+            LookupEvent::Failed("no such model".into())
+        );
+        assert_eq!(
+            read(json!({ "type": "rate_limit_event" })),
+            LookupEvent::Skip
+        );
     }
 
     #[test]

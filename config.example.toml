@@ -226,9 +226,14 @@ option_as_meta = false        # true: Option sends Esc+, like iTerm2's "Esc+" se
 copy_on_select = true         # selecting text copies it, like iTerm2
 
 [agent_queries]
-model = "haiku"               # lookups only; agents use defaults.model
+harness = ""                  # the CLI lookups run with: "claude" or "opencode"; empty follows
+                              # defaults.harness. Codex can't run them yet
+# model = "haiku"             # as that CLI writes it. Not set: haiku on Claude Code,
+                              # opencode.model on OpenCode
+# effort = "low"              # not set: low on Claude Code, none on OpenCode
 timeout_seconds = 180
 auto_allow = []               # extra tools lookups may use, e.g. ["mcp__atlassian__getJiraIssue"];
+                              # never "Bash": text in Slack or Jira could then run commands;
                               # read-only MCP tools (get/search/list/read…) are allowed already,
                               # except ones that can reach any web address (fetchers, browsers, scrapers)
 servers = []                  # only these MCP servers' read-only tools, e.g. ["atlassian", "slack"]; empty = any

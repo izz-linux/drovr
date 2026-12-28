@@ -55,6 +55,7 @@ usage:
   drovr hook finished <agent>                (internal) called when a headless run exits
   drovr hook guard <agent> <pid> <log>       (internal) stops a builder's run not billing its own key
   drovr hook permission <agent>              (internal) an OpenCode agent's permission prompt
+  drovr hook lookup-permission [folder]      (internal) an OpenCode lookup's permission check
   drovr hook context <agent>                 (internal) after each tool call: keeps an agent's context, warns it near its limit";
 
 /// How long the context hook may take before it lets the tool call go on.
@@ -257,6 +258,14 @@ fn run() -> Result<()> {
                 std::io::Read::read_to_string(&mut std::io::stdin(), &mut req)?;
                 let req: serde_json::Value = serde_json::from_str(&req)?;
                 let answer = drovr_core::harness::opencode::permission(engine, &name, &req)?;
+                println!("{answer}");
+            }
+            // Asked by an OpenCode lookup's plugin before each tool call.
+            Some("lookup-permission") => {
+                let req = serde_json::from_reader(std::io::stdin())?;
+                let folder = args.get(2).map(std::path::Path::new);
+                let answer =
+                    drovr_core::harness::opencode::lookup_permission(engine, folder, &req)?;
                 println!("{answer}");
             }
             _ => bail!("unknown hook"),
