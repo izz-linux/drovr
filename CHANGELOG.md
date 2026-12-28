@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.21.4](https://github.com/izz-linux/drovr/compare/v0.21.3...v0.21.4) (2026-12-28)
+
+
+### Bug Fixes
+
+* refuse OpenCode tools unless drovr's permission check is active ([#142](https://github.com/izz-linux/drovr/issues/142)) ([0a8e437](https://github.com/izz-linux/drovr/commit/0a8e4371819a8037eabf6be84c582497d633844c))
+
 ## [0.21.3](https://github.com/izz-linux/drovr/compare/v0.21.2...v0.21.3) (2026-12-28)
 
 
